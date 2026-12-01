@@ -55,6 +55,22 @@ pub const ATTACH_WEDGED: i32 = 3;
 /// duplicate pane from resurrecting a killed session.
 pub const ATTACH_ENDED: i32 = 4;
 
+/// `ghostd attach` exit status: the session is absent **and** its name carries a
+/// kill tombstone.
+///
+/// Terminal: a caller must not create the session. Only `ghostd unkill <name>`
+/// (or `ghostd new --force`) clears a tombstone, which is what keeps an
+/// automatic reconnect path from resurrecting a session the user killed.
+pub const ATTACH_KILLED: i32 = 5;
+
+/// `ghostd kill` exit status: the daemon that was named is gone, but another
+/// daemon now owns the name.
+///
+/// Not a failure. The caller must not sweep by pattern, because the daemon that
+/// holds the name is the one the user just started. A daemon older than this
+/// code never returns it, so nothing that predates it changes behaviour.
+pub const KILL_SUPERSEDED: i32 = 6;
+
 /// Set when SIGTERM arrives (ghostd kill); the accept loop cleans up.
 pub static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -277,6 +293,175 @@ pub fn pid_path(name: &str) -> PathBuf {
     state_dir().join(format!("{name}.pid"))
 }
 
+/// Where a killed name's tombstone lives: `<name>.killed` in the same state dir
+/// as the socket, pidfile and log.
+///
+/// The app never reads this file — it only learns the state from `ghostd`'s exit
+/// status [`ATTACH_KILLED`] — so the daemon is the single reader and the two can
+/// never disagree about what a name means.
+pub fn killed_path(name: &str) -> PathBuf {
+    state_dir().join(format!("{name}.killed"))
+}
+
+/// What `name`'s `<name>.killed` marker path holds, read with `symlink_metadata`
+/// so a symlink is classified as a symlink instead of being followed.
+///
+/// Only a regular file is a tombstone — that is exactly what [`write_tombstone`]
+/// puts there with a rename. A directory, a symlink or any other object
+/// squatting on the path is [`MarkerState::Foreign`] and does **not** kill the
+/// name, so a stale or hostile object can never pin a session name forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkerState {
+    /// Nothing is at the marker path: the name is not killed.
+    Absent,
+    /// A regular tombstone file: the name is killed.
+    Tombstone,
+    /// A non-regular object that is not a tombstone. It never kills the name;
+    /// the kind is named for the operator's message.
+    Foreign(&'static str),
+}
+
+/// The kind of a non-regular marker object, for [`MarkerState::Foreign`].
+fn foreign_kind(ft: fs::FileType) -> &'static str {
+    if ft.is_dir() {
+        "directory"
+    } else if ft.is_symlink() {
+        "symlink"
+    } else {
+        "special file"
+    }
+}
+
+/// See [`MarkerState`]. Unreadable-or-absent both report [`MarkerState::Absent`]:
+/// a marker this process cannot stat is a marker no `is_killed` call may turn
+/// into a refusal.
+pub fn marker_state(name: &str) -> MarkerState {
+    match fs::symlink_metadata(killed_path(name)) {
+        Ok(meta) if meta.file_type().is_file() => MarkerState::Tombstone,
+        Ok(meta) => MarkerState::Foreign(foreign_kind(meta.file_type())),
+        Err(_) => MarkerState::Absent,
+    }
+}
+
+/// Whether `name` was killed and has not been explicitly un-killed.
+///
+/// A regular tombstone file is the whole semantic; its body is diagnostic only.
+/// A directory or symlink on the path is not a tombstone (see [`MarkerState`]), so
+/// a name whose marker path holds one stays creatable.
+pub fn is_killed(name: &str) -> bool {
+    marker_state(name) == MarkerState::Tombstone
+}
+
+/// Records that `name` was killed by `daemon`, so nothing recreates it until
+/// `clear_tombstone` runs.
+///
+/// Written through `<name>.killed.tmp` and a rename, the rule [`write_pidfile`]
+/// already uses: a concurrent reader never sees a half-written tombstone and
+/// concludes the name is free. The state dir is created if it does not exist yet
+/// (a host that never ran `new`), so a kill is recorded on every host.
+///
+/// Returns the I/O error when the tombstone could not be made durable — a full
+/// disk, a read-only state dir. A kill path **must not** report the kill as final
+/// in that case: a name with no tombstone behind it is a name `new` will happily
+/// recreate.
+pub fn write_tombstone(name: &str, daemon: Pid) -> std::io::Result<()> {
+    let body = format!(
+        "killed {} {}\n",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        daemon.as_raw()
+    );
+    write_tombstone_body(name, &body)
+}
+
+/// The same tombstone for a name no daemon ever owned — `kill <name>` with no
+/// pidfile left. Pid `0` is written, which no signal path can mistake for an
+/// owner ([`parse_pid`] refuses it).
+///
+/// Fails exactly like [`write_tombstone`], and for the same reason.
+pub fn write_tombstone_none(name: &str) -> std::io::Result<()> {
+    write_tombstone_body(name, "killed 0 0\n")
+}
+
+fn write_tombstone_body(name: &str, body: &str) -> std::io::Result<()> {
+    let dir = state_dir();
+    fs::create_dir_all(&dir)?;
+    let tmp = dir.join(format!("{name}.killed.tmp"));
+    // A temp file left by an interrupted writer is ours to replace, and unlinking
+    // it never follows it. The create then refuses anything else already at the
+    // path (O_EXCL) and refuses a symlink outright (O_NOFOLLOW), so a planted
+    // link can never make this write land outside the state dir.
+    match fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        file.write_all(body.as_bytes())?;
+    }
+    // `rename` replaces whatever is at the destination (including a symlink)
+    // rather than writing through it.
+    fs::rename(&tmp, killed_path(name))
+}
+
+/// What [`clear_tombstone`] found and did at the marker path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cleared {
+    /// Nothing was there: the name was never killed (or was already cleared).
+    Absent,
+    /// The regular tombstone was unlinked.
+    Tombstone,
+    /// A non-tombstone object squatted on the path and was removed: a symlink is
+    /// unlinked (never followed), a directory is removed only if empty (never
+    /// recursed into), any other object is unlinked.
+    Foreign(&'static str),
+}
+
+/// Clears `name`'s kill marker, so it may be created again.
+///
+/// A regular tombstone is unlinked, which makes the name creatable. A
+/// non-tombstone object on the path ([`MarkerState::Foreign`]) never killed the
+/// name; this removes it the only safe way — a symlink is unlinked without being
+/// followed, a directory is removed only when empty — and reports which kind it
+/// was. Idempotent: a name that was never killed is left with no file, and no
+/// file is created here — only the tombstone writer touches `<name>.killed.tmp`.
+///
+/// Returns the I/O error when something is still at the path afterwards: a
+/// tombstone that could not be unlinked, or a foreign object that could not be
+/// removed (a non-empty directory, an object in a read-only state dir). The
+/// caller must say so rather than report the marker clear. The name's killed
+/// state is [`is_killed`]'s answer throughout — a failed clear of a foreign
+/// object leaves a name that is not killed.
+pub fn clear_tombstone(name: &str) -> std::io::Result<Cleared> {
+    let path = killed_path(name);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Cleared::Absent),
+        Err(e) => return Err(e),
+    };
+    let ft = meta.file_type();
+    if ft.is_file() {
+        fs::remove_file(&path)?;
+        return Ok(Cleared::Tombstone);
+    }
+    if ft.is_dir() {
+        fs::remove_dir(&path)?;
+        return Ok(Cleared::Foreign("directory"));
+    }
+    // `remove_file` unlinks the object itself, so a symlink is removed without
+    // ever being followed to its target.
+    fs::remove_file(&path)?;
+    Ok(Cleared::Foreign(foreign_kind(ft)))
+}
+
 /// Returns (cols, rows) of the terminal on `fd` (TIOCGWINSZ).
 pub fn term_size(fd: i32) -> Option<(u16, u16)> {
     nix::ioctl_read_bad!(tiocgwinsz, nix::libc::TIOCGWINSZ, Winsize);
@@ -492,6 +677,52 @@ pub fn truncate_log_front(path: &Path, cap: u64) {
         return;
     }
     let _ = fs::write(path, &tail);
+}
+
+/// Most log bytes a freshly attached client is replayed. The ring log can hold far
+/// more; showing the tail is what a terminal attach is for.
+pub const REPLAY_TAIL_BYTES: u64 = 256 * 1024;
+
+/// The bytes to replay to a newly attached client: at most `cap` trailing bytes of
+/// the log, started just after the first line break inside that window so the
+/// replay does not begin mid-line.
+///
+/// A log no larger than `cap` is returned whole and unsnapped — there is no byte to
+/// drop. A window with no line break at all is returned as-is: it is still bounded,
+/// and a single line longer than the bound has no boundary to snap to.
+///
+/// Best-effort: an unreadable log replays nothing.
+pub fn replay_tail(path: &Path, cap: u64) -> Vec<u8> {
+    let Ok(meta) = fs::metadata(path) else {
+        return Vec::new();
+    };
+    let oversized = meta.len() > cap;
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    if oversized {
+        use std::io::Seek;
+        if f.seek(std::io::SeekFrom::Start(meta.len() - cap)).is_err() {
+            return Vec::new();
+        }
+    }
+    // `take(cap)` is the guarantee, not the metadata: the accept loop can append to
+    // the log between the `metadata` call above and this read.
+    let mut buf = Vec::new();
+    if f.take(cap).read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    // Only an oversized log is snapped: a log that fits the bound has no byte to
+    // drop, and dropping its first line would be a behaviour change for small logs.
+    let snap = if oversized {
+        buf.iter().position(|&b| b == b'\n')
+    } else {
+        None
+    };
+    if let Some(i) = snap {
+        buf.drain(..=i);
+    }
+    buf
 }
 
 /// Connect to a session socket, retrying briefly (the daemon may still be
@@ -727,6 +958,189 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_tombstone_marks_a_name_killed_until_it_is_cleared() {
+        let (_guard, dir) = state_dir_for("tombstone");
+        assert!(!is_killed("s"), "a name nobody killed is not killed");
+
+        write_tombstone("s", Pid::from_raw(4242)).expect("the tombstone is written");
+        assert!(is_killed("s"), "the tombstone exists");
+        assert!(dir.join("s.killed").exists(), "in the state dir, beside the pidfile");
+        assert!(!dir.join("s.killed.tmp").exists(), "written through a rename, not left half-written");
+        let body = fs::read_to_string(dir.join("s.killed")).expect("the tombstone is readable");
+        let mut fields = body.split_whitespace();
+        assert_eq!(fields.next(), Some("killed"), "body: {body:?}");
+        assert!(
+            fields.next().and_then(|s| s.parse::<u64>().ok()).is_some(),
+            "the kill time is a number: {body:?}"
+        );
+        assert_eq!(fields.next(), Some("4242"), "the daemon that was killed: {body:?}");
+
+        clear_tombstone("s").expect("the tombstone is removed");
+        assert!(!is_killed("s"), "clearing makes the name creatable again");
+        assert!(!dir.join("s.killed").exists());
+
+        clear_tombstone("never-killed").expect("clearing a missing tombstone is a no-op");
+        assert!(
+            !is_killed("never-killed") && !dir.join("never-killed.killed").exists(),
+            "clearing a name that was never killed creates nothing"
+        );
+
+        write_tombstone_none("orphan").expect("the daemon-less tombstone is written");
+        let body = fs::read_to_string(dir.join("orphan.killed")).expect("the tombstone is written");
+        assert_eq!(
+            body.split_whitespace().last(),
+            Some("0"),
+            "a daemon-less tombstone names no owner: {body:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tombstone_creates_a_state_dir_that_does_not_exist_yet() {
+        let (_guard, dir) = state_dir_for("tombstone-missing-dir");
+        fs::remove_dir_all(&dir).expect("the state dir starts absent");
+
+        write_tombstone_none("s").expect("the writer creates the dir it writes into");
+        assert!(dir.join("s.killed").exists(), "so the kill is recorded after all");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A regular tombstone that cannot be unlinked (its state dir is read-only for
+    /// this non-owner user) is still a kill the name cannot escape: the clear
+    /// reports the failure instead of the name as creatable.
+    #[test]
+    fn a_tombstone_that_cannot_be_unlinked_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        if nix::unistd::geteuid().is_root() {
+            // Root ignores the directory's write bit, so there is no failure to
+            // observe and the assertion below would be meaningless.
+            eprintln!("skipped: a root process can unlink from a read-only directory");
+            return;
+        }
+        let (_guard, dir) = state_dir_for("tombstone-unreadable");
+        write_tombstone_none("busy").expect("the tombstone is written");
+        assert!(is_killed("busy"), "a regular file is a tombstone");
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .expect("the state dir loses its write bit");
+        let cleared = clear_tombstone("busy");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .expect("the write bit is restored so the sandbox can be removed");
+
+        assert!(
+            cleared.is_err(),
+            "a removal that failed is not reported as success: {cleared:?}"
+        );
+        assert!(is_killed("busy"), "and the name stays killed");
+    }
+
+    /// A directory squatting on `<name>.killed` is not a tombstone: the name was
+    /// never killed by it, so it must stay creatable, and clearing the path must
+    /// not recurse into it.
+    #[test]
+    fn a_directory_marker_does_not_kill_a_name_and_is_removed_without_recursing() {
+        let (_guard, dir) = state_dir_for("marker-dir");
+        fs::create_dir(dir.join("d.killed")).expect("the obstruction exists");
+        assert_eq!(
+            marker_state("d"),
+            MarkerState::Foreign("directory"),
+            "a directory is not a regular tombstone"
+        );
+        assert!(!is_killed("d"), "so the name is not killed by it");
+
+        assert_eq!(
+            clear_tombstone("d").expect("an empty directory is removed"),
+            Cleared::Foreign("directory")
+        );
+        assert!(!dir.join("d.killed").exists(), "and the path is clear again");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A non-empty directory cannot be removed by a non-recursive clear, and that
+    /// failure leaves the name creatable: the obstruction is reported, never
+    /// recursed into, and never treated as a kill.
+    #[test]
+    fn a_foreign_marker_that_cannot_be_removed_is_reported_and_never_kills() {
+        let (_guard, dir) = state_dir_for("marker-dir-nonempty");
+        fs::create_dir_all(dir.join("n.killed")).expect("the obstruction exists");
+        fs::write(dir.join("n.killed").join("inside"), b"x").expect("a file in the directory");
+
+        assert!(!is_killed("n"), "the object does not pin the name");
+        let cleared = clear_tombstone("n");
+        assert!(
+            cleared.is_err(),
+            "a non-empty directory is not removed: {cleared:?}"
+        );
+        assert!(
+            dir.join("n.killed").join("inside").exists(),
+            "and nothing inside it was touched"
+        );
+        assert!(!is_killed("n"), "the name stays creatable regardless");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A symlink on the marker path is read as a symlink, not followed: it kills
+    /// nothing, and clearing it unlinks the link while leaving its target alone.
+    #[test]
+    fn a_symlink_marker_does_not_kill_a_name_and_is_unlinked_not_followed() {
+        let (_guard, dir) = state_dir_for("marker-symlink");
+        let target = dir.join("sibling");
+        fs::write(&target, b"keep me").expect("the target is written");
+        std::os::unix::fs::symlink(&target, dir.join("s.killed")).expect("the link exists");
+
+        assert_eq!(marker_state("s"), MarkerState::Foreign("symlink"));
+        assert!(!is_killed("s"), "a link to a file is not a tombstone");
+
+        assert_eq!(
+            clear_tombstone("s").expect("the link is unlinked"),
+            Cleared::Foreign("symlink")
+        );
+        assert!(!dir.join("s.killed").exists(), "the link is gone");
+        assert!(
+            target.exists() && fs::read_to_string(&target).unwrap() == "keep me",
+            "and its target was neither removed nor written through"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The tombstone writer's temp file is created no-follow: a link planted at
+    /// `<name>.killed.tmp` must not become the write's destination.
+    #[test]
+    fn a_temporary_marker_write_does_not_follow_a_planted_symlink() {
+        let (_guard, dir) = state_dir_for("marker-tmp");
+        let victim = dir.join("victim");
+        fs::write(&victim, b"original").expect("the victim file is written");
+        std::os::unix::fs::symlink(&victim, dir.join("s.killed.tmp")).expect("the link exists");
+
+        write_tombstone_none("s").expect("the tombstone is written");
+
+        assert_eq!(
+            fs::read_to_string(&victim).expect("the victim is still readable"),
+            "original",
+            "the planted link was not written through"
+        );
+        assert!(is_killed("s"), "and the tombstone landed where it belongs");
+        assert!(
+            fs::symlink_metadata(dir.join("s.killed"))
+                .expect("the tombstone exists")
+                .file_type()
+                .is_file(),
+            "as a regular file, not a link"
+        );
+        assert!(
+            !dir.join("s.killed.tmp").exists(),
+            "and the temp file was renamed away"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// Pipe end the probe's SIGTERM handler writes to (`-1` until installed).
     static PROBE_WITNESS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
@@ -865,5 +1279,86 @@ mod tests {
             ),
             "and the grace ran out into a SIGKILL of the same group: {status:?}"
         );
+    }
+
+    #[test]
+    fn a_log_smaller_than_the_bound_is_replayed_whole() {
+        let (_guard, dir) = state_dir_for("replay-small");
+        let path = dir.join("small.log");
+        let whole = b"one\r\ntwo\r\nthree\r\n";
+        fs::write(&path, whole).expect("the log is written");
+
+        assert_eq!(
+            replay_tail(&path, REPLAY_TAIL_BYTES),
+            whole.to_vec(),
+            "a log under the bound is replayed in full, unsnapped"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_oversized_log_replays_at_most_the_bound_and_starts_on_a_line() {
+        let (_guard, dir) = state_dir_for("replay-big");
+        let path = dir.join("big.log");
+        let mut log = Vec::new();
+        for n in 0..1000u32 {
+            log.extend_from_slice(format!("{n:07}\r\n").as_bytes());
+        }
+        fs::write(&path, &log).expect("the log is written");
+        let cap = 100;
+
+        let tail = replay_tail(&path, cap);
+        assert!(
+            tail.len() as u64 <= cap,
+            "the replay is bounded: {} bytes",
+            tail.len()
+        );
+        assert!(log.ends_with(&tail), "the replay is the log's newest bytes");
+        let nl = tail
+            .iter()
+            .position(|&b| b == b'\n')
+            .expect("the window holds a line break");
+        let mut first = &tail[..nl];
+        if first.last() == Some(&b'\r') {
+            first = &first[..first.len() - 1];
+        }
+        assert!(
+            first.iter().all(|b| b.is_ascii_digit()),
+            "the replay starts on a whole line, not mid-number: {:?}",
+            String::from_utf8_lossy(first)
+        );
+        assert_eq!(first.len(), 7, "and on that line's own start");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tail_with_no_line_break_is_still_bounded() {
+        let (_guard, dir) = state_dir_for("replay-nonl");
+        let path = dir.join("nonl.log");
+        let log = vec![b'x'; 500];
+        fs::write(&path, &log).expect("the log is written");
+
+        let tail = replay_tail(&path, 100);
+        assert_eq!(tail.len(), 100, "an unsnappable tail is bounded anyway");
+        assert_eq!(tail, log[log.len() - 100..], "and is the log's last bytes");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_empty_log_replays_nothing() {
+        let (_guard, dir) = state_dir_for("replay-empty");
+        let path = dir.join("empty.log");
+        fs::write(&path, b"").expect("the empty log is written");
+
+        assert!(replay_tail(&path, REPLAY_TAIL_BYTES).is_empty());
+        assert!(
+            replay_tail(&dir.join("absent.log"), REPLAY_TAIL_BYTES).is_empty(),
+            "a log that is not there replays nothing"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
