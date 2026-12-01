@@ -2803,3 +2803,875 @@ that card lands.
 5. **Are the numbers right** — 273 → 274 in the app, 0 → 7 in `ghostd` (5 lifecycle + 2 lib), and are the
    RED expectations for all seven new tests actually red on `a91a1a8` (the busy pin is the one exception: it
    guards a status that must *stay* 1, so it passes on `a91a1a8` too and is labelled as a pin)?
+
+
+## kill a durable remote session for good — bounded replay, no resurrection
+
+surface: files=12 lines=~470 new_deps=no
+
+Stage 1 PLAN for job `t_c230fb14`. Re-verified against `wt/kill-durable-session-final`
+(`2128be3`, `= origin/master`), not against the card text. This section plans **S1 only
+(D1–D5: kill is final and kill is reachable)**; D6 (bounded replay + responsive ingest) is
+planned by its own S2 card, created from this one.
+
+### 0. Premises — re-checked on the branch
+
+| # | Card premise | Reality on `2128be3` |
+|---|---|---|
+| 1 | `attach_cmd` runs `new` on exit 1/3, `exit 0` on 4 | **Confirmed**, `src/remote.rs:201-215`. No branch reads any other status; `5` would fall through `exit $rc` and look like a failure. |
+| 2 | `reconnect_pass` retries any exited+`Idle` remote pane with non-zero exit | **Confirmed**, `src/remote.rs:597-672`; `remote_pending_pane` (`:582`) keeps the clock running for anything `exited` or not-`Idle`. |
+| 3 | `kill_remote_pane` only calls `spawn_kill` | **Confirmed**, `src/app.rs:1271-1281`: no `ReconnectState`, no child teardown, no killed marker. |
+| 4 | `k` only works when already disconnected | **Confirmed**, `src/input.rs:116-130` returns early unless `remote_pane_disconnected()`, which is `pane.rs:315` (`remote.is_some() && exited.is_some()`). The palette verb `KillRemoteSession` (`input.rs:543` → `app.rs:1286`) is *not* gated, but it needs the palette to be openable, i.e. a key event, which is exactly what queues behind a flood. |
+| 5 | replay is the whole ring log, unbounded at the front end | **Confirmed**, `ghostd/src/main.rs:210-224` (whole file), `src/pty_bridge.rs:52` `fmpsc::unbounded`, `COALESCE_CAP` 256 KiB per message. S2. |
+| 6 | `cmd_kill` itself is sound | **Confirmed**, `ghostd/src/main.rs:578-626`. It is the right place to append the tombstone. |
+| 7 | `ReconnectState` is `{Idle, Waiting, Manual}` | **Confirmed**, `src/term.rs:158-167`. |
+| 8 | `RemoteConfig` unchanged | **Confirmed**, `src/config.rs:47`. This plan adds no key. |
+
+Two things the card did not state, both load-bearing for stage 3:
+
+* **An existing lifecycle test pins the behaviour we are changing.**
+  `ghostd/tests/lifecycle.rs::a_kill_leaves_no_state_behind` (`:389`) asserts
+  `ghostd new k` **succeeds** immediately after `ghostd kill k`. After D2 that is a
+  refusal, so this test must be *rewritten* (kill → `new` refused → `unkill` → `new`
+  works → the reused name still starts with an empty log) rather than left green by
+  weakening the tombstone.
+* **`respawn_waiting` (`src/app.rs:1549`) is reached only from `drain_remote_uploads(ok)`,
+  and the only panes it can see are panes a *user action* put into `Waiting`**
+  (`connect_remote_pane`, `connect_durable_ssh`). `reconnect_pass` never calls it — it
+  respawns waiting panes itself once the host is ready. So the explicit (unkill-first)
+  respawn can be used there without turning auto-reconnect into a resurrect path.
+
+### 1. What changes, file by file
+
+**`ghostd/src/lib.rs`** — the tombstone's vocabulary, shared by the CLI and any host.
+
+* `pub const ATTACH_KILLED: i32 = 5;` documented as *terminal*: "the session is absent
+  **and** the name carries a kill tombstone; a caller must not create the session".
+* `pub const KILL_SUPERSEDED: i32 = 6;` documented as *not a failure*: "the daemon this
+  `kill` named is gone, but another daemon now owns the name — the client must not sweep
+  by pattern". Read only by `kill_cmd` (§1, `src/remote.rs`); an old daemon never returns
+  it, so the shell's behaviour against one is unchanged.
+* `pub fn killed_path(name: &str) -> PathBuf` — `state_dir().join(format!("{name}.killed"))`.
+  Same `state_dir()` the socket, pidfile and log already live in, so `ghostd` and the
+  app agree by construction: **the app never reads it**, it only learns the state from
+  exit code `5`.
+* `pub fn is_killed(name: &str) -> bool` — existence of `killed_path`. The *presence* is
+  the whole semantic; the body is diagnostic only.
+* `pub fn write_tombstone(name: &str, daemon: Pid)` — writes
+  `killed <unix_secs> <daemon pid>\n` through `<name>.killed.tmp` + `rename`, the same
+  atomic-write rule `write_pidfile` already uses, so a reader never sees a half file.
+* `pub fn clear_tombstone(name: &str)` — removes `killed_path` if present; idempotent.
+* Unit tests: write→`is_killed` true, body parses as `<secs> <pid>`, `clear`→false,
+  clear on a name that was never killed does nothing and creates nothing.
+
+**`ghostd/src/main.rs`** — the ordering that makes a kill final.
+
+* `cmd_kill(name)` becomes, in this exact order:
+  1. **No pidfile**: if the socket still answers, exit `1` with the existing
+     "kill it by hand" message and write **no** tombstone — a daemon we cannot name is
+     not a daemon we may declare dead. Otherwise remove the stale socket, then
+     `write_tombstone(name, Pid::from_raw(0))` is **not** what happens: use the
+     daemon-less variant `write_tombstone_none(name)` (a `None` pid renders `0`, which
+     no signal path can mistake for an owner — `parse_pid` already refuses `0`). Print
+     `ghostd: no live session '<name>'; it stays killed until 'ghostd unkill <name>'`
+     and exit `0`. (Changing this from 1 to 0 stays safe now that `kill_cmd` *reads*
+     the status: 0 is the sweep status, and an orphan hunt is exactly what this
+     branch wants — there is no daemon left to protect.)
+  2. SIGTERM → 3 s poll → SIGKILL → poll, **unchanged**.
+  3. `kill_child_group(child)`, **unchanged**.
+  4. If the daemon survived: exit `1`, message unchanged, **no tombstone, no state
+     removal** (a live session must not be marked dead). `kill_cmd` still sweeps on
+     this status — an orphan is exactly what the sweep is for.
+  5. `successor = !remove_state_if_owned(name, daemon) && read_pidfile(name).is_some()`
+     — unchanged, **plus one re-read**: immediately before the tombstone write the
+     pidfile is read again, and a pidfile that is not `daemon`'s also sets
+     `successor` (a `new` can bind in the gap between the removal and the write).
+     If `successor`: **no** log removal, **no** tombstone,
+     `println!("ghostd: '{name}' was killed; another daemon now owns it")` and
+     `exit(KILL_SUPERSEDED)` — that status is what makes `kill_cmd` skip its sweep
+     (§1, `src/remote.rs`). Otherwise: remove the log, then
+     `write_tombstone(name, daemon)`.
+     **The ordering claim is weaker than the round-1 plan asserted, and this plan
+     states it instead**: between `remove_state_if_owned` and the tombstone write a
+     name is briefly neither killable (no socket/pidfile) nor blocked (no tombstone) —
+     the mandated order *creates* that instant. It is therefore **reported** (exit 6)
+     rather than assumed away, and the residual check-then-act gap after the last
+     ownership read is named in §4 and referred to stage 3, not declared closed.
+  6. `println!("ghostd: killed '{name}'")`, `exit(0)` — the status that lets the shell
+     sweep.
+* `cmd_new(name, cmd, log_cap, first_attach_secs, force)`:
+  * after the name check: `if is_killed(name) && !force` → `die("session '<name>' was
+    killed — 'ghostd unkill <name>' to create it again (or 'ghostd new --force')")`.
+    Exit is `1` (`die`) and the message says what to do; **never** a silent recreate.
+  * the probe (`Healthy` / `Unresponsive` / `NoSession` recovery) runs **unchanged and
+    before** any tombstone clearing, so `--force` cannot preempt a live session: a
+    healthy daemon still dies with "already exists", a wedged one is still recovered.
+  * `let listener = bind_listener(…)`; **then** `if force { clear_tombstone(name) }`;
+    then `daemonize()`. Clearing last means a bind failure (the realistic failure)
+    leaves the tombstone in place instead of un-killing the name by accident.
+* `cmd_attach(name)`: `connect_with_retry` fails → `if is_killed(name)` print
+  `ghostd: session '<name>' was killed — 'ghostd unkill <name>' to create it again`
+  and `exit(ATTACH_KILLED)`, else the existing `exit(ATTACH_NO_SESSION)`.
+* New `cmd_unkill(name)`: name check, `clear_tombstone(name)`, then
+  `println!("ghostd: '{name}' may be created again")`, exit `0` whether or not a
+  tombstone was there (idempotent, so the attach script can call it blindly).
+* `usage()`: add `ghostd unkill <name>`, `new --force`, and the `5` exit code to the
+  contract text.
+* `main()`: parse `--force` anywhere in the `new` argument list (before the name),
+  and dispatch `"unkill"`.
+
+**`ghostd/tests/lifecycle.rs`** — the daemon's half, end to end:
+
+* `a_killed_session_reports_killed_and_cannot_be_recreated`: new → attach → kill →
+  `attach` exits **5** and its stderr names `unkill`; `new` exits non-zero and its
+  stderr names `unkill`; `<name>.killed` exists; `list` does not show the name.
+* `a_kill_leaves_no_state_behind` (rewritten, see §0): kill → `new` refused →
+  `unkill` → `new` succeeds → the reused name still starts with an empty log.
+* `new_force_recreates_a_killed_name`: kill → `new --force` exits 0 → attach works.
+* `a_kill_of_an_unknown_name_tombstones_it`: `kill no-such` exits 0, `.killed`
+  exists, `new no-such` is refused, `unkill` then `new` works.
+* `an_unkill_with_nothing_killed_is_a_no_op`: exit 0, no files created.
+
+**`src/remote.rs`** — the line that ends the loop.
+
+* `fn attach_script(session: &str, explicit: bool) -> String` becomes the single script
+  body; `pub fn attach_cmd(session)` = `attach_script(session, false)`,
+  `pub fn attach_cmd_explicit(session)` = `attach_script(session, true)`, both wrapped
+  the same `sh -c` + `sq`. The script:
+  * version check (unchanged, first);
+  * `if [ <explicit> ]; then "$BIN" unkill <session> >/dev/null 2>&1 || true; fi;` —
+    **only** in the explicit variant, after the version check so a stale binary cannot
+    fake an unkill;
+  * `"$BIN" attach <session>; rc=$?;`
+  * `if [ $rc -eq 1 ] || [ $rc -eq 3 ]; then … new … attach …; fi;` (unchanged);
+  * `if [ $rc -eq 4 ] || [ $rc -eq 5 ]; then exit 0; fi;` ← **D3**; `exit $rc` last.
+* `pub fn attach_argv_explicit(host, session)` mirrors `attach_argv` with
+  `attach_cmd_explicit`. `attach_argv` is untouched for plain `ssh` panes (D7).
+* Doc comments on both entry points: 1 = no session *and* busy, 3 = wedged, 4 = ended,
+  5 = killed, and that 5 is terminal so a killed session is never rebuilt by an
+  automatic path; the explicit variant is the only one that clears the tombstone.
+* `remote_pending_pane` (and therefore `pending`): add the `Off` exclusion —
+  `remote.is_some() && reconnect != Off && (exited.is_some() || reconnect != Idle)`.
+  A killed pane owes the clock nothing (no busy-spin, no `Slow` tick forever).
+* `reconnect_pass`: after the `remote.is_none()` continue, `if pane.term.reconnect ==
+  ReconnectState::Off { continue; }` — **before** the Idle→Waiting transition, so it
+  spends no attempt and never respawns.
+* `kill_cmd`'s sweep stops being unconditional — **review finding 2**. The script keeps
+  the pidfile kill first and *reads its status*:
+
+  ```
+  BIN="$HOME/.cache/ghostwave/ghostd-$(uname -m)"; [ -x "$BIN" ] || { echo ...; exit 1; }
+  "$BIN" kill <session> 2>&1; krc=$?
+  if [ $krc -eq 6 ]; then :; else pkill -9 -f <pattern> 2>/dev/null || true; fi
+  true
+  ```
+
+  The sweep therefore runs on **every** path except a reported successor: it still runs
+  in the no-pidfile/orphan branch (status 0 + tombstone) and on the survived-SIGKILL
+  path (status 1), and an old daemon never returns 6, so its behaviour is unchanged.
+  Doc comment states why the status matters: the anchored sweep exists for *a daemon
+  whose pidfile is already gone* (`kill_pattern`, `remote.rs:217-229`), while
+  `daemonize` is fork+setsid+fork with **no exec** (`ghostd/src/lib.rs:431-454`), so a
+  freshly bound successor's command line still matches the pattern — sweeping it would
+  SIGKILL a session the user just started and leave its `.sock`/`.pid` behind with no
+  tombstone.
+* Tests: the script-shape tests (`:~1150-1250`) gain a `5` case (exit 0, no `new`), a
+  "1 and 3 still run `new`" assertion, a "4 still exits 0" assertion, and a pair
+  asserting `attach_cmd` contains **no** `unkill` while `attach_cmd_explicit` runs
+  `unkill` **before** `attach` (index comparison, not just containment).
+  **The existing pattern test `the_kill_command_escalates_and_anchors_its_orphan_sweep`
+  (`remote.rs:941-960`) changes with the script**: its "contains `pkill -9 -f <pattern>`"
+  assertion becomes an assertion on the *shape* — `krc=$?` and `[ $krc -eq 6 ]` appear
+  before the `pkill`, and the sweep sits in the `else` arm — because containment alone
+  would pass on a sweep that is no longer conditional. **New test
+  `a_successor_report_skips_the_sweep`**: run the generated script with a stub `$BIN`
+  that exits 6, with a stub `pkill` earlier on `PATH` that appends its argv to a file →
+  the file is empty; with `$BIN` exiting 0 and again with 1 → `pkill` was invoked with
+  the anchored pattern. That is the pin for "a successor is never shot".
+
+**`src/term.rs`** — **D1: a new `ReconnectState::Off` variant** (not a side flag: the
+enum is matched exhaustively in four places, so a variant makes every site decide, and
+it cannot be forgotten in a `Default`/reset path the way a bool can).
+
+```rust
+/// The user killed this binding. No automatic path may reconnect or respawn it;
+/// only an explicit connect (`Enter`, `ds <host>`) resets it to `Idle`.
+Off,
+```
+`start_child` already sets `Idle`, so every explicit connect clears `Off` for free.
+No other change in this file.
+
+**`src/pane.rs`** — two small methods, no behaviour change elsewhere.
+
+* `pub fn kill_remote_child(&mut self)` — `pty_rx = None; pty = None; child = None;`
+  (`Pty::Child::drop` is the bounded SIGHUP→SIGKILL reap at `src/pty.rs:264`, so this
+  cannot hang the UI thread), then `exited = Some("killed (remote session)")`,
+  `last_exit_code = Some(0)`, `reconnect = ReconnectState::Off`, `dirty = true`.
+  **`Some(0)` is not a guard, and no test may lean on it** (review finding 4): dropping
+  `pty_rx` makes the reader fail, the bridge posts `BridgeMsg::Exited("pty closed")`
+  (`pty_bridge.rs:96`) → `Message::Exited` (`main.rs:264`) → `pane.exited()` →
+  `child.poll_reap()` with `child == None` → `None` (`pane.rs:349-352`), so
+  `reconnect_pass` reads `unwrap_or(255)` (`remote.rs:611`) on the very next tick and
+  would retry. It is set because it is the honest status of the child we just dropped,
+  not because it stops anything. **`Off` is the only real guard** — and it holds,
+  because nothing in production writes `Idle` except `start_child` (`term.rs:668`).
+  Tests assert `Off` plus "no reconnect attempt spent", never `last_exit_code`.
+* `pub fn respawn_remote_with(&mut self, program: &str, args: &[String]) -> bool` —
+  swaps `program`/`args`, calls `respawn_remote()`, restores the canonical
+  `program`/`args` **before returning**, so the explicit argv can never reach
+  `session::save` and be replayed by a later auto-reconnect (D7: session file format
+  untouched).
+* `remote_disconnected()` stays as it is (`exited.is_some()`), so the dead-pane key
+  table still works on a killed pane.
+
+**`src/app.rs`** — **D4 and the explicit connect**.
+
+* `kill_remote_pane(tab, pane) -> bool`: after the `binding_is_valid` refusal,
+  * lock the pane, `kill_remote_child()` — `Off` is set **before** the ssh kill is
+    spawned, so no `reconnect_pass` tick can race the kill and no local attach child is
+    left orphaned;
+  * `spawn_kill(…)`;
+  * toast `"killed {session} on {host} — Enter reconnects"` (or, when `spawn_kill`
+    returns false, the existing refusal toast).
+  The pane stays as a killed pane; only `Enter` revives it.
+* `kill_active_remote_pane()` keeps closing the pane after a successful spawn (D4
+  allows it) and its toast says so.
+* `stop_remote_reconnect()` gains **one guard: `if reconnect == Off { return; }`, no
+  toast** — **review finding 5, decided here**: `Esc` on a killed pane is a **no-op,
+  not a downgrade**. Left as it is, `remote_dead_key` (`input.rs:116-130`, which keeps
+  `Esc`) would route it here and this function would silently write `Manual`
+  (`app.rs:1359-1364`), dropping the `pane_canvas` "killed (Enter reconnect)" arm
+  (`pane_canvas.rs:126-139`) and falsifying `Off`'s own doc ("only an explicit connect
+  resets it to `Idle`"). No resurrection either way (`Manual` never retries), but the
+  pane would stop telling the user it was killed. The guard sits in this function
+  rather than in the key table so no future caller can reintroduce the downgrade.
+* `connect_remote_pane(tab, pane)`: clears `Off` and uses the explicit argv —
+  `let argv = remote::attach_argv_explicit(&host, &session); let (program, args) =
+  self.ssh.pane_command(&argv); guard.respawn_remote_with(&program, &args)` (via the
+  ssh seam, so no unit test dials a host). On `respawn` failure it falls back to
+  `Manual` exactly as now.
+* `respawn_waiting(host)`: same explicit respawn (justified in §0 — every pane in that
+  state got there from a user action).
+* Tests: killing a **connected** remote pane sets `Off`, `exited`, drops the child, and
+  spends no reconnect attempt across three `reconnect_pass` calls; `Enter` after a kill
+  clears `Off` and spawns the explicit command (assert the recorded argv carries
+  `attach_cmd_explicit`); a killed pane leaves `remote::pending()` false; and
+  **`stop_remote_reconnect` on a killed pane leaves `reconnect == Off`** (with the
+  canvas still offering "killed (Enter reconnect)"), while on a `Waiting` pane it still
+  drops to `Manual` — the pin for finding 5.
+
+**`src/input.rs`** — D5. `remote_dead_key` keeps `k`/`Enter` exactly as they are, and keeps
+`Esc` too — the `Off` guard in `stop_remote_reconnect` (§1, `src/app.rs`) is what makes `Esc`
+a no-op on a killed pane. Add one test: with a *connected* remote pane, `Ctrl+Shift+K` kills
+it (via the recording ssh double) — i.e. the kill no longer needs the pane to be dead or the
+palette to be open. And state the known-and-accepted routing: on a **dead** pane
+`remote_dead_key` returns `true` for **every** key (`input.rs:51`, before `keymap::handle`),
+so `Ctrl+Shift+K` is swallowed there too — that is why `k` stays in the dead-pane table, and
+with the chord working on a live pane **D5 is still met**.
+
+**`src/keymap.rs`** — D5's dedicated chord. `Ctrl+Shift+K` is unbound on the branch
+(`ctrl(k,m,K)` → `ClearTerminal` requires *no* shift, so
+`mods_match` keeps them distinct; `Ctrl+Shift+P/C/V/D/W/T` are taken, `K` is not).
+Add to `global_binds`, next to the other `ctrl_shift` arms:
+`_ if ctrl_shift(k, m, K) => Action::KillRemoteSession,`
+plus a keymap test that `Ctrl+Shift+K` yields that action and `Ctrl+K` still yields
+`ClearTerminal`.
+
+**`src/palette.rs`** — the existing verb gains its chord in the label:
+`PaletteItem::new("Kill Remote Session", "Session", Some("Ctrl+Shift+K"), KillRemoteSession)`.
+No gating change is needed: `kill_active_remote_pane` is already reachable for a
+connected pane; D5 is about not needing the palette at all.
+
+**`src/pane_canvas.rs`** — `remote_status` gets one arm before the `(_, true)` arm:
+`(ReconnectState::Off, _) => Some(format!("ssh {host} — killed (Enter reconnect)"))`,
+so a killed pane says so instead of reusing the "disconnected" line.
+
+**`PROGRESS.md`** — one entry for the job (the repo's convention), one line.
+
+### 2. How it is verified
+
+**Run everything from the CODE card's own worktree** — `$HERMES_KANBAN_WORKSPACE`, with
+`wt/kill-durable-session-final` checked out — and never from another card's worktree or a
+`/var/build/.../t_<someone-else>` tree: stage 3's changes exist only in its own checkout, so
+a gate run elsewhere tests a tree that has none of them. Use the repo's own `shell.nix`, and
+**`CARGO_TARGET_DIR=/var/build/ghostwave-<your card id>`** (per card, never shared, never the
+worktree), with every compile through the build gate:
+
+```
+CARGO_TARGET_DIR=/var/build/ghostwave-<your card id> \
+  nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test"
+# expected: all root-crate unit+integration tests pass, including the new
+# src/remote.rs script tests, src/keymap.rs, src/app.rs and src/input.rs ones.
+
+CARGO_TARGET_DIR=/var/build/ghostwave-<your card id> \
+  nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test --manifest-path ghostd/Cargo.toml"
+# expected: ghostd lib unit tests (incl. the new tombstone test) and all
+# ghostd/tests/lifecycle.rs tests pass, incl. the new ones and the rewritten kill test.
+
+CARGO_TARGET_DIR=/var/build/ghostwave-<your card id> \
+  nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo clippy --all-targets"
+CARGO_TARGET_DIR=/var/build/ghostwave-<your card id> \
+  nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo clippy --all-targets --manifest-path ghostd/Cargo.toml"
+# expected: no warnings introduced by this diff.
+```
+`rc 3` from the gate = another build holds the lock → comment and `kanban_block(kind=
+"transient")`, do **not** compile. `rc 4` = RAM floor → retry once, then block. Both
+target dirs are per-card, under `/var/build`, never the worktree.
+
+Targeted runs, for fast iteration and for the card's evidence:
+```
+… cargo test --lib -- remote::        # script shape + exit-code mapping
+… cargo test --lib -- keymap::        # the new chord
+… cargo test --lib -- remote_kill     # app/input kill-path tests
+… cargo test --manifest-path ghostd/Cargo.toml --test lifecycle
+```
+
+**The manual end-to-end check that actually runs on orac** (no GUI, no real ssh: the
+daemon binary driven directly, in a throwaway `HOME` so the real cache and
+`~/.local/share/ghostwave` are never touched):
+
+```bash
+H=/var/build/ghostwave-<your card id>/manual-home
+# state_dir() honours GHOSTWAVE_STATE_DIR (ghostd/src/lib.rs:262-269) — left set, the
+# ~/.local/share/ghostwave assertion below would be about a directory nothing wrote.
+unset GHOSTWAVE_STATE_DIR
+rm -rf "$H"; mkdir -p "$H/.cache/ghostwave"
+cp /var/build/ghostwave-<your card id>/debug/ghostd "$H/.cache/ghostwave/ghostd-aarch64"
+export HOME=$H; BIN=$H/.cache/ghostwave/ghostd-aarch64
+$BIN new demo;                        # exit 0
+$BIN attach demo & sleep 1; kill %1   # bash job spec — run this block under bash, not sh
+$BIN kill demo                        # exit 0, "ghostd: killed 'demo'"
+ls "$H/.local/share/ghostwave"        # demo.killed present; no .sock/.pid/.log
+for i in 1 2 3; do                    # ≥2 reconnect windows
+  $BIN attach demo; echo "attach rc=$?"   # rc=5 every time, never 1, never a new daemon
+  $BIN list; echo "list rc=$?"            # empty: nothing recreated
+  sleep 3
+done
+$BIN new demo;   echo "new rc=$?"     # non-zero, stderr names unkill
+$BIN new --force demo; echo "force rc=$?"  # 0 — the explicit override works
+$BIN kill demo; $BIN unkill demo; $BIN new demo   # 0 — the explicit-connect path works
+
+# the successor case (finding 2) is NOT hand-reproducible: it needs a `new` to bind in the
+# gap between `kill`'s state removal and its tombstone write. It is covered by the new
+# `a_successor_report_skips_the_sweep` test; a manual probe would be racy by construction and
+# is not claimed here.
+```
+The **only** half not exercised on orac is an iced window over a real ssh connection;
+the pane-level behaviour is covered by the unit tests through the `SshRunner` seam, and
+the real two-window check is recorded as `NEEDS-VULCAN:` in the stage-3 summary and on a
+follow-up card, not claimed as done here.
+
+### 3. Scope edges
+
+Smallest honest scope: the eleven source files above, plus `PROGRESS.md`. Explicitly
+**not** done in S1:
+
+* **D6** — the daemon still replays the whole log and the front end still pushes it
+  through an unbounded channel. Consequence, stated up front: after S1 a **kill is
+  reachable** (no `remote_pane_disconnected` gate, no palette needed) but on a pane that
+  is mid-flood the chord still waits for the queue to drain. That is S2's job and the
+  reason S2 exists; it must not be claimed as fixed by S1.
+* No replay resume offset, no multiplexing, no `[remote]` config key, no change to plain
+  `ssh <host>` panes, no change to the session-file format (the `Off` state is runtime
+  only; a restored pane still comes back `Manual` and disconnected, as the existing
+  `ui_session.rs:604` test pins).
+* No change to `ghostd kill`'s signal ladder or to `recover_session`.
+* No upstream touch, no `master` push, no PR, no runtime cap.
+
+**And the honest boundary above all of them — S1 is source-only (review finding 1).** Every
+`ghostd/` change in §1 does nothing on any host until a **separate `NEEDS-VULCAN:` card**
+rebuilds **both** embedded assets (`scripts/build-ghostd.sh both`) and **then** moves **both**
+manifests to `0.1.4` — in that order, never the reverse (§5). `assets/` is already stale:
+last built at `6ebd0cb` (2026-08-19) while `ghostd/src/` moved on at `1bf02ea`, `d57b0de`,
+`6d82359` and `72e9695` with no bump; and `upload_ghostd` **skips the upload** whenever the
+host's `$BIN --version` already equals the app's (`version_check`, `remote.rs:467-472`; the
+skip at `:517-520`). So today every host keeps its 0.1.3 daemon, `attach` returns 1 and its
+`new` recreates — the reported symptom persists there. S1 therefore makes **no `Cargo.toml`
+and no `assets/` edit**: the app half (kill reachable, `Off`, `5 → exit 0`, conditional sweep)
+is real on orac as soon as it lands, the daemon half (tombstone, `unkill`, `--force`, `6`) is
+not — and the stage-3 summary must say so in exactly those words.
+
+### 4. Risks and unknowns, each with the check that resolves it
+
+| Risk | Check that settles it |
+|---|---|
+| **Where the tombstone lives.** If the app ever needed to read it, two clients could disagree on `state_dir`. | It is only ever read by `ghostd`, from the same `state_dir()` as the socket/pidfile/log, and the app learns the state solely from exit `5`. Check: `grep -rn "killed_path\|is_killed" src/` must find **no** hit outside `ghostd/`. |
+| **An old daemon without `ATTACH_KILLED`.** It returns `1`, which still means "create me". | **Two old daemons, and only one is covered by S1.** (a) A daemon from this tree's *previous* build is caught by `new`'s tombstone refusal, so `1 → new (refused) → exit 1` cannot resurrect — it only burns reconnect attempts. (b) A **stale same-version** daemon — what every host actually runs today — is **not** covered: `version_check` (`remote.rs:467-472`) passes because both crates are still `0.1.3`, so `upload_ghostd` skips, `attach` runs against a daemon with no tombstone code, returns 1, and the script's `new` recreates the session. **The round-1 wording ("attach and `new` are always the same, new, binary") was wrong** and is replaced by §3's boundary: S1 changes no host's behaviour until the `NEEDS-VULCAN:` asset rebuild at 0.1.4. Check: a lifecycle test that asserts `new` refuses **without** consulting `attach` at all. |
+| **Tombstone written before the state is gone** would let a window exist where neither the kill nor the recreate is blocked. | The window exists and **S1 does not claim otherwise**: the order is fixed (kill → verify death → remove state → remove log → tombstone), so between the removal and the write a name is briefly neither killable nor blocked. What S1 changes is that a `new` landing in it is **detected** (pidfile re-read → exit `6` → no sweep → no tombstone, §1) rather than shot and tombstoned. Check: the lifecycle test asserts `.killed` exists **and** `.sock`/`.pid`/`.log` do not after one `kill`; the detection has its own test. |
+| **`pkill -9 -f` sweeping a successor.** `kill_cmd` kills then sweeps by pattern. | **The window is real today and wide** (review finding 2): `cmd_kill` removes state → removes log → writes the tombstone, so a concurrent `new`/`attach_cmd` landing in that gap sees `NoSession`, binds, and `daemonize` (fork+setsid+fork, **no exec**, `ghostd/src/lib.rs:431-454`) leaves an argv that still matches `kill_pattern` (`remote.rs:227-229`) — the following `pkill -9` SIGKILLs the session the user just started, leaving `.sock`/`.pid` with no tombstone. S1 makes the sweep **conditional**: `cmd_kill` re-reads the pidfile and exits `6` when another daemon owns the name, and `kill_cmd` skips `pkill` on `6` only (§1). That closes the reported path; it does **not** close the check-then-act gap between the last ownership read and the remote `pkill` (~one ssh round-trip), and this plan says so explicitly rather than asserting it closed: fully closing it needs a lock file, which is out of S1's scope and **referred to stage 3** — stage 3 must not describe the window as closed either. Check: the updated `the_kill_command_escalates_and_anchors_its_orphan_sweep` (`remote.rs:941-960`) plus `a_successor_report_skips_the_sweep`. |
+| **`--force` short-circuiting the probe**, i.e. clearing a live session's name. | Clear happens after `bind_listener` succeeds, so a healthy/wedged daemon is still handled first. Check: lifecycle test `new --force` against a **live** session exits non-zero with "already exists", and no tombstone is created. |
+| **`Off` making the UI stop ticking while a pane still needs the user.** | `remote_pending_pane` excludes `Off`, so no busy-spin; the pane's own `exited` label and `Enter` handler are not tick-driven. Check: an app test asserting `remote::pending()` is false with a killed pane, and that `Enter` (a key event, not a tick) still revives it. |
+| **The explicit argv leaking into the saved session**, which would make every later auto-reconnect run `unkill`. | `respawn_remote_with` restores `program`/`args` before returning, and `session::save` reads them afterwards. Check: a test that respawns explicitly and then asserts the pane's `program`/`args` equal `remote::attach_argv(...)`; plus the existing session round-trip test stays green. |
+| **Two crates, one `CARGO_TARGET_DIR`.** | Root and `ghostd` are separate packages (no workspace); using one target dir for both is what the card's gate line does. If it produces a stale-artefact oddity, give `ghostd` its own subdirectory — a change to the command, not to the plan. |
+
+### 5. What stage 3 (CODE) must do, in order
+
+1. `ghostd/src/lib.rs`: `ATTACH_KILLED`, `KILL_SUPERSEDED`, `killed_path`/`is_killed`/`write_tombstone`
+   (+ the no-daemon variant)/`clear_tombstone`, and the one unit test.
+2. `ghostd/src/main.rs`: `cmd_kill` ordering **with the successor report (`6`) and the
+   pidfile re-read before the tombstone**, `cmd_new --force` refusal/clear, `cmd_attach`
+   exit 5, `cmd_unkill`, usage and argument parsing.
+3. `ghostd/tests/lifecycle.rs`: the four new tests and the rewrite of
+   `a_kill_leaves_no_state_behind`; run `cargo test --manifest-path ghostd/Cargo.toml`
+   through the gate. **This is the point where "a kill is final" is proved** — do not
+   go further on a red daemon.
+4. `src/remote.rs`: `attach_script`/`attach_cmd_explicit`/`attach_argv_explicit`, the
+   `5 → exit 0` line, the `Off` exclusions in `remote_pending_pane` and `reconnect_pass`,
+   the **conditional sweep in `kill_cmd`**, the updated pattern test and
+   `a_successor_report_skips_the_sweep`.
+5. `src/term.rs` (`Off`), `src/pane.rs` (`kill_remote_child`,
+   `respawn_remote_with`), `src/app.rs` (`kill_remote_pane`, `connect_remote_pane`,
+   `respawn_waiting`, the `Off` guard in `stop_remote_reconnect`), `src/pane_canvas.rs`
+   (`Off` label).
+6. `src/keymap.rs` (the chord) + `src/palette.rs` (the label) + `src/input.rs` (the
+   connected-pane kill test) — D5.
+7. Full `cargo test` (root and `ghostd`), `clippy --all-targets` both, then the manual
+   script of §2 with its raw output pasted on the card.
+8. `PROGRESS.md` entry; commit; push the **job branch** (`wt/kill-durable-session-final`)
+   with `fleet_push.sh`; hand stage 4 to `review` with the split metadata
+   (`sitting: 1 of 2`, `next_sitting: <S2 CODE card>`).
+9. Record `NEEDS-VULCAN:` for the real two-window GUI check on a follow-up card — do not
+   claim it verified on orac.
+
+If the run runs out of budget mid-way, the safe stopping point is **after step 3**: D2+D3
+alone end the resurrection (a killed session's `attach` returns 5 → the script exits 0 →
+`reconnect_pass` sees a clean exit → `Manual`), and D1/D4/D5 are then a second sitting on
+the same branch. Ship what is green, never a half-wired `Off`.
+
+**S1 is source-only — no host behaves differently when this card is green (review finding
+1).** The daemon half (every `ghostd/` change in §1) is inert on every host until the
+**separate `NEEDS-VULCAN:` card** does two things **in this order**: `scripts/build-ghostd.sh
+both` rebuilds `assets/ghostd-x86_64` **and** `assets/ghostd-aarch64`, then `Cargo.toml:3`
+and `ghostd/Cargo.toml:3` move to `0.1.4` in one commit, and the app is rebuilt to embed
+them. Reversing that order bricks every durable pane with "ghostd missing/stale — reconnect
+to upload" (§3). The assets are **already stale today** — `assets/` last built at `6ebd0cb`
+(2026-08-19) while `ghostd/src/` moved at `1bf02ea`, `d57b0de`, `6d82359` and `72e9695` with
+no bump — and `upload_ghostd` skips the upload whenever the host's `--version` already
+matches the app's (`version_check` `remote.rs:467-472`, the skip at `:517-520`), which is
+the state every host is in. So **this card edits neither `Cargo.toml` nor `assets/`**; step
+9 exists to create that card, and the stage-3 summary must state plainly that the app half
+is live on orac while the daemon half — tombstone, `unkill`, `--force`, exit `6` — reaches a
+host only through it.
+
+### 6. The bite-size split
+
+The manager's sizing is adopted, with one honest note.
+
+* **S1 = D1–D5 (this relay's CODE card, `t_129e258a`)** — the daemon protocol change,
+  the pane state, the kill path and the input routing. Twelve files, ~470 lines
+  including tests, no new dependency, no new config, no UI redesign. **One sitting, at
+  the upper bound.** The internal seam, if a sitting has to be split, is
+  *step 1–3* (tombstone + exit code + script, i.e. *a kill is final*) then
+  *step 4–6* (*a kill is reachable and honest*); the split point and the ordering are
+  already written into §5, so it can be taken without re-planning.
+* **S2 = D6 (bounded replay + responsive ingest)** — a separate stage-1 PLAN card is
+  created from this one, parented to the CODE card `t_129e258a`, on the same branch, and
+  must not re-plan S1.
+
+### 7. What stage 2 has to judge
+
+1. **Is `Off` the right shape** (a variant, not a bool), and does every site that
+   matters decide explicitly — `reconnect_pass`, `remote_pending_pane`,
+   `remote_pane_needs_connect`, `pane_canvas` — with no place where a killed pane is
+   silently reset to `Idle`?
+2. **Is the tombstone ordering right** — is there any window in `cmd_kill` or `cmd_new`
+   where a name is neither killable nor blocked, and is `--force` genuinely unable to
+   preempt a live daemon? (§1 answers the first part honestly: a brief window exists; it is
+   *detected* via the pidfile re-read and exit `6`, not assumed away.)
+3. **Is the explicit connect race-free** — does `attach_cmd_explicit` keep the
+   `unkill` *after* the version check and *before* `attach`, and can the explicit argv
+   reach the session file?
+4. **Is D3 actually the load-bearing line**, and is the old-daemon fallback (tombstone
+   in `new`) honest rather than theoretical?
+5. **Is the S1/S2 line honest** — does the plan admit that a flood still delays the
+   chord until D6, instead of claiming the owner's "wont respond to kills" is fixed?
+
+---
+
+## bounded replay and responsive ingest for durable sessions (S2)
+
+surface: files=5 lines=~350 new_deps=no
+
+Stage 1 PLAN for job `t_c230fb14`, **S2 of 2** — D6 from the S1 plan
+(`## kill a durable remote session for good — bounded replay, no resurrection`, above).
+Re-verified against `wt/kill-durable-session-final` at `c395551` (round-2 revision; the
+plan was first written at `5ba2ff8`, and `6d3f620` + the test-only `c395551` landed on top
+of it afterwards — §0 says exactly which files those moved), not against the card text.
+D6's shape is fixed by the manager (bound the replay, keep input live, no new dependency,
+`OK\n` untouched); this plan only puts it into files, tests and an order.
+
+### 0. Premises — re-checked on the branch at `c395551`
+
+| # | Card premise | Reality at `c395551` |
+|---|---|---|
+| 5a | replay is the whole ring log | **Confirmed.** `ghostd/src/main.rs:211-226` opens the log, `File::open` → `read(&mut [0u8; 32768])` → `write_all_blocking` in a loop until EOF. No cap, no offset, no line snap. The log's cap is `DEFAULT_LOG_CAP_MB = 32` MiB (`ghostd/src/lib.rs:34`), enforced in the accept loop (`main.rs:110-115`). |
+| 5b | the front end pushes that at the UI in 256 KiB units through an unbounded channel | **Confirmed.** `src/pty_bridge.rs:16` `COALESCE_CAP = 256 * 1024`; extend-then-coalesce loop `:60-86`; `fmpsc::unbounded` at `:52` (spawn) and `:117` (idle); `stream()` maps to `Message::Output` (`:131`). The app's arm is `src/main.rs:256-263` → `pane.ingest` (`src/pane.rs:373-385`: log write, `scan_queries`, `vt_write`, `flush_response`). Keys arrive on a *different* subscription (`iced::event::listen_with(key_listener)`, `src/main.rs:659`) but every message is handled on the same update loop, so one 256 KiB `vt_write` + `refresh_search` is time a key waits. |
+| 5c | a reconnect that dies mid-replay re-replays from byte 0 | **Confirmed** by construction: replay always starts at the file's first byte, and the log is only discarded by `new`/`kill`, so the next attach repeats the identical prefix. Bounding the replay removes the loop this causes. |
+| 6 | `src/pty.rs` reader is already bounded | **Confirmed, and it matters:** `spawn_reader` uses `sync_channel(512)` (`src/pty.rs:128`), but it hands the bridge **up to 64 KiB per `PtyMsg::Data`** (`src/pty.rs:133`, `buf = [0u8; 65536]`). Only the iced side is unbounded, so the pty→app hop already has backpressure to build on — and the 64 KiB read is why §1 splits an over-cap first chunk instead of trusting the coalesce loop. |
+| 8 | `RemoteConfig` untouched | **Confirmed.** `{auto_reconnect, reconnect_attempts, reconnect_delay_secs, durable_ssh_placement}`, `src/config.rs:45-56`. This plan adds no key (D7). |
+
+Two things the card did not say, both load-bearing for stage 3:
+
+* **The S1 commits landed on 3 of the 5 files this plan changes — but not on the code it
+  rewrites.** `6d3f620` (the S1 FIX, committed after this plan's `5c464a5`) touches
+  `ghostd/src/lib.rs` (+77: `is_killed`, the tombstone writers, `clear_tombstone`),
+  `ghostd/src/main.rs` (+50: hunks at the `use nix` import list of that diff, `cmd_new`,
+  `cmd_kill` and the help text) and `ghostd/tests/lifecycle.rs` (+90: `Sandbox::remove_state_dir`,
+  `a_kill_records_its_tombstone_even_when_the_state_dir_does_not_exist_yet`,
+  `an_unkill_whose_tombstone_will_not_clear_fails`,
+  `a_force_new_whose_tombstone_will_not_clear_does_not_daemonize`), plus `src/app.rs` (not in
+  this plan's file list). `c395551` is test-only and touches `ghostd/tests/lifecycle.rs` again
+  (`settled_log` + `a_busy_attach_is_not_reported_as_ended`). **Neither commit has a hunk
+  inside `handle_client` (`main.rs:144-342`) or its replay step (`:211-226`), and neither
+  touches `src/pty_bridge.rs` or `src/input.rs`** — so the load-bearing premise survives (the
+  replay rewrite steps around nobody); what the two commits do move is the line numbers
+  (re-derived at `c395551` in §0/§1) and the test baseline (§2, §5). Stage 3 rebases on
+  `c395551`, not on the commit this section was first written against.
+* **`ghostd new <name> <cmd…>` silently ignores `<cmd>`.** `cmd_new` takes `cmd` and
+  `main.rs:411` calls `accept_loop(listener, name, log_cap, first_attach_secs)` — `cmd`
+  never reaches `spawn_child(&[])` (`main.rs:48`). Pre-existing, not this card's job, but it
+  means **no verification here may rely on `ghostd new name seq …`**; the session is
+  driven by attaching and typing into the login shell (see §2, manual check).
+
+### 1. What changes, file by file
+
+**`ghostd/src/lib.rs`** — one constant and one helper, both shared by the daemon and its
+tests.
+
+```rust
+/// Most log bytes a freshly attached client is replayed. The ring log can hold
+/// far more; showing the tail is what a terminal attach is for.
+pub const REPLAY_TAIL_BYTES: u64 = 256 * 1024;
+
+/// The bytes to replay to a newly attached client: at most `cap` trailing bytes
+/// of the log, started just after the first line break inside that window so the
+/// replay does not begin mid-line. A log no larger than `cap` is returned whole.
+/// Best-effort — an unreadable log replays nothing.
+pub fn replay_tail(path: &Path, cap: u64) -> Vec<u8>;
+```
+
+Contract, in order:
+
+1. `len = metadata(path).len()`; if that fails, return `vec![]`.
+2. `if len <= cap` → read the whole file (this is today's behaviour for a small log, kept
+   deliberately: no snap, because there is no byte to drop and a log with no newline at all
+   must still be replayable).
+3. Otherwise `start = len - cap`, `seek(Start(start))`, then `f.take(cap).read_to_end(&mut buf)`
+   — **`take(cap)` is the guarantee, not the metadata**: the accept loop can append between
+   the `metadata` call and the read, and the replay must stay bounded anyway.
+4. Snap forward: `if let Some(i) = buf.iter().position(|&b| b == b'\n') { buf.drain(..=i); }`.
+   A tail with no line break at all is returned as-is — it is still bounded, and a single
+   line longer than the bound has no boundary to snap to (documented in the doc comment).
+5. Return `buf` (possibly empty if the window began with a newline as its last byte).
+
+Unit tests (in the existing `mod tests`, using the `state_dir_for` temp-dir helper):
+`a_log_smaller_than_the_bound_is_replayed_whole`, `an_oversized_log_replays_at_most_the_bound_and_starts_on_a_line`,
+`a_tail_with_no_line_break_is_still_bounded`, `an_empty_log_replays_nothing`.
+
+**`ghostd/src/main.rs`** — the replay step only.
+
+* Replace `handle_client` step 3 (`:211-226`) with:
+
+  ```rust
+  // 3. Replay a bounded tail of the log — history continuity without wedging
+  //    the attach on a huge scrollback (or re-replaying it on every retry).
+  let replay = replay_tail(log_file, REPLAY_TAIL_BYTES);
+  if !replay.is_empty() && write_all_blocking(stream.as_raw_fd(), &replay).is_err() {
+      return;
+  }
+  ```
+
+* Steps 1 and 2 (`SIZE` wait, `set_term_size`, the `OK\n` ack, `:163-209`) are **not
+  touched** — the ack keeps its meaning ("the daemon is alive and has applied your size"),
+  it is still written *after* the size is applied and *before* any history, so an attach
+  still fails fast against a wedged daemon. The bound changes how many bytes follow the
+  ack, never what the ack is or when it is sent. `probe_session`/`recover_session`
+  (`lib.rs:114,154`) only read the ack, so they are unaffected.
+* Import list: drop `File` (`std::fs`) and `Read` (`std::io`) — the replay site was their
+  only user — and add `replay_tail, REPLAY_TAIL_BYTES` to the `use ghostd::{…}` list.
+
+**`ghostd/tests/lifecycle.rs`** — the end-to-end bound, on the real binary.
+
+* Add a raw-bytes attach helper after `Attach` (`struct Attach` `:262-266`, `impl Attach`
+  `:268-308` at `c395551` — the card's `:238` is `impl Drop for Sandbox`, which drifted),
+  because `Attach` drains
+  through `String::from_utf8_lossy` and a byte budget must be counted in bytes:
+  `fn attach_raw(&self, name: &str) -> RawAttach` collecting into `Arc<Mutex<Vec<u8>>>`,
+  with `fn len(&self)`, `fn bytes(&self)`, `fn wait_quiet(&self, quiet: Duration, max:
+  Duration)` (return the buffer once it has not grown for `quiet`), and `write`/`kill` the
+  same way `Attach` has them.
+* New test `an_attach_replays_only_a_bounded_tail` (`Sandbox::new("tail")`):
+  1. `new_session("s")`, attach, write `seq 1 400000; echo TAIL-MARKER\n`, wait for the
+     marker, drop the attach (the daemon keeps the shell and the log).
+  2. Poll `fs::metadata(sandbox.path("s.log")).len()` until `> 1 MiB` (bound 10 s) — the
+     log is far past `REPLAY_TAIL_BYTES`.
+  3. Attach raw; `wait_quiet(300 ms, 15 s)`; assert
+     `received.len() as u64 <= REPLAY_TAIL_BYTES + 4096` (slack for the shell's prompt and
+     echo of the next command), assert `received` contains `TAIL-MARKER` (the *newest*
+     bytes were kept, not the oldest), and assert the first line is a whole line:
+     `let nl = received.iter().position(|&b| b == b'\n')`, `first_line = &received[..nl]`,
+     every byte of `first_line` (after trimming `\r`) is an ASCII digit.
+  4. Write `echo LIVE-MARKER\n` on the same client and `expect` `LIVE-MARKER` within 10 s —
+     live relay still works after the truncated replay.
+
+**`src/pty_bridge.rs`** — bound what reaches the UI and stop growing a queue for a replay.
+
+* `COALESCE_CAP`: `256 * 1024` → `32 * 1024`, and the doc comment says exactly what it now
+  guarantees: "Cap, in bytes, on **every** coalesced output message this bridge sends. The
+  coalesce loop stops extending past it, and a reader chunk larger than the cap is split
+  before it is sent, so one iced update's `vt_write` never exceeds it — that is the longest a
+  key can wait behind one update." (Today's comment claims a per-update bound the code does
+  not have: `spawn_reader` hands over up to 64 KiB per `PtyMsg::Data` (`src/pty.rs:133`) and
+  only the coalesce *loop* is capped (`:63`), so the first chunk goes out whole. This
+  revision takes **option (a)** of review finding D2 — split an over-cap first chunk before
+  `send` — so the claim becomes true rather than being restated weaker. That adds one
+  behaviour ("cap every message, splitting when needed") to the same file and the same gate
+  run: S2 stays one sitting, daemon half then front-end half if stage 3 must split it.)
+* `const COALESCE_QUEUE: usize = 64;` — at most 64 × 32 KiB = 2 MiB in flight between the
+  bridge thread and the UI, a *hard* bound now that every message is ≤ `COALESCE_CAP`,
+  instead of an unbounded `Vec` queue.
+* `Slot`'s field types change with the bounded channel (review finding **D3**): `rx` at
+  `:31`, `Mutex<Option<fmpsc::UnboundedReceiver<BridgeMsg>>>` →
+  `Mutex<Option<fmpsc::Receiver<BridgeMsg>>>`; `keepalive` at `:35`,
+  `Option<fmpsc::UnboundedSender<BridgeMsg>>` → `Option<fmpsc::Sender<BridgeMsg>>`.
+  Compile-forced by the channel swap, but it is part of this file's diff and stage 4 will
+  read it.
+* `fmpsc::channel::<BridgeMsg>(COALESCE_QUEUE)` in `spawn` (`:52`) and in `idle` (`:117`)
+  instead of `fmpsc::unbounded`. Do **not** use `iced::futures::executor::block_on`: iced
+  depends on `futures` with `default-features = false, features = ["std", "async-await"]`
+  (`iced_futures-0.14.0/Cargo.toml:51-57`), so the `executor` module is not compiled in.
+  Instead add two helpers, used for every send:
+
+  ```rust
+  /// Hands `msg` to the UI, waiting (1 ms at a time) while the queue is full so a
+  /// flood applies backpressure to the pty instead of growing a queue nobody asked
+  /// for. Returns false once the UI side is gone.
+  fn send_blocking(tx: &mut fmpsc::Sender<BridgeMsg>, mut msg: BridgeMsg) -> bool {
+      loop {
+          match tx.try_send(msg) {
+              Ok(()) => return true,
+              Err(e) if e.is_full() => {
+                  msg = e.into_inner();
+                  std::thread::sleep(std::time::Duration::from_millis(1));
+              }
+              Err(_) => return false,
+          }
+      }
+  }
+
+  /// Sends `buf` as one or more `COALESCE_CAP`-sized data messages, then empties it.
+  /// A single reader chunk can exceed the cap (`spawn_reader` reads up to 64 KiB,
+  /// `src/pty.rs:133`), so the split is what makes "at most `COALESCE_CAP` per
+  /// `Message::Output`" true instead of merely typical. Returns false once the UI
+  /// side is gone.
+  fn send_data(tx: &mut fmpsc::Sender<BridgeMsg>, buf: &mut Vec<u8>) -> bool {
+      let mut start = 0;
+      while start < buf.len() {
+          let end = (start + COALESCE_CAP).min(buf.len());
+          if !send_blocking(tx, BridgeMsg::Data(buf[start..end].to_vec())) {
+              return false;
+          }
+          start = end;
+      }
+      buf.clear();
+      true
+  }
+  ```
+
+  The `PtyMsg::Data` arm becomes `if !buf.is_empty() && !send_data(&mut tx, &mut buf) {
+  return; }`, replacing the `tx.unbounded_send(… std::mem::take(&mut buf))` at `:77-81`.
+  Every other `tx.unbounded_send(...)` in the thread (`:83, :88, :92, :96`) becomes
+  `if !send_blocking(&mut tx, …) { return; }`. Backpressure then runs the existing chain:
+  bridge thread waits → the reader's `sync_channel(512)` fills → the reader thread blocks
+  in `send` → the pty buffer fills → the flooding program blocks on write. That is what a
+  terminal does; **terminal output is never dropped**.
+* `stream()` (`:127-136`) is unchanged apart from the receiver type — a bounded
+  `fmpsc::Receiver` is still a `Stream`, so the `map` from one `BridgeMsg` to one
+  `Message::Output` stays; only the message size and queue depth change.
+* `#[cfg(test)] mod tests` (the file has none today):
+  * `a_replay_sized_burst_arrives_as_bounded_messages` — feed **a 96 KiB first chunk** (one
+    and a half caps: larger than any message may be, which is the only feed that can make the
+    `<= COALESCE_CAP` assertion fail — 4 KiB chunks always coalesce to exactly the cap),
+    then 4 KiB chunks up to 1 MiB total, through `sync_channel`, and drive `stream()` with a
+    hand-rolled poll loop
+    (`std::task::Waker::noop()` + `Context::from_waker`, 1 ms sleep on `Pending`; no
+    executor needed). Assert every `Message::Output` payload is `<= COALESCE_CAP`, the
+    concatenation equals the input exactly, and the message count is
+    `>= 1 MiB / COALESCE_CAP` (a replay is many updates, not one blob). The poll loop runs
+    a stand-in for the key path (increment a counter) after each message and asserts it ran
+    once per message: the drain yields between updates.
+  * `a_full_queue_backpressures_the_bridge` — send `COALESCE_QUEUE * COALESCE_CAP + 64 KiB`
+    from a feeder thread while nobody polls the stream; after 300 ms assert the feeder has
+    **not** finished (it cannot, by construction) and that the reader side has backed up;
+    then drain and assert every byte arrives in order.
+
+**`src/input.rs`** — one test at the real ingest/dispatch seam.
+
+* `a_replay_sized_ingest_leaves_the_next_key_working`: `state()`, take the active pane,
+  `guard.ingest(&vec![b'x'; 32 * 1024])` (exactly one maximal replay update), drop the
+  guard, then `press(&mut s, Key::PageUp, Mods::SHIFT)` after `fill_scrollback(&mut s, 100)`
+  and assert the scrollbar offset moved — the next key is still dispatched after a
+  maximal-sized output update. (No wall-clock assertion: the bound is proven structurally
+  by the bridge test, and a timing assertion on a shared 4-core box is a flake, not a
+  measurement.)
+
+Nothing else changes. In particular `src/main.rs`'s `Message::Output` arm, `src/pane.rs`,
+`src/remote.rs`, `src/config.rs`, `src/session.rs` and the daemon's live relay
+(`main.rs:228-341`) are untouched.
+
+### 2. How it is verified (stage 3 runs these and pastes the real output)
+
+From the repo root, on the job branch. `CARGO_TARGET_DIR` must belong to **the executing
+card alone**, never another card's directory — the first draft of this plan hardcoded the PLAN
+card's id, which is exactly what stage 3 must not do. Note that **the per-task id variable is not
+present in a worker's shell**: `scrub_kanban_env` in `tools/environments/local.py` strips the
+`TASK`, `RUN_ID`, `CLAIM_LOCK` and `GOAL_*` keys from every local child env, so only `BOARD`,
+`BRANCH`, `DB`, `WORKSPACE`, `WORKSPACES_ROOT` and `CLAIM_TTL` survive. Derive the id from
+`$HERMES_KANBAN_WORKSPACE`, whose last path component is this card's own worktree directory
+(`…/.worktrees/t_<card id>`), and let the assertion below fail loudly rather than silently
+collapsing to the shared bare prefix `/var/build/ghostwave-`:
+
+```
+# Per-card target dir: the worktree basename is this card's id (t_<id>).
+export CTD=/var/build/ghostwave-${HERMES_KANBAN_WORKSPACE##*/}
+# Assert the derivation happened: the suffix must be non-empty and a single path component.
+case "${CTD#/var/build/ghostwave-}" in
+  ''|*/*|.) echo "CTD='$CTD' is not a per-card dir; export CTD=/var/build/ghostwave-<your card id> by hand" >&2; exit 1;;
+esac
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test"
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test --manifest-path ghostd/Cargo.toml"
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo clippy --all-targets"
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo clippy --all-targets --manifest-path ghostd/Cargo.toml"
+```
+
+Both manifests are needed: the root run does not build `ghostd`'s tests and the `ghostd/` run
+does not build the app's.
+
+Expected counts, stated against the **branch-tip baseline at `c395551`** so stage 3 can
+reconcile instead of guessing:
+
+| suite | baseline at `c395551` | this plan adds | expected after S2 |
+|---|---|---|---|
+| root bin (`cargo test`) | 201 (unchanged since `5ba2ff8`: `src/` carries the same 294 `#[test]` at both revisions) | 2 `pty_bridge` + 1 `input` | **204** |
+| root lib | 93 | 0 | **93** |
+| `ghostd` lifecycle | **12** | 1 (`an_attach_replays_only_a_bounded_tail`) | **13** |
+| `ghostd` lib | **10** | 4 (`replay_tail` unit tests) | **14** |
+
+The round-1 review card says stage 3 "will see lib 13 / lifecycle 14"; that is the same +5
+split the other way (3 lib + 2 lifecycle). This plan names **four** `replay_tail` unit tests
+and **one** lifecycle test (§1), so the numbers to reconcile against are lib 14 / lifecycle
+13. If stage 3 lands a different split it must say which named test replaced which — the
+total (+5 in `ghostd`) is what must hold, and every one of the tip's 12 lifecycle + 10 lib
+tests must still pass (none of them touches the replay step or `pty_bridge`).
+
+Record the clippy warning count *before* the change and assert it did
+not grow (the remaining ones at `c395551` are pre-existing — `dead_code` in `input.rs`,
+the `ghostd` `cmd` unused argument, and `remote.rs:736`; take the count with
+`cargo clippy --all-targets 2>&1 | grep -c '^warning'` before and after). `rc 3` from the gate = another build holds the lock →
+comment that on the card and block `transient`, never compile anyway; `rc 4` = RAM floor →
+wait and retry once, then block.
+
+Manual check on orac, no GUI needed (scratch state dir; the bound is 256 KiB so the claims
+are directly observable):
+
+```
+export GHOSTWAVE_STATE_DIR=$(mktemp -d /tmp/gw-s2-XXXX)
+B=$CTD/debug/ghostd          # after cargo build --manifest-path ghostd/Cargo.toml with the same CARGO_TARGET_DIR
+"$B" new big
+# Fill the log by driving the session's own shell (ghostd new ignores a command argument).
+( sleep 0.5; printf 'seq 1 400000; echo TAIL-MARKER-42\n'; sleep 3 ) | "$B" attach big >/dev/null
+"$B" list                                               # expect log= well above 262144B
+# Attach to the old session and measure exactly what the daemon replays.
+( sleep 2 ) | timeout 5 "$B" attach big > /tmp/gw-s2-replay.bin
+wc -c < /tmp/gw-s2-replay.bin                           # expect <= ~266240 (262144 + prompt)
+grep -c TAIL-MARKER-42 /tmp/gw-s2-replay.bin            # expect 1  (the tail, not byte 0)
+head -c 12 /tmp/gw-s2-replay.bin | od -c                # expect only digits then \r \n
+"$B" kill big
+```
+
+Before/after on the same box: at `5ba2ff8` the same measurement reads `log=` bytes
+(the full log); after S2 it reads ≤ 262144 + slack. The end-to-end GUI claim
+("the pane paints and answers a key while an old session's history streams in, and
+Ctrl+Shift+K kills it") is a **two-window manual check on the owner's laptop**, not
+something this card can run — it belongs with the existing NEEDS-VULCAN asset/rebuild card
+for this job, and stage 4/5 should record it as such rather than as verified here.
+
+### 3. Scope edges — the smallest honest change
+
+Done: a named 256 KiB replay bound snapped to a line boundary; the UI fed in 32 KiB
+updates through a 64-message bounded queue with backpressure, where "32 KiB" is a real
+per-message cap (an over-cap reader chunk is split before it is sent); tests at the daemon,
+the bridge and the ingest seam.
+
+Explicitly **not** done: replay resume offsets (the card excludes them); any protocol
+change, including the `OK\n` handshake and the `SIZE`/DCS size messages; any new config key
+or CLI flag (D7 — the bound is a constant); any new dependency; dynamic/adaptive bounds;
+bounding the daemon's live per-client buffer `client_out` (`main.rs:319-332`, which grows
+while a client is slow *during* live output — a different defect, and backpressure there
+would need a decision the card does not make); dropping terminal output under load (the
+front end backpressures instead); the session-file log replay at startup
+(`src/session.rs:439-453`); plain `ssh <host>` panes; S1's kill/tombstone behaviour; upstream.
+
+### 4. Risks / unknowns
+
+| Risk | How it is resolved |
+|---|---|
+| The byte bound starts the replay mid-escape-sequence or mid-line. | The line snap removes the mid-line case whenever the tail holds a newline; a leading partial escape is at worst one ignored sequence, and the shell's next prompt redraws the line. Covered by `an_oversized_log_replays_at_most_the_bound_and_starts_on_a_line` (first line is a whole digit run) plus the `od -c` check in §2. |
+| A tail with **no** newline (a single line longer than the bound, or `\r`-only progress output). | Nothing is snapped; the tail is returned bounded as-is. Documented on the helper and pinned by `a_tail_with_no_line_break_is_still_bounded` (exactly `cap` bytes, the file's last bytes). Accepted: bounded garbage beats an unbounded replay. |
+| Snapping lands on an empty result (the window begins with `\n` as its last byte). | `replay_tail` returns empty, `handle_client` skips the write, live relay starts immediately. Correct (there is nothing to show) and cheaper than today. |
+| The log grows between `metadata` and the read, so the replay exceeds the bound. | `f.take(cap)` caps the read; the test writes `> 1 MiB` and asserts `<= bound + 4096`, so a regression here fails. |
+| Bounding the daemon alone is not enough — a 256 KiB replay still arrives as one 256 KiB `vt_write`. | Both halves are planned: `COALESCE_CAP` 32 KiB and the bounded queue. `a_replay_sized_burst_arrives_as_bounded_messages` feeds a first chunk larger than the cap and fails if a message ever exceeds `COALESCE_CAP`. |
+| A split inside a reader chunk cuts an escape sequence or a UTF-8 character in half. | Harmless: `Message::Output` reaches `pane.ingest` → `vt_write` (`src/pane.rs:381`), and the Ghostty parser is stateful across calls — it already sees arbitrary boundaries because the daemon writes the log in 32 KiB pieces and the reader reads up to 64 KiB. The split only chooses different boundaries, never reorders or drops bytes (the test asserts the concatenation equals the input exactly). |
+| `iced::futures` has no executor, so `block_on`/`.send().await` is unavailable. | Verified in the registry manifest (`iced_futures-0.14.0/Cargo.toml` sets `default-features = false`); the plan uses `try_send` + a 1 ms sleep loop and needs no feature flag. |
+| A full queue blocks the bridge thread while its pane is being torn down. | `send_blocking` returns `false` on `TrySendError::disconnected` and the thread exits, exactly as today's `unbounded_send(...).is_err()` path did. |
+| The reader thread stalls with the queue full, so the pty child blocks on write. | That is the intended backpressure chain (§1), and the child's output is still being logged by the daemon on the remote side; a local pane's child simply runs slower while the UI drains. No new deadlock: the UI always polls the stream while the pane exists. |
+| `refresh_search` cost grows with more, smaller messages (8× the render-state rebuilds per MiB while a search is open). | `refresh_search` returns immediately unless `search.active() && search.dirty` (`src/pane.rs:497-500`), so the cost exists only while searching, and it was already paid per message at 256 KiB. |
+| `tests/flood_throughput.rs` budget moves. | It does not: that test drives `Pty::spawn_reader` (`src/pty.rs`, untouched) and asserts on the reader alone, not the bridge. No threshold changes. |
+| The new lifecycle test is timing-sensitive (how long to wait for 1 MiB of log, or for the replay to finish). | The replay is read to quiescence (`wait_quiet`) rather than after a fixed sleep, and the size assertion keeps 4 KiB of slack for the prompt. |
+
+### 5. What stage 3 (CODE) must do — ordered
+
+1. `ghostd/src/lib.rs`: add `REPLAY_TAIL_BYTES` + `replay_tail` with the §1 contract and
+   its four unit tests; run `cargo test --manifest-path ghostd/Cargo.toml --lib`.
+2. `ghostd/src/main.rs`: swap the replay step for `replay_tail`, fix the import list, run
+   the ghostd suite (the 12 lifecycle tests and 10 lib tests at the tip must stay green —
+   nothing in S1's or the FIX's paths moves).
+3. `ghostd/tests/lifecycle.rs`: add `RawAttach` + `an_attach_replays_only_a_bounded_tail`;
+   run it alone, then the whole ghostd suite.
+4. `src/pty_bridge.rs`: `COALESCE_CAP` → 32 KiB and its corrected doc comment, the `Slot`
+   field types (`rx`, `keepalive`), `COALESCE_QUEUE` + `fmpsc::channel` + `send_blocking` +
+   `send_data` (the over-cap split), and its two tests; run
+   `cargo test --bin ghostwave pty_bridge`.
+5. `src/input.rs`: add `a_replay_sized_ingest_leaves_the_next_key_working`.
+6. Full gate: both `cargo test` runs and both clippy runs (§2), paste the real output, and
+   reconcile the counts against the §2 table (bin 204 / lib 93 / lifecycle 13 / lib 14).
+7. Manual check in §2 against a scratch `GHOSTWAVE_STATE_DIR`; record the byte count and
+   `grep -c TAIL-MARKER`, and the before number if it is cheap to take on `5ba2ff8`.
+8. Commit in that order (daemon helper → daemon call site → lifecycle test → bridge →
+   input test), `git push` the branch, and add the GUI caveat to the PR body.
+
+### 6. Bite-size split
+
+**One sitting.** 5 files, ~350 changed lines, no new dependency, no cross-crate API
+change (one new `pub` helper in `ghostd`'s own lib), and the two test suites it touches are
+the ones this job already runs. Compare S1: 12 files / ~470 lines in one sitting. If stage 3
+finds the lifecycle test cannot be made deterministic within one attempt, the natural split
+is *daemon half* (items 1–3) then *front-end half* (items 4–5) — the two halves do not
+share a file and each is independently verifiable — but there is no reason to expect that.
+The D2 split (`send_data`) does not add a second behaviour to plan around: it is part of
+"cap every message" and lands in item 4 with the rest of the bridge.
+
+### 7. What stage 2 has to judge
+
+1. **Is 256 KiB the right bound**, and is `32 KiB`/`64 messages` a defensible UI-side
+   pairing (2 MiB in flight — a hard bound once every message is split to ≤ `COALESCE_CAP`,
+   as §1 now does), or does it over-constrain throughput?
+2. **Is the line-snap fallback honest** — is returning an unsnapped bounded tail the right
+   answer for a log with no newline in the window, versus replaying nothing?
+3. **Is the `OK\n` claim true** — does bounding the bytes after the ack leave every reader
+   of the ack (`probe_session`, `recover_session`, `cmd_attach`) with the same semantics?
+4. **Is backpressure, rather than a drop policy, the right call** for the bridge, and does
+   `send_blocking`'s 1 ms loop hide a stall that should be visible?
+5. **Is the front-end evidence strong enough** — the bridge tests prove the bound and the
+   backpressure; does the input.rs test actually prove "keys stay serviced", or does stage
+   4 need the GUI check promoted from a note to a required (NEEDS-VULCAN) step?
