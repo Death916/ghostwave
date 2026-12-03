@@ -1508,6 +1508,46 @@ mod tests {
     }
 
     #[test]
+    fn closing_a_tab_or_breaking_a_pane_takes_the_keys_from_the_scratchpad() {
+        let mut s = state();
+        execute(&mut s, Action::NewTab);
+        assert_eq!(s.tabs.len(), 2, "closing a tab needs a second tab");
+
+        execute(&mut s, Action::ToggleScratchpad);
+        let scratchpad = s.scratchpad.pane_id().expect("a scratchpad pane");
+        assert_eq!(
+            s.input_pane().map(|pane| pane.lock().unwrap().id),
+            Some(scratchpad),
+            "keys go to the scratchpad while it holds the keyboard"
+        );
+
+        execute(&mut s, Action::CloseTab);
+        assert_eq!(s.tabs.len(), 1, "the tab was closed");
+        let layout = s.active_pane().expect("a layout pane").lock().unwrap().id;
+        assert_eq!(
+            s.input_pane().map(|pane| pane.lock().unwrap().id),
+            Some(layout),
+            "closing a tab takes the keys back from the scratchpad"
+        );
+
+        execute(&mut s, Action::ToggleScratchpad);
+        execute(&mut s, Action::ToggleScratchpad);
+        assert!(
+            s.scratchpad.has_keyboard_focus(),
+            "the reopened scratchpad holds the keys again"
+        );
+
+        execute(&mut s, Action::BreakPane);
+        assert_eq!(s.tabs.len(), 2, "breaking the pane out opens a tab");
+        let layout = s.active_pane().expect("a layout pane").lock().unwrap().id;
+        assert_eq!(
+            s.input_pane().map(|pane| pane.lock().unwrap().id),
+            Some(layout),
+            "breaking a pane out takes the keys back from the scratchpad"
+        );
+    }
+
+    #[test]
     fn a_drag_leaves_a_selection_the_painter_can_read() {
         let mut s = state();
         let (tab, index) = (s.active_tab, 0);

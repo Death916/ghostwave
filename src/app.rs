@@ -979,6 +979,7 @@ impl AppState {
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
+            self.scratchpad.keyboard_focus = false;
             self.relayout();
             return;
         }
@@ -1134,6 +1135,7 @@ impl AppState {
         let name = format!("Tab {}", self.tabs.len() + 1);
         self.tabs.push(Tab::new(name, entry));
         self.active_tab = self.tabs.len() - 1;
+        self.scratchpad.keyboard_focus = false;
         self.relayout();
     }
 
