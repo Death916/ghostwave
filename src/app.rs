@@ -491,6 +491,7 @@ impl AppState {
             window,
         };
         let (_, pane) = state.spawn_pane()?;
+        state.scratchpad.set_window_size(window);
         state.tabs.push(Tab::new("Tab 1".to_string(), PaneEntry::Term(pane)));
         state.relayout();
 
@@ -590,6 +591,7 @@ impl AppState {
 
     pub fn set_window(&mut self, size: Size) {
         self.window = size;
+        self.scratchpad.set_window_size(size);
         self.relayout();
     }
 
@@ -672,11 +674,21 @@ impl AppState {
 
     /// Sizes every terminal from its recorded bounds; a no-op when unchanged.
     ///
-    /// A content pane has no VT grid and is not resized.
+    /// A content pane has no VT grid and is not resized. The scratchpad terminal
+    /// is owned by the scratchpad state rather than by a tab, so it is sized here
+    /// explicitly.
     pub fn relayout(&mut self) {
         let cell = self.cell;
         let pad = self.config.padding;
         for handle in self.current().term_handles() {
+            let mut guard = handle.lock().unwrap();
+            if let Some(bounds) = guard.last_bounds {
+                let (cols, rows) =
+                    panes_grid::bounds_to_cols_rows(bounds.width, bounds.height, cell, pad);
+                guard.resize(cols, rows, cell);
+            }
+        }
+        if let Some(handle) = self.scratchpad.pane_handle() {
             let mut guard = handle.lock().unwrap();
             if let Some(bounds) = guard.last_bounds {
                 let (cols, rows) =
@@ -720,6 +732,21 @@ impl AppState {
     pub fn active_pane(&self) -> Option<SharedPane> {
         let tab = self.current();
         tab.pane(tab.active).cloned()
+    }
+
+    /// The terminal keys and terminal-only actions go to: the scratchpad while
+    /// it is open and holds the keyboard, otherwise the focused layout pane.
+    ///
+    /// Layout commands keep reading [`Self::active_pane`] / [`Self::focused_entry`]:
+    /// the scratchpad overlay never becomes the target of a split, a close or a
+    /// rename.
+    pub fn input_pane(&self) -> Option<SharedPane> {
+        if self.scratchpad.has_keyboard_focus() {
+            if let Some(handle) = self.scratchpad.pane_handle() {
+                return Some(handle.clone());
+            }
+        }
+        self.active_pane()
     }
 
     /// The focused pane, whatever kind it is.
@@ -798,6 +825,7 @@ impl AppState {
         let idx = self.active_tab;
         if self.tabs[idx].entry(id).is_some() {
             self.tabs[idx].active = id;
+            self.scratchpad.keyboard_focus = false;
         }
     }
 
@@ -810,6 +838,7 @@ impl AppState {
         };
         if let Some(id) = tab.grid.get(next).and_then(GridPane::active_id) {
             tab.focus_id(id);
+            self.scratchpad.keyboard_focus = false;
         }
     }
 
@@ -822,6 +851,7 @@ impl AppState {
         let next = order[(at + 1) % order.len()];
         if let Some(id) = tab.grid.get(next).and_then(GridPane::active_id) {
             tab.focus_id(id);
+            self.scratchpad.keyboard_focus = false;
         }
     }
 
@@ -836,6 +866,7 @@ impl AppState {
             .and_then(GridPane::active_id);
         if let Some(id) = target {
             tab.focus_id(id);
+            self.scratchpad.keyboard_focus = false;
         }
     }
 
@@ -845,6 +876,7 @@ impl AppState {
         let (id, pane) = self.spawn_pane()?;
         let tab = &mut self.tabs[self.active_tab];
         let index = tab.add_split(dir, id, PaneEntry::Term(pane));
+        self.scratchpad.keyboard_focus = false;
         self.apply_terminal_colors();
         self.relayout();
         Ok(index)
@@ -856,6 +888,7 @@ impl AppState {
         let (id, pane) = self.spawn_pane()?;
         let tab = &mut self.tabs[self.active_tab];
         let index = tab.add_stacked(id, PaneEntry::Term(pane));
+        self.scratchpad.keyboard_focus = false;
         self.apply_terminal_colors();
         self.relayout();
         Ok(index)
@@ -870,7 +903,9 @@ impl AppState {
     pub fn add_content(&mut self, dir: SplitDir, content: ContentPane) -> usize {
         let id = content.id();
         let tab = &mut self.tabs[self.active_tab];
-        tab.add_split(dir, id, PaneEntry::Content(Box::new(content)))
+        let index = tab.add_split(dir, id, PaneEntry::Content(Box::new(content)));
+        self.scratchpad.keyboard_focus = false;
+        index
     }
 
     /// Closes the focused pane; the last pane in a tab is never closed.
@@ -887,9 +922,16 @@ impl AppState {
     /// Finds the pane with this identity, wherever it currently lives.
     ///
     /// Pty messages arrive tagged with a [`PaneId`] rather than a location, so a pane
-    /// that has moved between tabs still receives its own output.
+    /// that has moved between tabs still receives its own output. The scratchpad
+    /// is not in any tab, so it is resolved from the scratchpad state.
     pub fn pane_by_id(&self, id: PaneId) -> Option<SharedPane> {
-        self.tabs.iter().find_map(|tab| tab.shared(id))
+        self.tabs
+            .iter()
+            .find_map(|tab| tab.shared(id))
+            .or_else(|| {
+                let handle = self.scratchpad.pane_handle()?;
+                (self.scratchpad.pane_id() == Some(id)).then(|| handle.clone())
+            })
     }
 
     /// Whether any tab holds a terminal pane.
@@ -925,6 +967,7 @@ impl AppState {
         let name = format!("Tab {}", self.tabs.len() + 1);
         self.tabs.push(Tab::new(name, PaneEntry::Term(pane)));
         self.active_tab = self.tabs.len() - 1;
+        self.scratchpad.keyboard_focus = false;
         self.relayout();
     }
 
@@ -951,6 +994,7 @@ impl AppState {
         tab.panes.push(Some(PaneEntry::Term(pane)));
         tab.grid = pane_grid::State::new(GridPane::single(id)).0;
         tab.active = 0;
+        self.scratchpad.keyboard_focus = false;
         self.relayout();
     }
 
@@ -959,6 +1003,7 @@ impl AppState {
         if idx < self.tabs.len() {
             self.last_tab = Some(self.active_tab);
             self.active_tab = idx;
+            self.scratchpad.keyboard_focus = false;
             self.relayout();
         }
     }
@@ -1101,6 +1146,9 @@ impl AppState {
                 handle.lock().unwrap().apply_theme(&theme);
             }
         }
+        if let Some(handle) = self.scratchpad.pane_handle() {
+            handle.lock().unwrap().apply_theme(&theme);
+        }
         self.theme = theme;
         self.config.theme = name.to_string();
         self.toast(format!("theme: {name}"));
@@ -1112,6 +1160,9 @@ impl AppState {
             for handle in tab.term_handles() {
                 handle.lock().unwrap().apply_theme(&self.theme);
             }
+        }
+        if let Some(handle) = self.scratchpad.pane_handle() {
+            handle.lock().unwrap().apply_theme(&self.theme);
         }
     }
 

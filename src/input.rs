@@ -149,9 +149,7 @@ fn scrollback_page_key(state: &AppState, kp: &KeyPress) -> Option<Action> {
         key::Key::PageDown => Action::PageDown,
         _ => return None,
     };
-    let PaneEntry::Term(pane) = state.focused_entry()? else {
-        return None;
-    };
+    let pane = state.input_pane()?;
     let primary = pane.lock().unwrap().term.on_primary_screen();
     primary.then_some(action)
 }
@@ -179,7 +177,9 @@ pub fn repeat(state: &mut AppState, kp: KeyPress) {
 /// Forwards a key release to the pane unless a bind consumed the press.
 ///
 /// A key the app consumed on press must not have its release reach the terminal,
-/// or a modal bind leaks stray releases into the shell.
+/// or a modal bind leaks stray releases into the shell. The target is
+/// [`AppState::input_pane`] — the scratchpad while it holds the keyboard, else
+/// the focused layout pane — so the release lands where the press went.
 pub fn key_release(state: &mut AppState, kp: KeyPress) {
     if state.mode == Mode::Locked {
         if kp.key == key::Key::G && kp.mods.contains(Mods::CTRL) {
@@ -199,18 +199,25 @@ pub fn key_release(state: &mut AppState, kp: KeyPress) {
         if scrollback_page_key(state, &kp).is_some() {
             return;
         }
-        if let Some(pane) = state.active_pane() {
+        if let Some(pane) = state.input_pane() {
             pane.lock().unwrap().key_press(&kp, key::Action::Release);
         }
     }
 }
 
-/// Hands a key to the terminal: the active pane, or every terminal in the tab
-/// when synchronised input is on.
+/// Hands a key to the terminal: the scratchpad while it holds the keyboard, the
+/// active pane otherwise, or every terminal in the tab when synchronised input
+/// is on.
 ///
 /// Terminals only: a content pane is neither the active terminal nor part of the
 /// broadcast, so a key never reaches one through this path.
 fn send(state: &mut AppState, kp: &KeyPress, action: key::Action) {
+    if state.scratchpad.has_keyboard_focus() {
+        if let Some(pane) = state.scratchpad.pane_handle() {
+            pane.lock().unwrap().key_press(kp, action);
+            return;
+        }
+    }
     if state.current().sync_panes {
         for handle in state.current().term_handles() {
             handle.lock().unwrap().key_press(kp, action);
@@ -225,8 +232,13 @@ fn send(state: &mut AppState, kp: &KeyPress, action: key::Action) {
 /// Routes a key to the focused content pane; returns whether one took it.
 ///
 /// A terminal returns `false` here, so the terminal path is untouched; a content
-/// pane returns whether the key is one of its own.
+/// pane returns whether the key is one of its own. While the scratchpad holds the
+/// keyboard no content pane may take a key, even if one is focused underneath the
+/// overlay.
 fn content_key(state: &mut AppState, kp: &KeyPress) -> bool {
+    if state.scratchpad.has_keyboard_focus() {
+        return false;
+    }
     let Some(entry) = state.focused_entry_mut() else {
         return false;
     };
@@ -486,18 +498,18 @@ pub(crate) fn execute(state: &mut AppState, action: Action) {
         Action::About => state.toast(ghostwave::build_info::summary()),
         Action::Unlock => state.mode = Mode::Normal,
         Action::Copy => {
-            if let Some(pane) = state.active_pane() {
+            if let Some(pane) = state.input_pane() {
                 let ok = pane.lock().unwrap().copy_selection().unwrap_or(false);
                 state.toast(if ok { "copied" } else { "nothing to copy" });
             }
         }
         Action::Paste => {
-            if let Some(pane) = state.active_pane() {
+            if let Some(pane) = state.input_pane() {
                 pane.lock().unwrap().paste_clipboard();
             }
         }
         Action::ClearTerminal => {
-            if let Some(pane) = state.active_pane() {
+            if let Some(pane) = state.input_pane() {
                 let _ = pane.lock().unwrap().clear_terminal();
             }
         }
@@ -618,7 +630,7 @@ fn pane_search_refresh(state: &mut AppState, pane: &SharedPane) {
 /// Re-opening with a query already typed keeps it: the overlay is the query's
 /// owner while it is up.
 pub(crate) fn open_search(state: &mut AppState) {
-    let pane = state.active_pane();
+    let pane = state.input_pane();
     let overlay = state.search.get_or_insert_with(SearchState::new);
     let query = overlay.query.clone();
     let case_sensitive = overlay.case_sensitive;
@@ -639,7 +651,7 @@ pub(crate) fn open_search(state: &mut AppState) {
 
 /// Closes the overlay and disarms the focused pane's search.
 pub(crate) fn close_search(state: &mut AppState) {
-    if let Some(pane) = state.active_pane() {
+    if let Some(pane) = state.input_pane() {
         let mut guard = pane.lock().unwrap();
         guard.term.search.stop();
         guard.term.force_repaint = true;
@@ -650,7 +662,7 @@ pub(crate) fn close_search(state: &mut AppState) {
 /// Pushes the overlay's query and case setting into the focused pane's search and
 /// re-runs the pane's match pass for the new query.
 pub(crate) fn sync_search(state: &mut AppState) {
-    let pane = state.active_pane();
+    let pane = state.input_pane();
     {
         let Some(overlay) = state.search.as_ref() else {
             return;
@@ -690,7 +702,7 @@ pub(crate) fn search_backspace(state: &mut AppState) {
 /// The core's matches are viewport rows, so there is no scroll to follow: the
 /// scan and the highlight both live in the painted viewport.
 fn step_search(state: &mut AppState, forward: bool) {
-    let pane = state.active_pane();
+    let pane = state.input_pane();
     if let Some(pane) = &pane {
         pane_search_refresh(state, pane);
     }
@@ -712,7 +724,7 @@ fn step_search(state: &mut AppState, forward: bool) {
 /// Flips the focused pane's whole-word search flag, re-runs the scan and reports
 /// the new value.
 fn toggle_whole_word(state: &mut AppState) {
-    let Some(pane) = state.active_pane() else {
+    let Some(pane) = state.input_pane() else {
         return;
     };
     let on = {
@@ -733,7 +745,7 @@ fn toggle_whole_word(state: &mut AppState) {
 
 /// Flips the focused pane's search wrap flag and reports its new value.
 fn toggle_wrap(state: &mut AppState) {
-    let Some(pane) = state.active_pane() else {
+    let Some(pane) = state.input_pane() else {
         return;
     };
     let on = {
@@ -749,13 +761,23 @@ fn toggle_wrap(state: &mut AppState) {
     });
 }
 
-/// Routes a scroll to the focused pane: a terminal moves its viewport, a preview
-/// pane its own scroll offset, and any other content pane ignores it.
+/// Routes a scroll to the focused terminal or content pane: a terminal moves its
+/// viewport, a preview pane its own scroll offset, and any other content pane
+/// ignores it.
+///
+/// While the scratchpad holds the keyboard, the scroll is its terminal's, even
+/// when the pane underneath the overlay is a content pane.
 fn scroll(
     state: &mut AppState,
     term: impl FnOnce(&mut crate::pane::Pane),
     preview: impl FnOnce(&mut PreviewPane),
 ) {
+    if state.scratchpad.has_keyboard_focus() {
+        if let Some(pane) = state.scratchpad.pane_handle() {
+            term(&mut pane.lock().unwrap());
+            return;
+        }
+    }
     let Some(entry) = state.focused_entry_mut() else {
         return;
     };
@@ -1202,7 +1224,7 @@ mod tests {
         assert!(!s.scratchpad.is_open());
         press(&mut s, Key::F12, Mods::empty());
         assert!(s.scratchpad.is_open(), "F12 opens the scratchpad");
-        assert!(s.scratchpad.pane().is_some(), "the scratchpad pane exists");
+        assert!(s.scratchpad.pane_id().is_some(), "the scratchpad pane exists");
         press(&mut s, Key::F12, Mods::empty());
         assert!(!s.scratchpad.is_open(), "F12 hides it again");
 
@@ -1324,29 +1346,164 @@ mod tests {
     }
 
     #[test]
-    fn the_scratchpad_float_is_visible_to_the_layer() {
+    fn the_scratchpad_is_its_own_pane_not_a_tab_entry() {
         let mut s = state();
+        let before = s.current().panes.iter().flatten().count();
         execute(&mut s, Action::ToggleScratchpad);
         assert!(s.scratchpad.is_open(), "F12 opens the scratchpad");
 
-        let floats: Vec<_> = s.scratchpad.visible_floats().collect();
-        assert_eq!(floats.len(), 1, "the layer has one float to paint");
-        let float = &floats[0];
+        let pane = s.scratchpad.pane_id().expect("the scratchpad pane exists");
         assert!(
-            s.current().index_of(float.id()).is_some(),
-            "the float's pane is in the tab, so the layer can build its canvas"
+            s.scratchpad.pane_handle().is_some(),
+            "its terminal is owned by the scratchpad state"
         );
-        let size = float.size();
+        assert_eq!(
+            s.current().panes.iter().flatten().count(),
+            before,
+            "the scratchpad is not added to the tab"
+        );
         assert!(
-            size.width > 0.0 && size.height > 0.0,
-            "the float has a rect to paint at"
+            s.current().index_of(pane).is_none(),
+            "it has no place in tab.panes"
+        );
+        assert!(
+            s.current().grid.iter().all(|(_, cell)| !cell.contains(pane)),
+            "and no grid cell"
+        );
+        assert!(
+            s.pane_by_id(pane).is_some(),
+            "its pty output still routes to it"
+        );
+        let rect = s.scratchpad.rect().expect("an overlay rect");
+        assert!(
+            rect.width > 0.0 && rect.height > 0.0,
+            "the overlay has a rect to paint at, got {rect:?}"
         );
 
         execute(&mut s, Action::ToggleScratchpad);
+        assert!(!s.scratchpad.is_open(), "hiding it only flips the flag");
+        assert!(
+            s.scratchpad.pane_handle().is_some(),
+            "and keeps the terminal alive"
+        );
+    }
+
+    #[test]
+    fn repro_scratchpad_stays_visible_when_another_pane_opens() {
+        let mut s = state();
+        execute(&mut s, Action::ToggleScratchpad);
+        let cells = s.current().grid.len();
+        execute(&mut s, Action::NewPaneDown);
+        assert!(
+            s.scratchpad.is_open(),
+            "opening a second pane must not close the scratchpad"
+        );
+        assert_eq!(
+            s.current().grid.len(),
+            cells + 1,
+            "a new pane splits; it must not replace the layout"
+        );
+        assert_eq!(live_panes(&s), 2, "both layout panes are still there");
+    }
+
+    #[test]
+    fn repro_toggle_closes_and_reopens_after_focus_moves() {
+        let mut s = state();
+        execute(&mut s, Action::NewPaneDown);
+        assert_eq!(s.current().active, 1, "the new pane is focused");
+        execute(&mut s, Action::ToggleScratchpad);
+        assert!(s.scratchpad.is_open());
+
+        execute(&mut s, Action::FocusPane(0));
+        assert_eq!(s.current().active, 0, "focus moved to the other pane");
+        assert!(
+            s.scratchpad.is_open(),
+            "focusing another pane leaves the scratchpad visible"
+        );
+
+        execute(&mut s, Action::ToggleScratchpad);
+        assert!(
+            !s.scratchpad.is_open(),
+            "the toggle still closes it after the focus moved"
+        );
+        execute(&mut s, Action::ToggleScratchpad);
+        assert!(s.scratchpad.is_open(), "and opens it again");
+        assert_eq!(
+            s.current().active,
+            0,
+            "closing and opening it never moves the layout's focus"
+        );
+    }
+
+    #[test]
+    fn repro_f12_returns_focus_to_the_pane_focused_before_it() {
+        let mut s = state();
+        execute(&mut s, Action::NewPaneDown);
+        assert_eq!(s.current().active, 1, "the new pane is focused");
+        execute(&mut s, Action::ToggleScratchpad);
+        execute(&mut s, Action::ToggleScratchpad);
+        assert_eq!(
+            s.current().active,
+            1,
+            "closing the scratchpad restores the pane that was focused"
+        );
+    }
+
+    #[test]
+    fn repro_close_pane_with_scratchpad_open_still_closes() {
+        let mut s = state();
+        execute(&mut s, Action::NewPaneDown);
+        let live = live_panes(&s);
+        execute(&mut s, Action::ToggleScratchpad);
+        execute(&mut s, Action::ClosePane);
+        assert_eq!(
+            live_panes(&s),
+            live - 1,
+            "close pane acts on the real focused pane while the scratchpad is open"
+        );
+        assert!(s.scratchpad.is_open(), "and leaves the scratchpad open");
+    }
+
+    #[test]
+    fn repro_float_bind_does_not_swallow_the_scratchpad() {
+        let mut s = state();
+        execute(&mut s, Action::ToggleScratchpad);
+        execute(&mut s, Action::ToggleFloating);
         assert_eq!(
             s.scratchpad.visible_floats().count(),
-            0,
-            "hiding the scratchpad removes it from the layer"
+            1,
+            "Ctrl+p f acts on the tab's real pane, not the scratchpad"
+        );
+        execute(&mut s, Action::ToggleScratchpad);
+        execute(&mut s, Action::ToggleScratchpad);
+        assert!(
+            s.scratchpad.is_open(),
+            "F12 can show it again after a float bind ran"
+        );
+    }
+
+    #[test]
+    fn the_scratchpad_holds_the_keys_until_the_layout_takes_them_back() {
+        let mut s = state();
+        let layout = s.active_pane().expect("a layout pane").lock().unwrap().id;
+        execute(&mut s, Action::ToggleScratchpad);
+        let scratchpad = s.scratchpad.pane_id().expect("a scratchpad pane");
+        assert_ne!(scratchpad, layout);
+        assert_eq!(
+            s.input_pane().map(|pane| pane.lock().unwrap().id),
+            Some(scratchpad),
+            "keys go to the scratchpad while it holds the keyboard"
+        );
+
+        execute(&mut s, Action::FocusPane(0));
+        assert_eq!(
+            s.input_pane().map(|pane| pane.lock().unwrap().id),
+            Some(layout),
+            "focusing a layout pane takes the keys back"
+        );
+        assert!(
+            s.scratchpad.is_open(),
+            "while leaving the overlay visible"
         );
     }
 
