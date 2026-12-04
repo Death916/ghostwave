@@ -3675,3 +3675,276 @@ The D2 split (`send_data`) does not add a second behaviour to plan around: it is
 5. **Is the front-end evidence strong enough** — the bridge tests prove the bound and the
    backpressure; does the input.rs test actually prove "keys stay serviced", or does stage
    4 need the GUI check promoted from a note to a required (NEEDS-VULCAN) step?
+
+## durable-session attach replay: bound it by screen updates
+
+surface: files=5 lines=~200 new_deps=no
+
+Stage 1 PLAN for job `t_96734d37` (owner report 2026-12-04, ghostd **0.1.4**), on
+`wt/fix-replay-screen-updates` cut from `origin/master` at `cf95ad2`. Read against the code
+at that commit, not against the card text. The card's decision is fixed (a replay must be
+bounded in screen updates and in input latency, not only in bytes; no new dependency; no
+change to the `OK\n` handshake, tombstone/kill semantics or the session-file format); this
+section only puts that decision into files, tests and an order.
+
+**The load-bearing fact this plan is built on:** the S2 plan below
+(`## bounded replay and responsive ingest for durable sessions (S2)`) is **already merged**.
+`0.1.4` ships it. So the card's premise 4 is right and S2's answer was incomplete: bytes are
+bounded and messages are capped, but two things are still unbounded in **screen updates**,
+and one of them is the input path. §0 shows each one with its line numbers; §1 fixes them.
+
+### 0. Premises — re-checked against `cf95ad2`
+
+| # | Card premise | Reality |
+|---|---|---|
+| 1 | `REPLAY_TAIL_BYTES` is 256 KiB and the replay has no line/escape cap | **Confirmed.** `ghostd/src/lib.rs:684` `REPLAY_TAIL_BYTES = 256 * 1024`; `replay_tail` (`:695-726`) snaps to the next `\n` and returns ≤ cap. There is no cap on sequences, lines or distinct screen updates anywhere in the file. |
+| 2 | `src/pty_bridge.rs` `COALESCE_CAP` is 256 KiB and the app queue may be unbounded | **Moved — and it moved in the right direction in S2.** `COALESCE_CAP = 32 * 1024` (`src/pty_bridge.rs:19`), `COALESCE_QUEUE = 64` (`:24`), a bounded `fmpsc::channel(COALESCE_QUEUE)` (`:94`, `:158`), `send_blocking` parks the bridge thread on a full queue (`:60-71`) and `send_data` splits an over-cap reader chunk (`:78-89`). Hard bound: **2 MiB / 64 updates** in flight, with backpressure all the way to the pty. Already pinned by `a_replay_sized_burst_arrives_as_bounded_messages` (`:239`) and `a_full_queue_backpressures_the_bridge` (`:273`). **This plan does not re-do them.** |
+| 3 | one `Message::Output` per 256 KiB → `pane.ingest` → `vt_write`; do keys queue behind a burst | **Half right.** One update carries ≤ 32 KiB (`src/main.rs:256-263` → `src/pane.rs:450-462`, one `vt_write` per message, `refresh_search` returns immediately unless a search is open, `:574-577`). So a key waits at most one update's parse. **But the daemon never reads the client's input at all while the replay is being written**: `handle_client` writes the whole tail (`ghostd/src/main.rs:225-228`) and only then starts the relay loop that reads input (`:241-308`). Input is dead for the whole replay, and a slow client (a laptop whose link just came back) makes that replay take seconds. That is the "never gets to a prompt again" half of the report, in code. |
+| 4 | a reconnect that dies mid-replay re-replays from byte 0; what bounds the retry loop | **Confirmed.** `attach_cmd` (`src/remote.rs:213-245`) re-runs `ghostd attach` with no offset, and `reconnect_pass` (`:644-725`) allows `remote.reconnect_attempts` attempts (default **5**, `src/config.rs:135`) at 3 s doubling delays. Each attempt re-paints the same tail from byte 0. The loop is bounded; one iteration is not bounded in screen updates. |
+| 5 | what `ghostd/tests/lifecycle.rs` already covers | **Bytes only.** `an_attach_replays_only_a_bounded_tail` (`:988`) asserts `received.len() <= REPLAY_TAIL_BYTES + 4096`, the newest bytes, a whole first line, and that live relay still works. Nothing covers input during a replay, and nothing covers the app-side restore replay. |
+
+Three measurement facts, from orac, that the reproduction must match
+(`~/.local/share/ghostwave/ghostwave-orac.log`, 201,593 B):
+
+```
+bytes 201593  LF 888  CR 752  ESC 20290  BEL 8
+CSI 20280 (m 15530, H 2427, h 630, l 576, K 552, G 545, J 8, n 4)  OSC 8  DCS 0
+CSI K: [2K 545, [K 7]   CR-without-LF 20   longest line 23508 B   printable 177416 B
+```
+
+i.e. ~1 escape per 10 bytes, 76 % of them SGR attributes, 2,427 absolute cursor moves and
+552 erase-line — a terminal-heavy *painting* log, not a text log. That is the shape the
+synthetic log in §2 must have.
+
+**The one path with no bound on screen updates at all** (found here, not in the card): the
+app's restore path. `Pane::restore_remote` (`src/pane.rs:334-364`) and `Pane::restore`
+(`:296-323`) call `session::replay_pane_log` (`src/session.rs:439-455`), which reads the
+pane log up to `max_log_mb` (**32 MiB** by default, `src/config.rs:215`) and feeds **all of
+it** through `vt_write` in one synchronous call on the UI thread, before the pane is
+returned. And `Pane::ingest` appends every received byte to that pane log (`:454-456`), so a
+remote pane that reconnected N times holds N copies of the daemon's replay; the next restore
+paints them all. One restore can therefore push **~160× the measured replay** in one call —
+bounded only by a config value that exists for disk retention, not for drawing. This is the
+"replaying scrollback over again" shape, and it is bounded by a constant in one function.
+
+### 1. What changes
+
+#### Sitting A — the daemon hears the client while the replay drains (`ghostd`)
+
+**`ghostd/src/lib.rs`** — one constant, one helper, both unit-tested:
+
+```rust
+/// Most replay bytes written to a newly attached client between two visits to that
+/// client's own input. A replay is history, not a lock: a keystroke that arrives
+/// during it must reach the session's program without waiting for the rest of the tail.
+pub const REPLAY_SLICE_BYTES: usize = 8 * 1024;
+
+/// `replay` in `REPLAY_SLICE_BYTES` slices, in order, covering it exactly once.
+pub fn replay_slices(replay: &[u8]) -> impl Iterator<Item = &[u8]> + '_;
+```
+
+**`ghostd/src/main.rs`** — extract the client→pty byte machine and use it twice:
+
+* `struct ClientInput { pty_out: Vec<u8>, in_dcs: bool, dcs_buf: Vec<u8> }` with
+  `fn feed(&mut self, bytes: &[u8], pty_fd: i32)` — the body currently inlined at
+  `:257-304` (DCS `\x1bPgw-size c r\x1b\\` applied to the pty and dropped, every other byte
+  forwarded; the `ESC` + non-`P` re-handling at `:259-271` and the 64-byte overflow guard at
+  `:273-275` preserved verbatim). Semantics must not change — this is a move, not a rewrite,
+  and the existing DCS tests must pass untouched.
+* `fn service_client_input(stream: &UnixStream, input: &mut ClientInput, pty_fd: i32)`:
+  `fd_read` in a loop while it returns data (≤ 32 KiB per read), feed each chunk, flush to
+  the pty. Returns when `EAGAIN`. No timeout, no sleep — a bounded, non-blocking drain.
+* `handle_client` step 3 becomes:
+
+  ```rust
+  let replay = replay_tail(log_file, REPLAY_TAIL_BYTES);
+  let mut input = ClientInput::default();
+  for slice in replay_slices(&replay) {
+      if write_all_blocking(stream.as_raw_fd(), slice).is_err() {
+          return;
+      }
+      service_client_input(&stream, &mut input, pty_write.as_raw_fd());
+  }
+  ```
+
+  and the relay loop keeps its own `ClientInput` for the live phase (`:235-304` replaced by
+  calls into the same struct — the state machine is per-client either way, so a DCS that
+  straddles the replay/live boundary still completes).
+
+Bound this creates: **at most `REPLAY_SLICE_BYTES` (8 KiB) of replay is written between two
+reads of the client's input.** The `OK\n` ack is untouched (`:216-221`); the replay still
+starts after it; nothing about `SIZE`/DCS changes.
+
+#### Sitting B — nothing paints more than one replay window (`src/`)
+
+**`src/session.rs`** — one constant and a paint budget in `replay_pane_log`:
+
+```rust
+/// Most bytes of a pane's saved log that a restore paints into the terminal.
+/// The daemon can never replay more than this (`ghostd::REPLAY_TAIL_BYTES`), so
+/// painting more is redundant screen updates, once per reconnect, on the UI thread.
+pub const RESTORE_REPLAY_BYTES: u64 = 256 * 1024;
+```
+
+`replay_pane_log(name, term, log_cap_bytes, replay_cap_bytes)` keeps today's retention rule
+(the *file* is truncated at `log_cap_bytes` exactly as now) but hands `vt_write` only the
+trailing `replay_cap_bytes` of what it read, as one slice if the window is smaller than the
+file. It still returns the whole retained data, so `log_seed` keeps seeding the new pane log
+with the full history — **retention is unchanged, only painting is bounded**. A partial
+escape at the window's first byte is one ignored sequence (the same argument S2 §4 already
+makes for `replay_tail`).
+
+**`src/pane.rs`** — the two call sites: `restore` passes `(log_cap, log_cap)` (a local pane's
+own scrollback is still restored in full — that is the feature), `restore_remote` passes
+`(log_cap, RESTORE_REPLAY_BYTES)` (a remote pane's history will be re-sent by its daemon
+anyway, and only the tail of it can ever be).
+
+Why a cap and not an incremental drain: `pane.rs:285-294` and `term.rs:702-717` establish
+that the history must be in the VT **before** the child spawns, or the shell's startup probes
+are answered late and echoed as caret-escaped garbage. A per-frame drain would have to defer
+`spawn_child`, i.e. add a pane lifecycle state — a bigger change than this report justifies.
+The bound that matters (a single burst of VT state the event loop must swallow) is created by
+the cap.
+
+### 2. How it is verified — commands and expected results
+
+From the worktree root, per-card target dir (the worktree's last path component is this
+card's id), never a shared one:
+
+```
+export CTD=/var/build/ghostwave-${HERMES_KANBAN_WORKSPACE##*/}
+case "${CTD#/var/build/ghostwave-}" in ''|*/*|.) echo "bad CTD: $CTD" >&2; exit 1;; esac
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test"
+CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test --manifest-path ghostd/Cargo.toml"
+```
+
+`rc 3` = another build holds the lock → comment and block `transient`, never compile anyway;
+`rc 4` = RAM floor → retry once, then block. Expected: every existing test passes, plus the
+four new ones in §1 named in the output. **Take the test count on the first run before adding
+anything** and reconcile against it; this plan does not guess the baseline.
+
+**Reproduction, no GUI — Sitting A** (`ghostd/tests/lifecycle.rs`):
+
+`a_client_is_heard_while_the_replay_drains`
+1. `Sandbox::new("heard")`, `new_session("s")`; `attach_raw`, write
+   `seq 1 400000; echo TAIL-MARKER\n`, `wait_for(b"TAIL-MARKER")`, drop it — the log is now
+   ~1 MiB, so a fresh attach replays the full 256 KiB tail (`replay_tail` snaps at 256 KiB).
+2. `let client = sandbox.attach_raw("s")`, then shrink the client's receive buffer
+   (`setsockopt(SO_RCVBUF, 8 KiB)` on the client's socket fd) **and read nothing**, so the
+   daemon's `write_all_blocking` blocks after a few slices instead of swallowing the replay.
+3. `client.write("echo IN-MARKER\n")`, then poll `sandbox.path("s.log")` for `IN-MARKER` for
+   up to 5 s while `client.len() < 4096`.
+4. Assert the log contains `IN-MARKER` **while the client has received almost nothing of the
+   replay** — that is "input was serviced during the replay". On `origin/master` this assertion
+   fails (the daemon is inside `write_all_blocking` and reads nothing until the replay is
+   done); with the fix it passes.
+5. Drain the client and assert the replay is still ≤ `REPLAY_TAIL_BYTES + 4096` and ends with
+   `TAIL-MARKER` — the byte bound from S2 is unchanged.
+6. Also run `a_client_is_heard_while_the_replay_drains` against the pre-fix tree
+   (`git stash push ghostd/src/main.rs ghostd/src/lib.rs`, run, `git stash pop`) and paste both
+   results in the card: fail before, pass after. That is the "unbounded before, bounded after"
+   evidence; do not claim it without both outputs.
+
+`replay_slices_covers_the_input_exactly` (unit, `ghostd/src/lib.rs`): empty → no slices; 1 B,
+8 KiB, 8 KiB + 1 B and 201,593 B → every slice ≤ `REPLAY_SLICE_BYTES`, concatenation equals the
+input byte for byte, slice count = `ceil(len / 8192)`.
+
+**Reproduction, no GUI — Sitting B** (`src/session.rs` unit test, temp state dir):
+
+`a_restore_paints_at_most_the_daemon_window`
+1. Write a pane log of 4 × 64 KiB blocks, each ending with `BLOCK-<n>-END`, into a temp
+   `GHOSTWAVE_STATE_DIR/panes/…` via the existing test helpers.
+2. `replay_pane_log(name, &mut term, 32 MiB, RESTORE_REPLAY_BYTES)`.
+3. Assert the returned seed is the whole log (retention unchanged) and that the terminal's
+   scrollback/content contains only the newest block markers, not `BLOCK-0-END` — the paint
+   was bounded. On `origin/master` (no cap) the terminal contains every block, so the same
+   assertion fails; state that in the card with both runs.
+4. Plus `synthetic log of the measured shape` (200 KB, 888 `\n`, 752 `\r`, 20,280 CSI in the
+   §0 proportions, one 23.5 KB line) fed through `replay_pane_log` with the cap: the paint is
+   ≤ 256 KiB and the parser accepts it (no panic, no error).
+
+**What still needs the owner's laptop (`NEEDS-VULCAN`, not verified here):** the GUI symptom
+itself — a pane that shows the same scrollback again after a reconnect and answers no key.
+Checks to run there, named so stage 4 does not have to invent them:
+`ls -l ~/.local/share/ghostwave/panes/*.log | sort -k5 -n | tail` around the session (a log
+holding N × 201,593 B confirms the restore-amplification path); and with `GHOST_ICED_DEBUG=1`,
+whether a keystroke after a reconnect reaches the pane. Both are observations, not fixes.
+
+**Disk, before anything is compiled:** `df -h /` reports **476 MB free** on orac and the
+cargo target must live under `/var/build` (same filesystem). Stale per-card build dirs from
+finished jobs hold ~14 GB: `/var/build/t_983c9289` (3.2 G), `/var/build/t_5d2812c6` (5.4 G),
+`/var/build/t_c3c8ad28` (5.3 G). Stage 3 frees those **first** (they are build artifacts, not
+user data) and re-checks `df -h /` before starting the gate; if it still cannot reach ~10 GB
+free, it blocks the card instead of half-building.
+
+### 3. Scope edges
+
+Done: a named per-slice bound on the daemon's replay with the client's input serviced between
+slices (`REPLAY_SLICE_BYTES = 8 KiB`), and a named paint bound on the app's restore replay
+(`RESTORE_REPLAY_BYTES = 256 KiB`, mirroring `REPLAY_TAIL_BYTES`), with tests for both that
+fail on the pre-fix tree.
+
+Explicitly **not** done, and why:
+- **Replay resume offsets** (continuing from a saved byte position) — excluded by the card.
+- **The retry loop itself** (`reconnect_pass`, 5 attempts at doubling delays) — bounded
+  already; the fix makes one attempt cheap, it does not change how many happen.
+- **Dropping the app's pane-log retention** (`max_log_mb`) or de-duplicating replays inside
+  the pane log — that is the data model behind session restore, and a copy is what makes
+  history survive; the paint cap is the screen half and is enough for this report.
+- **Deferring `spawn_child` to drain a restore incrementally** — see §1/B: it adds a pane
+  lifecycle state for no measured gain.
+- **`COALESCE_QUEUE` 64 → 8** (2 MiB → 256 KiB in flight): looked at and rejected for scope.
+  2 MiB is 64 updates of ≤ 32 KiB, ~tens of milliseconds of parse on this hardware, and the
+  queue only fills when the UI is already behind; it is not the reported failure. Recorded
+  here so stage 4 sees it was considered, not missed.
+- **The daemon's live-phase `client_out` and its unbounded `mpsc::channel`** (`main.rs:232`)
+  while a client is slow during *live* output — a real unbounded queue, a different defect,
+  and S2 already excluded it.
+- The `OK\n` handshake, tombstone/kill semantics, session-file format, `config.toml` keys,
+  upstream, any new dependency.
+- `force_repaint` being written in 25 places and read in none — dead state, unrelated; noted
+  for whoever cleans it up.
+
+### 4. Risks / unknowns
+
+| Risk | The check that resolves it |
+|---|---|
+| A single 201 KB replay is milliseconds of VT parse on this box, so it may not be the owner's wedge at all. | The plan does not claim it is. The two unbounded paths in §0 are defects on their own (input dead during replay; 32 MB painted on restore); the installer check in §2 (pane-log sizes on the laptop) is what confirms the compounding hypothesis. If CODE finds the lifecycle test cannot be made red-then-green, it says so instead of weakening the assertion. |
+| The `SO_RCVBUF` shrink might not make the daemon block (buffer minimums differ). | The test polls for up to 5 s with the client reading nothing; if the daemon is not blocked, step 4's precondition (client received < 4096 B) fails loudly and CODE falls back to a 2 MiB replay before the window, then reports the number. Never turn the assertion into a sleep. |
+| Servicing input during the replay interleaves client bytes with history. | Harmless and correct: the client's bytes go to the **pty**, not to the socket; the socket still carries replay-then-live. A resize (`SIZE`/DCS) during a replay is applied, which is what a reattaching laptop needs. |
+| Moving the DCS machine into `ClientInput` regresses input handling. | It is a move, not a rewrite: the existing DCS/size tests and `a_busy_attach_is_not_reported_as_ended` must pass untouched, and a table test on `ClientInput::feed` (split DCS across chunks, `ESC` + non-`P`, 64-byte overflow) pins the three subtle branches. |
+| Capping the restore paint loses scrollback the user could see before. | Retention is unchanged (the full tail is still read and still seeds the new log); only the *paint* is capped. A remote pane's daemon can only ever send 256 KiB back anyway. Covered by the seed assertion in §2/B. |
+| Disk is full before the build starts. | §2's check: free the three stale target dirs, re-check `df -h /`; block if still short. |
+| Test flakiness on a 4-core shared box. | Every new assertion is on ordering and byte counts, not wall clock; the only timing is a 5 s poll bound. |
+
+### 5. What stage 3 (CODE) must do — ordered
+
+1. `df -h /`; free `/var/build/t_983c9289 /var/build/t_5d2812c6 /var/build/t_c3c8ad28`; re-check.
+2. Run the two suites once, record the passing counts as the baseline.
+3. `ghostd/src/lib.rs`: `REPLAY_SLICE_BYTES`, `replay_slices`, its unit test; run
+   `cargo test --manifest-path ghostd/Cargo.toml --lib`.
+4. `ghostd/src/main.rs`: `ClientInput` (a move of `:257-304`), `service_client_input`, the
+   sliced replay loop in `handle_client`; run the ghostd suite — every existing lifecycle test
+   must stay green before the new test is added.
+5. `ghostd/tests/lifecycle.rs`: `a_client_is_heard_while_the_replay_drains`; run it alone, then
+   the suite; then the stash/revert run that shows it red on the pre-fix tree (paste both).
+6. `src/session.rs`: `RESTORE_REPLAY_BYTES` + the paint cap + `a_restore_paints_at_most_the_daemon_window`
+   and the measured-shape case; `src/pane.rs`: the two call sites (`restore` full, `restore_remote` capped).
+7. Full gate (§2) on both manifests; reconcile counts against the step-2 baseline; paste output.
+8. Commit in that order (const+slicer → daemon loop → lifecycle test → restore cap → call
+   sites), push `wt/fix-replay-screen-updates`, add the `NEEDS-VULCAN` GUI caveat and the
+   disk note to the PR body. No PR at PLAN stage; stage 3 opens it.
+
+### 6. Bite-size split
+
+**Two sittings, and they do not share a file.**
+
+- **Sitting A — daemon** (`ghostd/src/lib.rs`, `ghostd/src/main.rs`,
+  `ghostd/tests/lifecycle.rs`): one behaviour, "the replay is sliced and the client is heard
+  while it drains", ~140 changed lines, one suite (`--manifest-path ghostd/Cargo.toml`).
+- **Sitting B — app** (`src/session.rs`, `src/pane.rs`): one behaviour, "a restore paints at
+  most one daemon replay window", ~40 changed lines, the root suite.
+
+A sits first because it is the report's own path (the reconnect), B is the compounding path.
+If the manager wants one CODE card, it is two clear commits on one branch and one gate run; if
+it wants two, B does not depend on A's code, only on the branch.
