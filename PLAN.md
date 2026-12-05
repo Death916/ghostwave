@@ -3825,41 +3825,145 @@ anything** and reconcile against it; this plan does not guess the baseline.
 
 **Reproduction, no GUI — Sitting A** (`ghostd/tests/lifecycle.rs`):
 
-`a_client_is_heard_while_the_replay_drains`
+`a_client_is_heard_while_the_replay_drains` uses a **test-owned client**, never
+`attach_raw`. `attach_raw` (`ghostd/tests/lifecycle.rs:157-179`) spawns a `ghostd attach`
+child *and* an unconditional reader thread over its stdout, so a `setsockopt` "on the
+client's socket" would target an fd this process does not own and "read nothing" is
+impossible — the child keeps draining. The test opens its own stream instead:
+
 1. `Sandbox::new("heard")`, `new_session("s")`; `attach_raw`, write
-   `seq 1 400000; echo TAIL-MARKER\n`, `wait_for(b"TAIL-MARKER")`, drop it — the log is now
-   ~1 MiB, so a fresh attach replays the full 256 KiB tail (`replay_tail` snaps at 256 KiB).
-2. `let client = sandbox.attach_raw("s")`, then shrink the client's receive buffer
-   (`setsockopt(SO_RCVBUF, 8 KiB)` on the client's socket fd) **and read nothing**, so the
-   daemon's `write_all_blocking` blocks after a few slices instead of swallowing the replay.
-3. `client.write("echo IN-MARKER\n")`, then poll `sandbox.path("s.log")` for `IN-MARKER` for
-   up to 5 s while `client.len() < 4096`.
-4. Assert the log contains `IN-MARKER` **while the client has received almost nothing of the
-   replay** — that is "input was serviced during the replay". On `origin/master` this assertion
-   fails (the daemon is inside `write_all_blocking` and reads nothing until the replay is
-   done); with the fix it passes.
-5. Drain the client and assert the replay is still ≤ `REPLAY_TAIL_BYTES + 4096` and ends with
-   `TAIL-MARKER` — the byte bound from S2 is unchanged.
-6. Also run `a_client_is_heard_while_the_replay_drains` against the pre-fix tree
-   (`git stash push ghostd/src/main.rs ghostd/src/lib.rs`, run, `git stash pop`) and paste both
-   results in the card: fail before, pass after. That is the "unbounded before, bounded after"
-   evidence; do not claim it without both outputs.
+   `seq 1 400000; echo TAIL-MARKER\n`, `wait_for(b"TAIL-MARKER")`, drop it. Then
+   `assert!(fs::metadata(sandbox.path("s.log")).expect("the log").len() >= 2 * 256 * 1024)`
+   — a log shorter than twice the replay window would make the replay short and the test
+   would prove nothing.
+2. `let mut client = UnixStream::connect(sandbox.path("s.sock"))` — the test's **own** fd —
+   and `client.set_read_timeout(Some(Duration::from_secs(5)))`. Send handshake **and the
+   command in one write**: `client.write_all(b"SIZE 80 24\necho IN-MARKER-OK\n")`. The
+   daemon's SIZE reader takes one byte at a time and stops at the first `\n`
+   (`ghostd/src/main.rs:186-197`), so `echo IN-MARKER-OK\n` is still queued, unread, when the
+   replay starts — that is what makes step 4 deterministic (§4: it cannot lose a race
+   against the socket buffer filling). Then `let mut ack = [0u8; 3];
+   client.read_exact(&mut ack).expect("OK ack")` and assert `&ack == b"OK\n"`. After that
+   the test **never reads again until step 5** — no reader thread, no drain, no
+   `setsockopt` (see "why the daemon blocks", below).
+3. Poll `sandbox.path("s.log")` for `IN-MARKER-OK` for up to 5 s. Nothing is read from
+   `client` in the loop, so at every iteration the test has consumed **zero replay bytes**.
+4. Assert the log contains `IN-MARKER-OK` — input was serviced while the daemon was still
+   writing the replay. On `origin/master` the daemon is parked in `write_all_blocking` (it
+   cannot fit the replay into a peer that never reads, below) and never reads the queued
+   command, so the 5 s poll expires and this assertion **fails**; with the fix it is read by
+   the first `service_client_input` visit, right after the first 8 KiB slice.
+5. Drain: read to EOF into a `Vec<u8>`; assert `len <= REPLAY_TAIL_BYTES + 4096` and that the
+   bytes end with `TAIL-MARKER` — S2's byte bound is unchanged.
+6. Run the **same, unchanged test file** against the pre-fix tree (it uses only the socket
+   protocol and the public `REPLAY_TAIL_BYTES`, so it still compiles):
+   `git stash push ghostd/src/main.rs ghostd/src/lib.rs`, then
+   `CARGO_TARGET_DIR=$CTD nix-shell --run "bash ~/.hermes/scripts/build_gate.sh cargo test --manifest-path ghostd/Cargo.toml --test lifecycle a_client_is_heard_while_the_replay_drains -- --nocapture"`,
+   paste that failure, then `git stash pop` and paste the green run. Both outputs go on the
+   card: red before, green after. If the pre-fix run comes back **green**, that host buffered
+   the whole replay — report it with `cat /proc/sys/net/core/wmem_default` and do **not**
+   weaken the assertion (§4).
+
+**Why the daemon blocks mid-replay — no `setsockopt`, no new dependency.** A 256 KiB replay
+is larger than the queue an AF_UNIX stream peer is granted on a stock Linux. Measured on orac
+with a `listen()`/`accept()` pair shaped exactly like `handle_client` (accepted fd
+`O_NONBLOCK`, 8 KiB writes, `EAGAIN` → 1 ms retry — the loop at `ghostd/src/lib.rs:523-537`),
+writer on the server side, peer reading nothing:
+
+```
+requested_rcvbuf=None effective_rcvbuf=212992 wrote_in_first_500ms=196608 first_block_at=196608 total_written=262144/262144 drained=262144
+requested_rcvbuf=8192 effective_rcvbuf=16384  wrote_in_first_500ms=196608 first_block_at=196608 total_written=262144/262144 drained=262144
+requested_rcvbuf=4096 effective_rcvbuf=8192   wrote_in_first_500ms=196608 first_block_at=196608 total_written=262144/262144 drained=262144
+```
+
+(probe: `~/.hermes/profiles/dev/cache/scratch/unixbuf_probe.py` → `python3 unixbuf_probe.py`;
+kernel 6.18.38, `net.core.wmem_default` = 212992.) The writer stops at **196,608 B** of
+262,144 B and never progresses until the peer drains, and the peer's `SO_RCVBUF` changes
+nothing — AF_UNIX stream flow control is sender-side on this kernel. So the card's
+`SO_RCVBUF` lever is a **no-op and is not used**: this test needs **no `setsockopt`, no
+`nix::libc` call, no `nix` feature change and no `Cargo.toml` change**, and the surface stays
+5 files / no new dependency. Headroom is 196,608 B of 262,144 B; if a host's
+`wmem_default` differs, §4's fallback applies.
 
 `replay_slices_covers_the_input_exactly` (unit, `ghostd/src/lib.rs`): empty → no slices; 1 B,
 8 KiB, 8 KiB + 1 B and 201,593 B → every slice ≤ `REPLAY_SLICE_BYTES`, concatenation equals the
 input byte for byte, slice count = `ceil(len / 8192)`.
 
-**Reproduction, no GUI — Sitting B** (`src/session.rs` unit test, temp state dir):
+**Reproduction, no GUI — Sitting B** (`src/session.rs` unit test, unique name under `dir()`):
 
 `a_restore_paints_at_most_the_daemon_window`
-1. Write a pane log of 4 × 64 KiB blocks, each ending with `BLOCK-<n>-END`, into a temp
-   `GHOSTWAVE_STATE_DIR/panes/…` via the existing test helpers.
-2. `replay_pane_log(name, &mut term, 32 MiB, RESTORE_REPLAY_BYTES)`.
-3. Assert the returned seed is the whole log (retention unchanged) and that the terminal's
-   scrollback/content contains only the newest block markers, not `BLOCK-0-END` — the paint
-   was bounded. On `origin/master` (no cap) the terminal contains every block, so the same
-   assertion fails; state that in the card with both runs.
-4. Plus `synthetic log of the measured shape` (200 KB, 888 `\n`, 752 `\r`, 20,280 CSI in the
+1. `let name = unique_sess("test-restore-replay");` and write `pane_log_path(&name)`
+   (`dir() = $XDG_DATA_HOME/ghostwave` or `~/.local/share/ghostwave`, `:70-79`) —
+   `fs::create_dir_all(dir().join("panes"))` first — as **4 blocks of 256 KiB = 1 MiB**, each
+   block built to exactly 256 KiB out of 43-byte filler lines and closed by `BLOCK-<n>-END\n`.
+   *1 MiB, not 4 × 64 KiB*: a 256 KiB log is exactly the cap, so the cap would drop nothing and
+   the assertion could not fail on the pre-fix tree. A unique name under the real `dir()` is
+   what the existing session tests already do (`save`/`load`); delete the file at the end.
+2. `let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 40_000 })
+   .expect("a terminal")` — 40,000 rows holds all ~24,400 lines the *uncapped* paint writes,
+   so a missing marker can only mean "not painted", never "scrolled out of retention".
+3. `let seed = replay_pane_log(&name, &mut term, 32 * 1024 * 1024, RESTORE_REPLAY_BYTES);`
+4. Assert `seed.len() == 1024 * 1024` (retention unchanged) and read the painted text back —
+   `term.select_all()` → `term.set_selection(Some(&sel))` → `term.format_selection_alloc(None,
+   FormatOptions::new().with_trim(true).with_unwrap(true))` (the pattern at
+   `src/term.rs:1103-1110`; `FormatOptions` is `libghostty_vt::selection::FormatOptions`) — and
+   assert it contains `BLOCK-3-END` and **not** `BLOCK-0-END` / `BLOCK-1-END`: only the last
+   window was painted.
+5. **The pre-fix variant, named.** On the reverted tree the function takes **three** arguments,
+   so the 4-arg test cannot be the red run. Run the same pane log through the 3-arg call:
+   `git stash push src/session.rs src/pane.rs` (branch back to master's `replay_pane_log`),
+   append the module below to the now-reverted `src/session.rs`, run
+   `cargo test --lib restore_paint_prefix_repro -- --nocapture`, paste the failure, then
+   `git checkout -- src/session.rs && git stash pop`. Expected: `!text.contains("BLOCK-0-END")`
+   fails because the uncapped call painted all 1 MiB. Both outputs (red, then green) go on the
+   card.
+
+   ```rust
+   #[cfg(test)]
+   mod prefix_repro {
+       use super::*;
+       use libghostty_vt::{selection::FormatOptions, Terminal, TerminalOptions};
+
+       #[test]
+       fn restore_paint_prefix_repro() {
+           let name = format!("test-restore-prefix-{}", std::process::id());
+           let path = pane_log_path(&name);
+           std::fs::create_dir_all(path.parent().expect("panes/")).expect("panes dir");
+           let mut log: Vec<u8> = Vec::with_capacity(4 * 256 * 1024);
+           let line = b"line of a block that a restore would paint\n";
+           for block in 0..4u32 {
+               let target = log.len() + 256 * 1024;
+               let marker = format!("BLOCK-{block}-END");
+               let body = target - marker.len() - 1; // room for the marker + '\n'
+               let room = body - log.len();
+               for _ in 0..(room % line.len()) {
+                   log.push(b'.'); // align, so the marker starts a line of its own
+               }
+               while log.len() < body {
+                   log.extend_from_slice(line);
+               }
+               log.extend_from_slice(marker.as_bytes());
+               log.push(b'\n');
+               assert_eq!(log.len(), target, "each block is exactly 256 KiB");
+           }
+           std::fs::write(&path, &log).expect("the pane log is written");
+           let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 40_000 })
+               .expect("a terminal");
+           let seed = replay_pane_log(&name, &mut term, 32 * 1024 * 1024); // pre-fix: 3 args
+           assert_eq!(seed.len(), 1024 * 1024, "the whole log is still retained");
+           let sel = term.select_all().expect("select_all").expect("a selection");
+           term.set_selection(Some(&sel)).expect("install the selection");
+           let opts = FormatOptions::new().with_trim(true).with_unwrap(true);
+           let bytes = term.format_selection_alloc(None, opts).expect("format").expect("text");
+           let text = String::from_utf8_lossy(bytes.as_ref()).into_owned();
+           let _ = std::fs::remove_file(&path);
+           assert!(!text.contains("BLOCK-0-END"), "the uncapped restore painted the oldest block");
+           assert!(text.contains("BLOCK-3-END"), "the newest block is painted");
+       }
+   }
+   ```
+
+6. Plus `synthetic log of the measured shape` (200 KB, 888 `\n`, 752 `\r`, 20,280 CSI in the
    §0 proportions, one 23.5 KB line) fed through `replay_pane_log` with the cap: the paint is
    ≤ 256 KiB and the parser accepts it (no panic, no error).
 
@@ -3870,12 +3974,17 @@ Checks to run there, named so stage 4 does not have to invent them:
 holding N × 201,593 B confirms the restore-amplification path); and with `GHOST_ICED_DEBUG=1`,
 whether a keystroke after a reconnect reaches the pane. Both are observations, not fixes.
 
-**Disk, before anything is compiled:** `df -h /` reports **476 MB free** on orac and the
-cargo target must live under `/var/build` (same filesystem). Stale per-card build dirs from
-finished jobs hold ~14 GB: `/var/build/t_983c9289` (3.2 G), `/var/build/t_5d2812c6` (5.4 G),
-`/var/build/t_c3c8ad28` (5.3 G). Stage 3 frees those **first** (they are build artifacts, not
-user data) and re-checks `df -h /` before starting the gate; if it still cannot reach ~10 GB
-free, it blocks the card instead of half-building.
+**Disk, before anything is compiled — two filesystems, and only one of them is the build's.**
+On orac `/var/build` (where the CTD lives, and where the stale per-card build dirs are) is a
+**separate filesystem** from `/` (where the worktree, its git objects and the lifecycle tests'
+`/tmp` sandboxes live), so both are checked:
+`df -h /var/build` **and** `df -h /`. Stale per-card build dirs from finished jobs hold
+~14 GB — `/var/build/t_983c9289` (3.2 G), `/var/build/t_5d2812c6` (5.4 G),
+`/var/build/t_c3c8ad28` (5.3 G) — and deleting them frees `/var/build`, **not** `/`. Stage 3
+frees those **first** (build artifacts, not user data), then blocks the card if
+`/var/build` cannot reach ~10 GB free (one incremental iced + libghostty build) or `/`
+cannot reach ~2 GB free (source, git, the test sandboxes) — instead of half-building. Free
+numbers on this box move by gigabytes between checks: read them, never trust a quoted figure.
 
 ### 3. Scope edges
 
@@ -3910,26 +4019,37 @@ Explicitly **not** done, and why:
 | Risk | The check that resolves it |
 |---|---|
 | A single 201 KB replay is milliseconds of VT parse on this box, so it may not be the owner's wedge at all. | The plan does not claim it is. The two unbounded paths in §0 are defects on their own (input dead during replay; 32 MB painted on restore); the installer check in §2 (pane-log sizes on the laptop) is what confirms the compounding hypothesis. If CODE finds the lifecycle test cannot be made red-then-green, it says so instead of weakening the assertion. |
-| The `SO_RCVBUF` shrink might not make the daemon block (buffer minimums differ). | The test polls for up to 5 s with the client reading nothing; if the daemon is not blocked, step 4's precondition (client received < 4096 B) fails loudly and CODE falls back to a 2 MiB replay before the window, then reports the number. Never turn the assertion into a sleep. |
+| The non-reading client's queue might hold the whole 256 KiB replay, so the pre-fix daemon never blocks and step 4 passes before the fix. | Measured on this kernel: a 256 KiB AF_UNIX stream write to a peer that never reads stops at **196,608 B**, and the peer's `SO_RCVBUF` changes nothing (probe pasted in §2). If a host grants more (`cat /proc/sys/net/core/wmem_default`), the pre-fix run comes back green — report that honestly with both outputs and the sysctl value; never turn the assertion into a sleep or weaken it. |
+| The post-fix green could race the socket buffer filling: once it does, the daemon is parked in `write_all_blocking` (`ghostd/src/lib.rs:523-537`) for the next slice and services no input until the client drains. | The test cannot lose that race: the command shares the `SIZE` write and is left queued by the size reader, so the first `service_client_input` after the first slice reads it — the green does not depend on beating the buffer. If it still fails for this reason, report it; never weaken the assertion. (For a real client the fix still only bounds the gap *between* input visits: a socket that is full parks it until the peer drains.) |
 | Servicing input during the replay interleaves client bytes with history. | Harmless and correct: the client's bytes go to the **pty**, not to the socket; the socket still carries replay-then-live. A resize (`SIZE`/DCS) during a replay is applied, which is what a reattaching laptop needs. |
 | Moving the DCS machine into `ClientInput` regresses input handling. | It is a move, not a rewrite: the existing DCS/size tests and `a_busy_attach_is_not_reported_as_ended` must pass untouched, and a table test on `ClientInput::feed` (split DCS across chunks, `ESC` + non-`P`, 64-byte overflow) pins the three subtle branches. |
 | Capping the restore paint loses scrollback the user could see before. | Retention is unchanged (the full tail is still read and still seeds the new log); only the *paint* is capped. A remote pane's daemon can only ever send 256 KiB back anyway. Covered by the seed assertion in §2/B. |
-| Disk is full before the build starts. | §2's check: free the three stale target dirs, re-check `df -h /`; block if still short. |
+| Disk is full before the build starts. | §2's check covers **both** filesystems: free the three stale target dirs on `/var/build`, then re-check `df -h /var/build` and `df -h /`; block if either is short. |
 | Test flakiness on a 4-core shared box. | Every new assertion is on ordering and byte counts, not wall clock; the only timing is a 5 s poll bound. |
 
 ### 5. What stage 3 (CODE) must do — ordered
 
-1. `df -h /`; free `/var/build/t_983c9289 /var/build/t_5d2812c6 /var/build/t_c3c8ad28`; re-check.
+1. `df -h /var/build` and `df -h /` — **two filesystems**: the CTD and the stale dirs are on
+   `/var/build`, the worktree and the tests' `/tmp` sandboxes on `/`. Free
+   `/var/build/t_983c9289 /var/build/t_5d2812c6 /var/build/t_c3c8ad28`, then re-check both and
+   block if either is short (§2 "Disk").
 2. Run the two suites once, record the passing counts as the baseline.
 3. `ghostd/src/lib.rs`: `REPLAY_SLICE_BYTES`, `replay_slices`, its unit test; run
    `cargo test --manifest-path ghostd/Cargo.toml --lib`.
 4. `ghostd/src/main.rs`: `ClientInput` (a move of `:257-304`), `service_client_input`, the
    sliced replay loop in `handle_client`; run the ghostd suite — every existing lifecycle test
    must stay green before the new test is added.
-5. `ghostd/tests/lifecycle.rs`: `a_client_is_heard_while_the_replay_drains`; run it alone, then
-   the suite; then the stash/revert run that shows it red on the pre-fix tree (paste both).
-6. `src/session.rs`: `RESTORE_REPLAY_BYTES` + the paint cap + `a_restore_paints_at_most_the_daemon_window`
-   and the measured-shape case; `src/pane.rs`: the two call sites (`restore` full, `restore_remote` capped).
+5. `ghostd/tests/lifecycle.rs`: `a_client_is_heard_while_the_replay_drains` (test-owned
+   `UnixStream`, command sent in the `SIZE` write — §2/A); run it alone, then the suite; then
+   the pre-fix run `git stash push ghostd/src/main.rs ghostd/src/lib.rs` → run the same test →
+   paste the red result → `git stash pop` → paste the green one. Both on the card.
+6. `src/session.rs`: `RESTORE_REPLAY_BYTES` + the paint cap +
+   `a_restore_paints_at_most_the_daemon_window` and the measured-shape case; `src/pane.rs`: the
+   two call sites (`restore` full, `restore_remote` capped). Then the pre-fix run:
+   `git stash push src/session.rs src/pane.rs`, append the `prefix_repro` module from §2/B to
+   the reverted `src/session.rs` (3-arg call), `cargo test --lib restore_paint_prefix_repro --
+   --nocapture`, paste the failure, then `git checkout -- src/session.rs && git stash pop` and
+   paste the green run. Both on the card.
 7. Full gate (§2) on both manifests; reconcile counts against the step-2 baseline; paste output.
 8. Commit in that order (const+slicer → daemon loop → lifecycle test → restore cap → call
    sites), push `wt/fix-replay-screen-updates`, add the `NEEDS-VULCAN` GUI caveat and the
@@ -3948,3 +4068,32 @@ Explicitly **not** done, and why:
 A sits first because it is the report's own path (the reconnect), B is the compounding path.
 If the manager wants one CODE card, it is two clear commits on one branch and one gate run; if
 it wants two, B does not depend on A's code, only on the branch.
+
+### 7. Round 2 — what changed, and only this
+
+Plan-review round 1 (`t_f922a8e0`) required three changes; nothing else was re-opened.
+
+- **F1 (blocker) — Sitting A's reproduction is now executable and red before the fix.** The
+  client is a **test-owned `UnixStream`** the test opens and never reads after the 3-byte `OK\n`
+  ack (the `attach_raw` drain thread is gone from the path), and the command rides in the same
+  write as the `SIZE` line so it is already queued when the replay starts. `setsockopt` is
+  **not** used anywhere: measured on this kernel, a peer's `SO_RCVBUF` does not bound an AF_UNIX
+  stream writer at all (196,608 B of 262,144 B in three configurations; probe output pasted in
+  §2), so the "shrink the client's receive buffer" step is deleted rather than re-specified, and
+  with it any `nix::libc`/`Cargo.toml` question — the surface stays 5 files / no new dependency.
+  Red-then-green is still required, both outputs pasted (`§2/A` step 6, `§5` step 5).
+- **F2 (major) — Sitting B names its pre-fix run.** The 4-arg cap test cannot be the red run;
+  the pre-fix variant is the **3-arg** call on the same 1 MiB pane log, with its stash set
+  (`git stash push src/session.rs src/pane.rs`), the exact module to append, and the restore
+  step back to the branch — in `§2/B` step 5 and `§5` step 6. The log is 4 × 256 KiB rather
+  than 4 × 64 KiB because 256 KiB is exactly the cap and would have dropped nothing, and the
+  terminal keeps 40,000 rows so the pre-fix paint cannot silently scroll `BLOCK-0-END` out.
+- **F3 (major) — the disk check names both filesystems.** Build space (`df -h /var/build`, where
+  the CTD and the stale target dirs are) and workspace/scratch space (`df -h /`, where the
+  worktree and the `/tmp` sandboxes are) are checked separately; the stale-dir cleanup and the
+  block-if-short rule stay, and no free-space number is asserted (`§2` "Disk", `§5` step 1,
+  `§4`).
+- **Note taken (not a defect):** `§4` gains the opposite risk to the pre-fix one — the post-fix
+  green racing a full socket buffer, where the daemon is parked in `write_all_blocking` and
+  services no input until the client drains — with the existing "report honestly, never weaken
+  the assertion" fallback, plus the reason this test cannot lose that race.
