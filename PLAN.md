@@ -3993,13 +3993,25 @@ input byte for byte, slice count = `ceil(len / 8192)`.
 1. `let name = unique_sess("test-restore-replay");` and write `pane_log_path(&name)`
    (`dir() = $XDG_DATA_HOME/ghostwave` or `~/.local/share/ghostwave`, `:70-79`) —
    `fs::create_dir_all(dir().join("panes"))` first — as **4 blocks of 256 KiB = 1 MiB**, each
-   block built to exactly 256 KiB out of 43-byte filler lines and closed by `BLOCK-<n>-END\n`.
+   block exactly 256 KiB and closed by `BLOCK-<n>-END\r\n`.
    *1 MiB, not 4 × 64 KiB*: a 256 KiB log is exactly the cap, so the cap would drop nothing and
    the assertion could not fail on the pre-fix tree. A unique name under the real `dir()` is
    what the existing session tests already do (`save`/`load`); delete the file at the end.
+   **Corrected after the CODE run (2026-12-06, `t_b5a17326`, probe recorded in its metadata):
+   the 43-byte text filler this step first named cannot work.** `max_scrollback` is a **byte**
+   budget, not a row count (ghostty `Screen::init`), and retention measured on libghostty-vt
+   **0.2.2** is ~**893 rows** at 80×24 whatever the value asked for. With text filler the
+   uncapped and the capped run both lose `BLOCK-0-END` to scrollback retention, so
+   `!text.contains("BLOCK-0-END")` was vacuous and red-before-green unachievable. **The shipped
+   fixture** (`write_blocked_pane_log`, `src/session.rs:740`) fills each block with an SGR run
+   (`\x1b[38;5;214m`, 10 bytes) that paints no cells, so the whole log stays readable in one
+   24-row screen. Every number the plan fixes is unchanged: 4 × 256 KiB, `max_scrollback:
+   40_000`, cap 256 KiB, markers `BLOCK-<n>-END`.
 2. `let mut term = Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 40_000 })
-   .expect("a terminal")` — 40,000 rows holds all ~24,400 lines the *uncapped* paint writes,
-   so a missing marker can only mean "not painted", never "scrolled out of retention".
+   .expect("a terminal")` — kept exactly as the plan fixes it. It does **not** hold the ~24,400
+   rows an 80-column text paint would write (step 1's measurement); with the SGR filler nothing
+   is scrolled out anyway, so a missing marker can still only mean "not painted", never
+   "scrolled out of retention".
 3. `let seed = replay_pane_log(&name, &mut term, 32 * 1024 * 1024, RESTORE_REPLAY_BYTES);`
 4. Assert `seed.len() == 1024 * 1024` (retention unchanged) and read the painted text back —
    `term.select_all()` → `term.set_selection(Some(&sel))` → `term.format_selection_alloc(None,
@@ -4028,20 +4040,18 @@ input byte for byte, slice count = `ceil(len / 8192)`.
            let path = pane_log_path(&name);
            std::fs::create_dir_all(path.parent().expect("panes/")).expect("panes dir");
            let mut log: Vec<u8> = Vec::with_capacity(4 * 256 * 1024);
-           let line = b"line of a block that a restore would paint\n";
+           let sgr = b"\x1b[38;5;214m"; // 10 bytes, paints nothing (see step 1)
            for block in 0..4u32 {
                let target = log.len() + 256 * 1024;
-               let marker = format!("BLOCK-{block}-END");
-               let body = target - marker.len() - 1; // room for the marker + '\n'
-               let room = body - log.len();
-               for _ in 0..(room % line.len()) {
-                   log.push(b'.'); // align, so the marker starts a line of its own
+               let marker = format!("BLOCK-{block}-END\r\n");
+               let body = target - marker.len();
+               while log.len() + sgr.len() <= body {
+                   log.extend_from_slice(sgr);
                }
                while log.len() < body {
-                   log.extend_from_slice(line);
+                   log.push(b' ');
                }
                log.extend_from_slice(marker.as_bytes());
-               log.push(b'\n');
                assert_eq!(log.len(), target, "each block is exactly 256 KiB");
            }
            std::fs::write(&path, &log).expect("the pane log is written");
@@ -4192,7 +4202,9 @@ Plan-review round 1 (`t_f922a8e0`) required three changes; nothing else was re-o
   (`git stash push src/session.rs src/pane.rs`), the exact module to append, and the restore
   step back to the branch — in `§2/B` step 5 and `§5` step 6. The log is 4 × 256 KiB rather
   than 4 × 64 KiB because 256 KiB is exactly the cap and would have dropped nothing, and the
-  terminal keeps 40,000 rows so the pre-fix paint cannot silently scroll `BLOCK-0-END` out.
+  blocks are filled with an SGR run that paints no cells: `max_scrollback` is a byte budget
+  (~893 rows at 80×24 on 0.2.2), so a text filler lets scrollback retention mask the paint
+  (§2/B step 1, corrected by round 3).
 - **F3 (major) — the disk check names both filesystems.** Build space (`df -h /var/build`, where
   the CTD and the stale target dirs are) and workspace/scratch space (`df -h /`, where the
   worktree and the `/tmp` sandboxes are) are checked separately; the stale-dir cleanup and the
@@ -4202,3 +4214,24 @@ Plan-review round 1 (`t_f922a8e0`) required three changes; nothing else was re-o
   green racing a full socket buffer, where the daemon is parked in `write_all_blocking` and
   services no input until the client drains — with the existing "report honestly, never weaken
   the assertion" fallback, plus the reason this test cannot lose that race.
+
+### 8. Round 3 — the DCS size parse, and the fixture measurement (CODE review round 1)
+
+Two review findings, both fixed on this branch; nothing else was re-opened.
+
+- **F1 (code) — a mid-session resize could never reach the pty.** `ClientInput::feed`'s
+  complete-DCS branch had two stacked defects, both inherited from the pre-branch inline
+  machine: the prefix was `b"Pgw-size "` while `dcs_buf` always begins with the `ESC`
+  introducer (so it never matched), and the collected buffer's 2-byte ST (`ESC \`) was never
+  stripped (so `<rows>\` failed `u16::parse`). The initial `SIZE c r\n` handshake was
+  unaffected; only resize during a live attach was dead. Fixed by parsing against the shared
+  `ghostd::DCS_SIZE_HEAD` (`\x1bPgw-size `, now also used by `strip_dcs_sizes`) and slicing
+  the terminator off before parsing. The behaviour is now pinned by
+  `client_input_applies_a_size_message_to_the_pty` (`ghostd/src/main.rs`), which feeds the
+  split message into a real `nix::pty::openpty` master and asserts `TIOCGWINSZ` reads back
+  120×40; it fails at `Some((80, 24))` before the fix and passes after. The file-sink test
+  keeps the "never forwarded" half and no longer claims the applied half it cannot observe.
+- **F2 (docs) — §2/B's filler premise is measured false.** Corrected in §2/B step 1–2, in
+  the `prefix_repro` module, and in §7's F2 echo: `max_scrollback` is a byte budget
+  (~893 rows at 80×24 on libghostty-vt 0.2.2), and the shipped fixture is the SGR filler.
+  No number the plan fixes changed.

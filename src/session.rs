@@ -769,8 +769,9 @@ mod tests {
         save_one_pane(&name, None, None);
         let path = write_blocked_pane_log(&log_name, 4);
 
-        // 40,000 rows hold every line an uncapped paint would write, so a marker that
-        // is missing can only mean "not painted", never "scrolled out of retention".
+        // `max_scrollback` is a byte budget (~890 rows at 80x24 on libghostty-vt 0.2.2),
+        // not a row count — but the SGR filler paints no cells, so the whole log stays
+        // readable and a missing marker means "not painted", never "scrolled out".
         let mut term = libghostty_vt::Terminal::new(libghostty_vt::TerminalOptions {
             cols: 80,
             rows: 24,
