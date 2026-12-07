@@ -30,8 +30,8 @@ use nix::{
 use ghostd::{
     bind_listener, clear_tombstone, daemonize, dcs_size_msg, die, fd_poll, fd_read, gdbg,
     install_term_handler, is_killed, kill_child_group, killed_path, log_path, marker_state, pid_gone,
-    probe_session, read_pidfile, recover_session, remove_state_if_owned, replay_tail,
-    set_nonblock, set_term_size, socket_path, spawn_child, state_dir, term_size,
+    probe_session, read_pidfile, recover_session, remove_state_if_owned, replay_slices,
+    replay_tail, set_nonblock, set_term_size, socket_path, spawn_child, state_dir, term_size,
     truncate_log_front, write_all_blocking, write_pidfile, write_tombstone, write_tombstone_none,
     ATTACH_ENDED, ATTACH_KILLED, ATTACH_NO_SESSION, ATTACH_WEDGED, Cleared, DEFAULT_FIRST_ATTACH_SECS,
     DEFAULT_LOG_CAP_MB, KILL_SUPERSEDED, MarkerState, Probe, REPLAY_TAIL_BYTES, TERM_REQUESTED, VERSION,
@@ -152,6 +152,104 @@ fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_se
     }
 }
 
+/// The client→pty byte machine: strips the `\x1bPgw-size <cols> <rows>\x1b\\` DCS
+/// messages a client sends on resize (they are applied to the pty, never
+/// forwarded) and passes every other byte — including any other escape sequence —
+/// through unchanged.
+///
+/// It is a state machine, not a per-read transform: the introducer can be split
+/// across two reads, so one instance must see a client's whole stream. That is why
+/// the replay and the live relay of one client share a single `ClientInput`.
+#[derive(Default)]
+struct ClientInput {
+    /// Bytes bound for the pty that have not been written yet.
+    pty_out: Vec<u8>,
+    /// An `ESC` has been seen; the byte after it decides whether a DCS follows.
+    in_dcs: bool,
+    /// The DCS received so far, its introducer included.
+    dcs_buf: Vec<u8>,
+}
+
+impl ClientInput {
+    /// Feed one client read into the machine, then write what it forwards to
+    /// `pty_fd` in one call.
+    ///
+    /// Only `ESC P` starts a size message: any other escape sequence (arrows are
+    /// `ESC [ A`) is input the program must receive, or an interactive TUI freezes
+    /// on mangled keystrokes.
+    fn feed(&mut self, bytes: &[u8], pty_fd: i32) {
+        for &b in bytes {
+            if self.in_dcs {
+                if self.dcs_buf.len() == 1 && b != b'P' {
+                    // ESC followed by anything but 'P': not a DCS — emit the ESC
+                    // and re-handle `b`.
+                    self.pty_out.push(0x1b);
+                    self.in_dcs = false;
+                    self.dcs_buf.clear();
+                    if b == 0x1b {
+                        self.in_dcs = true;
+                        self.dcs_buf.push(b);
+                    } else {
+                        self.pty_out.push(b);
+                    }
+                } else {
+                    self.dcs_buf.push(b);
+                    if self.dcs_buf.len() > 64 {
+                        // Too long to be a size message: drop what was collected.
+                        self.in_dcs = false;
+                        self.dcs_buf.clear();
+                    } else if b == b'\\'
+                        && self.dcs_buf.len() >= 2
+                        && self.dcs_buf[self.dcs_buf.len() - 2] == 0x1b
+                    {
+                        // complete DCS: \x1bPgw-size <c> <r>\x1b\\
+                        if let Some(rest) = self.dcs_buf.strip_prefix(b"Pgw-size ") {
+                            let s = String::from_utf8_lossy(rest);
+                            let s = s.trim_end_matches('\x1b').trim();
+                            let mut it = s.split(' ');
+                            if let (Some(c), Some(r)) = (it.next(), it.next()) {
+                                if let (Ok(c), Ok(r)) = (c.parse::<u16>(), r.parse::<u16>()) {
+                                    set_term_size(pty_fd, c, r);
+                                }
+                            }
+                        }
+                        self.in_dcs = false;
+                        self.dcs_buf.clear();
+                    }
+                }
+            } else if b == 0x1b {
+                self.in_dcs = true;
+                self.dcs_buf.clear();
+                self.dcs_buf.push(b);
+            } else {
+                self.pty_out.push(b);
+            }
+        }
+        if !self.pty_out.is_empty() {
+            // Flush to the pty (blocking fd: backpressure is fine).
+            let _ = write_all_blocking(pty_fd, &self.pty_out);
+            self.pty_out.clear();
+        }
+    }
+}
+
+/// Read what the client has already sent and feed it to the pty, returning at the
+/// first `EAGAIN`: a bounded, non-blocking drain, with no sleep and no wait.
+///
+/// Called between two slices of the replay — and by the live relay — so a client's
+/// input is never behind the whole tail.
+fn service_client_input(stream: &UnixStream, input: &mut ClientInput, pty_fd: i32) {
+    let mut buf = [0u8; 32768];
+    loop {
+        match fd_read(stream.as_raw_fd(), &mut buf) {
+            Ok(0) | Err(Errno::EAGAIN) => break,
+            Ok(n) => input.feed(&buf[..n], pty_fd),
+            Err(Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 /// One attached client: apply size, ack, replay the log, then live relay.
 fn handle_client(
     mut stream: UnixStream,
@@ -221,10 +319,18 @@ fn handle_client(
     }
 
     // 3. Replay a bounded tail of the log — history continuity without wedging
-    //    the attach on a huge scrollback (or re-replaying it on every retry).
+    //    the attach on a huge scrollback (or re-replaying it on every retry). It
+    //    goes out in `REPLAY_SLICE_BYTES` slices and the client's own input is
+    //    serviced between two of them: the replay is history, not a lock, so a
+    //    keystroke that arrives during it reaches the program without waiting for
+    //    a slow peer to accept the rest of the tail.
     let replay = replay_tail(log_file, REPLAY_TAIL_BYTES);
-    if !replay.is_empty() && write_all_blocking(stream.as_raw_fd(), &replay).is_err() {
-        return;
+    let mut input = ClientInput::default();
+    for slice in replay_slices(&replay) {
+        if write_all_blocking(stream.as_raw_fd(), slice).is_err() {
+            return;
+        }
+        service_client_input(&stream, &mut input, pty_write.as_raw_fd());
     }
     gdbg("daemon", &format!("{name}: client attached, relaying"));
 
@@ -232,10 +338,7 @@ fn handle_client(
     let (txc, rxc) = mpsc::channel::<Vec<u8>>();
     *tx.lock().unwrap() = Some(txc);
 
-    let mut pty_out: Vec<u8> = Vec::new(); // pending bytes to the pty (DCS-stripped)
     let mut client_out: Vec<u8> = Vec::new(); // pending bytes to the client
-    let mut in_dcs = false;
-    let mut dcs_buf: Vec<u8> = Vec::new();
     let mut read_buf = [0u8; 32768];
 
     loop {
@@ -246,63 +349,12 @@ fn handle_client(
         };
         let stream_ready = ready.contains(&0);
 
-        // Client -> pty (strip DCS size messages). Only `ESC P` (DCS
-        // introducer) starts a size message — ANY other ESC byte is a
-        // normal escape sequence (arrows = `ESC [ A`, etc.) and must pass
-        // through, or interactive TUI apps freeze on mangled input.
+        // Client -> pty, through the same machine the replay used: a size message
+        // split across the replay/live boundary still completes there.
         if stream_ready {
             match fd_read(stream.as_raw_fd(), &mut read_buf) {
                 Ok(0) | Err(Errno::EAGAIN) => {}
-                Ok(n) => {
-                    for &b in &read_buf[..n] {
-                        if in_dcs {
-                            if dcs_buf.len() == 1 && b != b'P' {
-                                // ESC followed by anything but 'P': not a
-                                // DCS — emit the ESC and re-handle `b`.
-                                pty_out.push(0x1b);
-                                in_dcs = false;
-                                dcs_buf.clear();
-                                if b == 0x1b {
-                                    in_dcs = true;
-                                    dcs_buf.push(b);
-                                } else {
-                                    pty_out.push(b);
-                                }
-                            } else {
-                                dcs_buf.push(b);
-                                if dcs_buf.len() > 64 {
-                                    in_dcs = false;
-                                    dcs_buf.clear();
-                                } else if b == b'\\' && dcs_buf.len() >= 2 && dcs_buf[dcs_buf.len() - 2] == 0x1b {
-                                    // complete DCS: \x1bPgw-size <c> <r>\x1b\
-                                    if let Some(rest) = dcs_buf.strip_prefix(b"Pgw-size ") {
-                                        let s = String::from_utf8_lossy(rest);
-                                        let s = s.trim_end_matches('\x1b').trim();
-                                        let mut it = s.split(' ');
-                                        if let (Some(c), Some(r)) = (it.next(), it.next()) {
-                                            if let (Ok(c), Ok(r)) = (c.parse::<u16>(), r.parse::<u16>()) {
-                                                set_term_size(pty_write.as_raw_fd(), c, r);
-                                            }
-                                        }
-                                    }
-                                    in_dcs = false;
-                                    dcs_buf.clear();
-                                }
-                            }
-                        } else if b == 0x1b {
-                            in_dcs = true;
-                            dcs_buf.clear();
-                            dcs_buf.push(b);
-                        } else {
-                            pty_out.push(b);
-                        }
-                    }
-                    // Flush to the pty (blocking fd: backpressure is fine).
-                    if !pty_out.is_empty() {
-                        let _ = write_all_blocking(pty_write.as_raw_fd(), &pty_out);
-                        pty_out.clear();
-                    }
-                }
+                Ok(n) => input.feed(&read_buf[..n], pty_write.as_raw_fd()),
                 Err(_) => return,
             }
         }
@@ -837,5 +889,86 @@ fn main() {
         "kill-all" => cmd_kill_all(),
         "--help" | "-h" | "help" => usage(),
         other => eprintln_exit(&format!("unknown command: {other}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Seek as _};
+
+    /// A blocking fd that records what `feed` writes to the pty, and the file the
+    /// bytes land in. A regular file is written and read back exactly like the pty
+    /// fd would be, and `set_term_size` on it fails harmlessly.
+    fn pty_sink(tag: &str) -> (fs::File, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "ghostd-feed-{tag}-{}.bin",
+            std::process::id()
+        ));
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .expect("a pty sink is opened");
+        (file, path)
+    }
+
+    /// What the sink received, once the sink is closed.
+    fn drained(mut file: fs::File, path: &Path) -> Vec<u8> {
+        let mut written = Vec::new();
+        file.seek(std::io::SeekFrom::Start(0)).expect("rewind the sink");
+        file.read_to_end(&mut written).expect("read the sink back");
+        let _ = fs::remove_file(path);
+        written
+    }
+
+    #[test]
+    fn client_input_strips_a_size_message_split_across_reads() {
+        let (file, path) = pty_sink("dcs");
+        let mut input = ClientInput::default();
+        // The introducer, the message and the input after it arrive in three reads,
+        // which is what a socket does with a `SIZE` line and a command.
+        input.feed(b"\x1bPgw-si", file.as_raw_fd());
+        input.feed(b"ze 120 40\x1b\\", file.as_raw_fd());
+        input.feed(b"ls\r", file.as_raw_fd());
+        assert_eq!(
+            drained(file, &path),
+            b"ls\r",
+            "the size message is applied to the pty, never forwarded"
+        );
+    }
+
+    #[test]
+    fn client_input_passes_escapes_that_are_not_size_messages() {
+        let (file, path) = pty_sink("esc");
+        let mut input = ClientInput::default();
+        // An arrow key is `ESC [ A`: an ESC that does not introduce a DCS must be
+        // forwarded with the bytes that follow it, or a TUI freezes on mangled input.
+        input.feed(b"\x1b[A\x1b", file.as_raw_fd());
+        input.feed(b"[1;5C", file.as_raw_fd());
+        assert_eq!(
+            drained(file, &path),
+            b"\x1b[A\x1b[1;5C",
+            "every non-size escape sequence reaches the program"
+        );
+    }
+
+    #[test]
+    fn client_input_drops_an_overlong_dcs() {
+        let (file, path) = pty_sink("overlong");
+        let mut input = ClientInput::default();
+        // `ESC P` plus 63 more bytes fills the 64-byte buffer with no terminator:
+        // that is not a size message, so it is dropped and later bytes still pass.
+        let mut bytes = b"\x1bP".to_vec();
+        bytes.extend(std::iter::repeat(b'x').take(63));
+        bytes.extend_from_slice(b"ok");
+        input.feed(&bytes, file.as_raw_fd());
+        assert_eq!(
+            drained(file, &path),
+            b"ok",
+            "an overlong DCS is discarded, the input after it is not"
+        );
     }
 }
