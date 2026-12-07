@@ -683,6 +683,20 @@ pub fn truncate_log_front(path: &Path, cap: u64) {
 /// more; showing the tail is what a terminal attach is for.
 pub const REPLAY_TAIL_BYTES: u64 = 256 * 1024;
 
+/// Most replay bytes written to a newly attached client between two visits to that
+/// client's own input. A replay is history, not a lock: a keystroke that arrives
+/// during it must reach the session's program without waiting for the rest of the
+/// tail, which a slow peer may take seconds to accept.
+pub const REPLAY_SLICE_BYTES: usize = 8 * 1024;
+
+/// `replay` in `REPLAY_SLICE_BYTES` slices, in order, covering it exactly once.
+///
+/// The last slice is short when the length is not a multiple of the constant; an
+/// empty replay yields no slices at all.
+pub fn replay_slices(replay: &[u8]) -> impl Iterator<Item = &[u8]> + '_ {
+    replay.chunks(REPLAY_SLICE_BYTES)
+}
+
 /// The bytes to replay to a newly attached client: at most `cap` trailing bytes of
 /// the log, started just after the first line break inside that window so the
 /// replay does not begin mid-line.
@@ -1345,6 +1359,33 @@ mod tests {
         assert_eq!(tail, log[log.len() - 100..], "and is the log's last bytes");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn replay_slices_covers_the_input_exactly() {
+        assert_eq!(
+            replay_slices(b"").count(),
+            0,
+            "an empty replay yields no slices"
+        );
+        for len in [1usize, REPLAY_SLICE_BYTES, REPLAY_SLICE_BYTES + 1, 201_593] {
+            let replay: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let slices: Vec<&[u8]> = replay_slices(&replay).collect();
+            assert!(
+                slices.iter().all(|slice| slice.len() <= REPLAY_SLICE_BYTES),
+                "{len} bytes: every slice is within the bound"
+            );
+            assert_eq!(
+                slices.len(),
+                len.div_ceil(REPLAY_SLICE_BYTES),
+                "{len} bytes: one slice per full window"
+            );
+            assert_eq!(
+                slices.concat(),
+                replay,
+                "{len} bytes: covered byte for byte, in order"
+            );
+        }
     }
 
     #[test]
