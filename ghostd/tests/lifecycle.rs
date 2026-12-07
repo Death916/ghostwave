@@ -8,7 +8,8 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
+    os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Mutex, MutexGuard, OnceLock},
@@ -1076,4 +1077,136 @@ fn an_attach_replays_only_a_bounded_tail() {
         seen.len()
     );
     second.kill();
+}
+
+/// Input that arrives while the daemon is still replaying reaches the session's
+/// program, and the replay itself stays bounded — the attach is history plus a
+/// live session, never a lock held for the whole tail.
+///
+/// The client is this test's own `UnixStream`, not `ghostd attach`: an attach child
+/// drains the socket unconditionally, which would hand the daemon a peer that always
+/// accepts and hide the slow-peer case the fix is about. This test reads nothing
+/// between the ack and the drain, so the socket fills while the input is sent.
+#[test]
+fn a_client_is_heard_while_the_replay_drains() {
+    let mut sandbox = Sandbox::new("heard");
+    let out = sandbox.new_session("s");
+    assert!(out.status.success(), "the session is created: {out:?}");
+
+    // 1. Fill the log far past twice the replay window, by driving the session's
+    //    own shell (`ghostd new` ignores a command argument).
+    let mut first = sandbox.attach_raw("s");
+    first.write("seq 1 400000; echo TAIL-MARKER\n");
+    drop(first); // closing stdin detaches it; the daemon keeps the shell and the log
+
+    // The log settles, not the typed line: the pty echoes the line long before `seq`
+    // has run, so a replay taken then would be short enough to prove nothing.
+    let log = sandbox.settled_log("s", Duration::from_millis(500), Duration::from_secs(60));
+    assert!(
+        log.len() as u64 >= 2 * REPLAY_TAIL_BYTES,
+        "the log is at least twice the replay window ({} bytes, window {REPLAY_TAIL_BYTES})",
+        log.len()
+    );
+    assert!(
+        log.windows(11).any(|window| window == b"TAIL-MARKER"),
+        "the fill's output is in the log"
+    );
+
+    // 2. Attach as this test's own client, retrying while the daemon is still busy:
+    //    `drop(first)` closed an attach child's stdin, that child notices EOF on its
+    //    ~100 ms poll and exits, and only then does the daemon see the closed socket
+    //    and clear the slot. Until it does, a connect is answered with a refusal and
+    //    dropped before the SIZE line is ever read, so only a GRANTED ack is taken.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut client = loop {
+        let mut client =
+            UnixStream::connect(sandbox.path("s.sock")).expect("the session socket accepts");
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("a read timeout");
+        let mut ack = [0u8; 3];
+        // SIZE and the command in one write: the daemon's byte-at-a-time SIZE reader
+        // stops at the first `\n`, so the command is still queued, unread, when the
+        // replay starts — that keeps step 3 free of a socket-buffer race.
+        let granted = client
+            .write_all(b"SIZE 80 24\necho IN-MARKER-OK\n")
+            .is_ok()
+            && client.read_exact(&mut ack).is_ok()
+            && ack == *b"OK\n";
+        if granted {
+            break client;
+        }
+        // Refused, or the refusal closed the stream under the write: a busy daemon
+        // never read the SIZE line, so the command was discarded too and a fresh
+        // connection must send both again.
+        drop(client);
+        assert!(
+            Instant::now() < deadline,
+            "every reconnect was refused: the detached client never released the \
+             session (last 3 bytes {ack:?})"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+
+    // 3. The queued command must reach the program while the daemon is still
+    //    writing the replay. Nothing is read from `client` here, so at every
+    //    iteration the test has consumed zero replay bytes.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut serviced = false;
+    while Instant::now() < deadline {
+        if let Ok(log) = fs::read(sandbox.path("s.log")) {
+            if log.windows(12).any(|window| window == b"IN-MARKER-OK") {
+                serviced = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // 4. Input was serviced during the replay. On the unfixed daemon this is where
+    //    the test fails: it is parked in write_all_blocking on a peer that never
+    //    reads, so it never gets to the queued command.
+    let log = fs::read(sandbox.path("s.log")).unwrap_or_default();
+    assert!(
+        serviced,
+        "the client is heard while the replay drains: no IN-MARKER-OK in the log \
+         after 5 s ({} bytes, tail {:?})",
+        log.len(),
+        String::from_utf8_lossy(&log[log.len().saturating_sub(160)..])
+    );
+
+    // 5. Bounded drain — there is no EOF to wait for: the daemon keeps the
+    //    connection open for live relay. "Drain complete" is a read that returned
+    //    its 5 s timeout, or the daemon closing; a read that returns bytes never
+    //    completes it, because a live socket always has more later. The byte bound
+    //    also ends the loop, so a replay that is not bounded is reported by the
+    //    assertion below instead of hanging the test.
+    let mut received: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        match client.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                received.extend_from_slice(&buf[..n]);
+                if received.len() as u64 > REPLAY_TAIL_BYTES + 4096 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                break;
+            }
+            Err(e) => panic!("the drain failed: {e}"),
+        }
+    }
+    assert!(!received.is_empty(), "the replay arrived after the ack");
+    assert!(
+        received.len() as u64 <= REPLAY_TAIL_BYTES + 4096,
+        "the replay is bounded: {} bytes (bound {REPLAY_TAIL_BYTES})",
+        received.len()
+    );
+    assert!(
+        received.windows(11).any(|window| window == b"TAIL-MARKER"),
+        "the replay keeps the log's newest bytes: {} bytes, tail {:?}",
+        received.len(),
+        String::from_utf8_lossy(&received[received.len().saturating_sub(120)..])
+    );
 }
