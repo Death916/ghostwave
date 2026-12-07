@@ -3832,20 +3832,66 @@ client's socket" would target an fd this process does not own and "read nothing"
 impossible — the child keeps draining. The test opens its own stream instead:
 
 1. `Sandbox::new("heard")`, `new_session("s")`; `attach_raw`, write
-   `seq 1 400000; echo TAIL-MARKER\n`, `wait_for(b"TAIL-MARKER")`, drop it. Then
-   `assert!(fs::metadata(sandbox.path("s.log")).expect("the log").len() >= 2 * 256 * 1024)`
-   — a log shorter than twice the replay window would make the replay short and the test
-   would prove nothing.
-2. `let mut client = UnixStream::connect(sandbox.path("s.sock"))` — the test's **own** fd —
-   and `client.set_read_timeout(Some(Duration::from_secs(5)))`. Send handshake **and the
-   command in one write**: `client.write_all(b"SIZE 80 24\necho IN-MARKER-OK\n")`. The
-   daemon's SIZE reader takes one byte at a time and stops at the first `\n`
-   (`ghostd/src/main.rs:186-197`), so `echo IN-MARKER-OK\n` is still queued, unread, when the
-   replay starts — that is what makes step 4 deterministic (§4: it cannot lose a race
-   against the socket buffer filling). Then `let mut ack = [0u8; 3];
-   client.read_exact(&mut ack).expect("OK ack")` and assert `&ack == b"OK\n"`. After that
-   the test **never reads again until step 5** — no reader thread, no drain, no
-   `setsockopt` (see "why the daemon blocks", below).
+   `seq 1 400000; echo TAIL-MARKER\n`, drop it. Then wait for the log to **settle**, not
+   for the marker: the pty echoes the typed line, so `wait_for(b"TAIL-MARKER")` returns on
+   the echo, before `seq` has run. Use the existing helper —
+   `let log = sandbox.settled_log("s", Duration::from_millis(500), Duration::from_secs(60))`
+   (`lifecycle.rs:185-215`) — and assert `log.len() as u64 >= 2 * REPLAY_TAIL_BYTES`
+   (a log shorter than twice the replay window would make the replay short and the test
+   would prove nothing) and `log.windows(11).any(|w| w == b"TAIL-MARKER")`. The fill is
+   ~2.6 MB of `seq` output, so "settled" means the log stopped changing for 500 ms — the
+   same criterion `an_attach_replays_only_a_bounded_tail` uses (`:1003-1010`).
+2. **Connect as the test's own client and retry while the daemon is busy.** `drop(first)`
+   closes the `ghostd attach` child's stdin; that child notices EOF on its ~100 ms poll
+   (`ghostd/src/main.rs:527-536`), exits, the daemon's `handle_client` sees the closed
+   socket and only then clears `client_tx` (`:344`) — milliseconds after step 1 returns.
+   Until then the accept loop answers `busy: another client is attached\n` and drops the
+   stream without ever reading a `SIZE` line (`:91-95`). So the ack is only ever asserted
+   against a **granted** session:
+
+   ```rust
+   use std::os::unix::net::UnixStream;     // add to the test file's imports
+   use std::io::ErrorKind;                 // and to the `io::{…}` list
+
+   let deadline = Instant::now() + Duration::from_secs(20);
+   let (mut client, _ack) = loop {
+       let mut client =
+           UnixStream::connect(sandbox.path("s.sock")).expect("the session socket exists");
+       client
+           .set_read_timeout(Some(Duration::from_secs(5)))
+           .expect("a read timeout");
+       let mut ack = [0u8; 3];
+       // SIZE and the command in one write: the daemon's byte-at-a-time SIZE reader
+       // stops at the first `\n` (`main.rs:186-197`), so the command is still queued,
+       // unread, when the replay starts — that keeps step 4 free of a socket-buffer race.
+       let granted = client
+           .write_all(b"SIZE 80 24\necho IN-MARKER-OK\n")
+           .is_ok()
+           && client.read_exact(&mut ack).is_ok()
+           && ack == *b"OK\n";
+       if granted {
+           break (client, ack);
+       }
+       // Refused. A busy daemon never reads the SIZE line, so the command was
+       // discarded too and a fresh connection must send both again. The write
+       // itself can fail too (the refusal is written and the stream dropped
+       // immediately), so the whole attempt is retried, not just the read.
+       drop(client);
+       assert!(
+           Instant::now() < deadline,
+           "every reconnect was refused: the detached client never released the \
+            session (last 3 bytes {ack:?})"
+       );
+       std::thread::sleep(Duration::from_millis(200));
+   };
+   ```
+
+   That is the `lifecycle.rs:1014-1029` retry — 200 ms sleep, 20 s deadline, "retried
+   rather than assumed" — moved onto a test-owned `UnixStream`, where the refusal arrives
+   as three bytes on our own socket instead of as a child's exit code. After the loop
+   `client` is a granted session (`OK\n` read, replay starting) and the test **never reads
+   again until step 5** — no reader thread, no drain, no `setsockopt` (see "why the daemon
+   blocks", below).
 3. Poll `sandbox.path("s.log")` for `IN-MARKER-OK` for up to 5 s. Nothing is read from
    `client` in the loop, so at every iteration the test has consumed **zero replay bytes**.
 4. Assert the log contains `IN-MARKER-OK` — input was serviced while the daemon was still
@@ -3853,8 +3899,60 @@ impossible — the child keeps draining. The test opens its own stream instead:
    cannot fit the replay into a peer that never reads, below) and never reads the queued
    command, so the 5 s poll expires and this assertion **fails**; with the fix it is read by
    the first `service_client_input` visit, right after the first 8 KiB slice.
-5. Drain: read to EOF into a `Vec<u8>`; assert `len <= REPLAY_TAIL_BYTES + 4096` and that the
-   bytes end with `TAIL-MARKER` — S2's byte bound is unchanged.
+5. **Bounded drain — there is no EOF to wait for.** The daemon keeps the connection open for
+   live relay and closes it only on client close, session end or a poll error
+   (`ghostd/src/main.rs:310-344`), so a `read_to_end` would sit in the 5 s read timeout and
+   return `Err(WouldBlock)`. Read until the timeout instead, and let the byte bound stop the
+   loop too — this states what "drain complete" means so it is not improvised:
+
+   ```rust
+   // "Drain complete" = a read returned its 5 s timeout, i.e. the replay plus whatever
+   // the queued command itself printed have been delivered and the socket has been
+   // silent for the whole timeout; or the daemon closed (`Ok(0)`, session end). A read
+   // that returns bytes never completes it — a live socket always has more later.
+   let mut received: Vec<u8> = Vec::new();
+   let mut buf = [0u8; 32 * 1024];
+   loop {
+       match client.read(&mut buf) {
+           Ok(0) => break,
+           Ok(n) => {
+               received.extend_from_slice(&buf[..n]);
+               if received.len() as u64 > REPLAY_TAIL_BYTES + 4096 {
+                   break; // stop reading; the assertion below reports the excess
+               }
+           }
+           Err(e)
+               if e.kind() == ErrorKind::WouldBlock
+                   || e.kind() == ErrorKind::TimedOut =>
+           {
+               break
+           }
+           Err(e) => panic!("the drain failed: {e}"),
+       }
+   }
+   assert!(!received.is_empty(), "the replay arrived after the ack");
+   assert!(
+       received.len() as u64 <= REPLAY_TAIL_BYTES + 4096,
+       "the replay is bounded: {} bytes (bound {REPLAY_TAIL_BYTES})",
+       received.len()
+   );
+   assert!(
+       received.windows(11).any(|w| w == b"TAIL-MARKER"),
+       "the replay keeps the log's newest bytes: {} bytes, tail {:?}",
+       received.len(),
+       String::from_utf8_lossy(&received[received.len().saturating_sub(120)..])
+   );
+   ```
+
+   Both timeout spellings are accepted because `std` maps `SO_RCVTIMEO`'s `EAGAIN` to
+   `WouldBlock` on Linux (`TimedOut` is the portable spelling); neither is a failure. On the
+   green run the last read costs the full 5 s timeout — that is the terminator, not a hang.
+   `TAIL-MARKER` is asserted **by presence**, not as a suffix: `replay_tail`
+   (`ghostd/src/lib.rs:695-726`) snaps only the window's *first* line, so the bytes keep the
+   log's own tail — `TAIL-MARKER\n` followed by the shell's prompt — and live output
+   published after the replay can append too. `REPLAY_TAIL_BYTES + 4096` is the same slack
+   the S2 test allows for the prompt and the command echo (`lifecycle.rs:1043-1050`);
+   S2's byte bound is unchanged.
 6. Run the **same, unchanged test file** against the pre-fix tree (it uses only the socket
    protocol and the public `REPLAY_TAIL_BYTES`, so it still compiles):
    `git stash push ghostd/src/main.rs ghostd/src/lib.rs`, then
@@ -4039,10 +4137,17 @@ Explicitly **not** done, and why:
 4. `ghostd/src/main.rs`: `ClientInput` (a move of `:257-304`), `service_client_input`, the
    sliced replay loop in `handle_client`; run the ghostd suite — every existing lifecycle test
    must stay green before the new test is added.
-5. `ghostd/tests/lifecycle.rs`: `a_client_is_heard_while_the_replay_drains` (test-owned
-   `UnixStream`, command sent in the `SIZE` write — §2/A); run it alone, then the suite; then
-   the pre-fix run `git stash push ghostd/src/main.rs ghostd/src/lib.rs` → run the same test →
-   paste the red result → `git stash pop` → paste the green one. Both on the card.
+5. `ghostd/tests/lifecycle.rs`: `a_client_is_heard_while_the_replay_drains` — test-owned
+   `UnixStream`, the command sent in the same write as the `SIZE` line, the **busy retry** of
+   §2/A step 2 (only a granted `OK\n` is asserted; anything else is dropped and retried at
+   200 ms under a 20 s deadline, re-sending both lines), and the **bounded drain** of §2/A
+   step 5 (no `read_to_end`/EOF — the 5 s read timeout or the byte bound ends it, and
+   `TAIL-MARKER` is asserted by presence). Run it alone, then the suite; then the pre-fix run
+   `git stash push ghostd/src/main.rs ghostd/src/lib.rs` → run the same test → paste the red
+   result → `git stash pop` → paste the green one. Both on the card. The red run must fail at
+   step 4's log assertion (input unserviced during the replay), not at the retry deadline or
+   the drain: if it fails there instead, the pre-fix daemon refused for a different reason —
+   report that, never weaken the retry or the assertion.
 6. `src/session.rs`: `RESTORE_REPLAY_BYTES` + the paint cap +
    `a_restore_paints_at_most_the_daemon_window` and the measured-shape case; `src/pane.rs`: the
    two call sites (`restore` full, `restore_remote` capped). Then the pre-fix run:
