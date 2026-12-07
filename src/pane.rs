@@ -316,7 +316,14 @@ impl Pane {
             false,
             None,
         )?;
-        let seeded = ghostwave::session::replay_pane_log(log, &mut term.term, log_cap_bytes);
+        // A local pane's own scrollback is restored in full: it is the feature, and
+        // no daemon will ever resend it.
+        let seeded = ghostwave::session::replay_pane_log(
+            log,
+            &mut term.term,
+            log_cap_bytes,
+            log_cap_bytes,
+        );
         term.log_seed(&seeded);
         term.spawn_child()?;
         into_pane(term)
@@ -355,7 +362,15 @@ impl Pane {
             false,
             Some(remote),
         )?;
-        let seeded = ghostwave::session::replay_pane_log(log, &mut term.term, log_cap_bytes);
+        // A remote pane's history will be re-sent by its own daemon anyway, and only
+        // the tail of it can ever be, so the restore paints at most one daemon replay
+        // window — the pane log holds a copy of it per reconnect.
+        let seeded = ghostwave::session::replay_pane_log(
+            log,
+            &mut term.term,
+            log_cap_bytes,
+            ghostwave::session::RESTORE_REPLAY_BYTES,
+        );
         term.log_seed(&seeded);
         term.exited = Some("disconnected (remote session)".to_string());
         term.last_exit_code = Some(1);

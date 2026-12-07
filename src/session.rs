@@ -432,14 +432,29 @@ pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
     tail
 }
 
+/// Most bytes of a pane's saved log that a restore paints into the terminal.
+///
+/// A remote pane's daemon can never replay more than `ghostd::REPLAY_TAIL_BYTES`
+/// (256 KiB), and the pane log holds a copy of that replay per reconnect, so
+/// painting more of it is redundant screen updates on the UI thread.
+pub const RESTORE_REPLAY_BYTES: u64 = 256 * 1024;
+
 /// Replay a pane's logged pty output into a fresh terminal (restores the
 /// screen AND scrollback). Oversized logs are truncated at the front first
-/// (cap in bytes). Returns the replayed bytes (caller seeds the new pane's
-/// log with them so history survives further restarts).
+/// (cap in bytes) — that is retention, and it is unchanged. At most the last
+/// `replay_cap_bytes` of the retained data is painted, so one restore can never
+/// push more screen updates than one daemon replay can carry. Returns the whole
+/// retained data (caller seeds the new pane's log with them so history survives
+/// further restarts).
+///
+/// The paint starts at an arbitrary byte when the log is larger than the window;
+/// a sequence cut in half there is one ignored escape, the same trade
+/// `ghostd::replay_tail` makes.
 pub fn replay_pane_log(
     name: &str,
     term: &mut libghostty_vt::Terminal<'_, '_>,
     cap_bytes: u64,
+    replay_cap_bytes: u64,
 ) -> Vec<u8> {
     let path = pane_log_path(name);
     let data = match std::fs::read(&path) {
@@ -447,7 +462,8 @@ pub fn replay_pane_log(
         Ok(d) => d,
         Err(_) => return Vec::new(),
     };
-    for chunk in data.chunks(16384) {
+    let window = data.len().saturating_sub(replay_cap_bytes as usize);
+    for chunk in data[window..].chunks(16384) {
         let _ = term.vt_write(chunk);
     }
     data
@@ -691,5 +707,160 @@ mod tests {
         );
         delete(&name);
         assert!(!is_pure_remote(&name), "no file is neither pure nor deletable");
+    }
+
+    /// Everything the terminal currently holds, read back as text.
+    fn painted_text(term: &mut libghostty_vt::Terminal<'_, '_>) -> String {
+        let selection = term
+            .select_all()
+            .expect("select_all")
+            .expect("a terminal with content has a selection");
+        term.set_selection(Some(&selection))
+            .expect("the selection is installed");
+        let opts = libghostty_vt::selection::FormatOptions::new()
+            .with_trim(true)
+            .with_unwrap(true);
+        let bytes = term
+            .format_selection_alloc(None, opts)
+            .expect("the selection formats")
+            .expect("the selection is not empty");
+        String::from_utf8_lossy(bytes.as_ref()).into_owned()
+    }
+
+    /// A pane log of `blocks` blocks of exactly 256 KiB, each closed by
+    /// `BLOCK-<n>-END` and otherwise filled with an SGR sequence that paints no
+    /// cells. Returns its path; the caller deletes it.
+    ///
+    /// The filler is why this fixture can see the cap at all: libghostty-vt keeps a
+    /// fixed budget of historical rows (measured on 0.2.2 at 80x24: ~890 rows,
+    /// whatever `max_scrollback` asks for), so a text-filled 1 MiB log loses its
+    /// oldest block to scrollback retention and "the oldest block is not painted"
+    /// would hold whether or not the cap exists. SGR costs no cells, so the whole
+    /// log stays readable and the assertion measures the paint.
+    fn write_blocked_pane_log(name: &str, blocks: u32) -> std::path::PathBuf {
+        let path = pane_log_path(name);
+        std::fs::create_dir_all(path.parent().expect("panes/")).expect("the panes dir is created");
+        let sgr = b"\x1b[38;5;214m"; // 10 bytes, paints nothing
+        let mut log: Vec<u8> = Vec::with_capacity(blocks as usize * 256 * 1024);
+        for block in 0..blocks {
+            let target = log.len() + 256 * 1024;
+            let marker = format!("BLOCK-{block}-END\r\n");
+            let body = target - marker.len();
+            while log.len() + sgr.len() <= body {
+                log.extend_from_slice(sgr);
+            }
+            while log.len() < body {
+                log.push(b' '); // fewer than 10 cells: keeps the block exactly 256 KiB
+            }
+            log.extend_from_slice(marker.as_bytes());
+            assert_eq!(log.len(), target, "each block is exactly 256 KiB");
+        }
+        std::fs::write(&path, &log).expect("the pane log is written");
+        path
+    }
+
+    #[test]
+    fn a_restore_paints_at_most_the_daemon_window() {
+        let name = unique_sess("test-restore-replay");
+        let log_name = format!("{name}.log");
+        // The panes dir is shared with every other test in this module, and `save` and
+        // `delete` prune any log no saved session references. A session that names the
+        // log keeps a concurrent prune away from it.
+        save_one_pane(&name, None, None);
+        let path = write_blocked_pane_log(&log_name, 4);
+
+        // 40,000 rows hold every line an uncapped paint would write, so a marker that
+        // is missing can only mean "not painted", never "scrolled out of retention".
+        let mut term = libghostty_vt::Terminal::new(libghostty_vt::TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 40_000,
+        })
+        .expect("a terminal");
+
+        let seed = replay_pane_log(&log_name, &mut term, 32 * 1024 * 1024, RESTORE_REPLAY_BYTES);
+        assert_eq!(
+            seed.len(),
+            1024 * 1024,
+            "the whole log is still retained, only the paint is capped"
+        );
+        let text = painted_text(&mut term);
+        let _ = std::fs::remove_file(&path);
+        delete(&name);
+
+        assert!(
+            text.contains("BLOCK-3-END"),
+            "the newest window is painted ({} chars painted)",
+            text.len()
+        );
+        assert!(
+            !text.contains("BLOCK-2-END"),
+            "only the last {RESTORE_REPLAY_BYTES} bytes are painted"
+        );
+        assert!(
+            !text.contains("BLOCK-1-END"),
+            "nor the second block: uncapped, this paint is 4x one daemon replay"
+        );
+        assert!(!text.contains("BLOCK-0-END"), "nor the oldest block");
+    }
+
+    #[test]
+    fn a_paint_of_the_measured_shape_is_accepted() {
+        // The shape of the owner's real log (PLAN.md S0): ~1 escape per 10 bytes, most
+        // of them SGR, plus absolute cursor moves, erase-line, CR without LF, and one
+        // very long line — the parser must swallow it, not just the filler text.
+        let name = unique_sess("test-restore-shape");
+        let log_name = format!("{name}.log");
+        save_one_pane(&name, None, None); // keeps a concurrent prune off the log
+        let path = pane_log_path(&log_name);
+        std::fs::create_dir_all(path.parent().expect("panes/")).expect("the panes dir is created");
+        let mut log: Vec<u8> = Vec::with_capacity(220 * 1024);
+        let mut csi = 0usize;
+        for row in 0..888 {
+            log.extend_from_slice(b"\x1b[H\x1b[2K"); // cursor home, erase line
+            csi += 2;
+            for slot in 0..20 {
+                log.extend_from_slice(format!("\x1b[38;5;{}m", 16 + slot).as_bytes());
+                csi += 1;
+            }
+            log.extend_from_slice(b"0123456789abcdef\r"); // a CR without a LF
+            log.extend_from_slice(b"\x1b[0m");
+            csi += 1;
+            if row == 400 {
+                // the measured log's longest line is 23.5 KB
+                for _ in 0..(23 * 1024 / 8) {
+                    log.extend_from_slice(b"longline");
+                }
+            }
+            log.push(b'\n');
+        }
+        assert!(
+            csi > 20_000,
+            "the shape carries the measured log's ~20,280 CSI: {csi}"
+        );
+        std::fs::write(&path, &log).expect("the synthetic pane log is written");
+
+        let mut term = libghostty_vt::Terminal::new(libghostty_vt::TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 40_000,
+        })
+        .expect("a terminal");
+        let seed = replay_pane_log(&log_name, &mut term, 32 * 1024 * 1024, RESTORE_REPLAY_BYTES);
+        let text = painted_text(&mut term);
+        let _ = std::fs::remove_file(&path);
+        delete(&name);
+
+        assert_eq!(seed.len(), log.len(), "the whole log is still retained");
+        assert!(
+            log.len() as u64 <= RESTORE_REPLAY_BYTES,
+            "the synthetic log fits in one window ({} bytes)",
+            log.len()
+        );
+        assert!(
+            text.contains("0123456789abcdef"),
+            "the parser accepted every sequence ({} chars painted)",
+            text.len()
+        );
     }
 }
