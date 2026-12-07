@@ -759,17 +759,20 @@ pub fn dcs_size_msg(cols: u16, rows: u16) -> String {
     format!("\x1bPgw-size {cols} {rows}\x1b\\")
 }
 
+/// The introducer and command of the DCS size message used for mid-session
+/// resize: `\x1bPgw-size <cols> <rows>\x1b\\` starts with this.
+pub const DCS_SIZE_HEAD: &[u8] = b"\x1bPgw-size ";
+
 /// Strip `\x1bPgw-size <c> <r>\x1b\\` sequences from a client→pty byte
 /// stream, applying each size to `pty_fd`. Returns the cleaned bytes.
 pub fn strip_dcs_sizes(buf: &[u8], pty_fd: i32) -> Vec<u8> {
-    const HEAD: &[u8] = b"\x1bPgw-size ";
     let mut out = Vec::with_capacity(buf.len());
     let mut i = 0;
     while i < buf.len() {
-        if buf[i..].starts_with(HEAD) {
+        if buf[i..].starts_with(DCS_SIZE_HEAD) {
             // find the terminator ST (ESC \)
-            if let Some(rel) = find_seq(&buf[i + HEAD.len()..], b"\x1b\\") {
-                let params = &buf[i + HEAD.len()..i + HEAD.len() + rel];
+            if let Some(rel) = find_seq(&buf[i + DCS_SIZE_HEAD.len()..], b"\x1b\\") {
+                let params = &buf[i + DCS_SIZE_HEAD.len()..i + DCS_SIZE_HEAD.len() + rel];
                 let spec: String = params.iter().map(|&b| b as char).collect();
                 let mut it = spec.split_whitespace();
                 if let (Some(c), Some(r)) = (it.next(), it.next()) {
@@ -777,7 +780,7 @@ pub fn strip_dcs_sizes(buf: &[u8], pty_fd: i32) -> Vec<u8> {
                         set_term_size(pty_fd, c, r);
                     }
                 }
-                i += HEAD.len() + rel + 2; // skip past ST
+                i += DCS_SIZE_HEAD.len() + rel + 2; // skip past ST
                 continue;
             }
         }

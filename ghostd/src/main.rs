@@ -34,7 +34,8 @@ use ghostd::{
     replay_tail, set_nonblock, set_term_size, socket_path, spawn_child, state_dir, term_size,
     truncate_log_front, write_all_blocking, write_pidfile, write_tombstone, write_tombstone_none,
     ATTACH_ENDED, ATTACH_KILLED, ATTACH_NO_SESSION, ATTACH_WEDGED, Cleared, DEFAULT_FIRST_ATTACH_SECS,
-    DEFAULT_LOG_CAP_MB, KILL_SUPERSEDED, MarkerState, Probe, REPLAY_TAIL_BYTES, TERM_REQUESTED, VERSION,
+    DEFAULT_LOG_CAP_MB, KILL_SUPERSEDED, MarkerState, Probe, REPLAY_TAIL_BYTES, TERM_REQUESTED,
+    VERSION, DCS_SIZE_HEAD,
 };
 
 fn eprintln_exit(msg: &str) -> ! {
@@ -203,10 +204,13 @@ impl ClientInput {
                         && self.dcs_buf[self.dcs_buf.len() - 2] == 0x1b
                     {
                         // complete DCS: \x1bPgw-size <c> <r>\x1b\\
-                        if let Some(rest) = self.dcs_buf.strip_prefix(b"Pgw-size ") {
-                            let s = String::from_utf8_lossy(rest);
-                            let s = s.trim_end_matches('\x1b').trim();
-                            let mut it = s.split(' ');
+                        if let Some(rest) = self.dcs_buf.strip_prefix(DCS_SIZE_HEAD) {
+                            // `dcs_buf` includes the introducer and ends with the
+                            // two-byte ST (`ESC \`) that closed the DCS — neither
+                            // belongs in the parameters.
+                            let params = &rest[..rest.len().saturating_sub(2)];
+                            let spec = String::from_utf8_lossy(params);
+                            let mut it = spec.split_whitespace();
                             if let (Some(c), Some(r)) = (it.next(), it.next()) {
                                 if let (Ok(c), Ok(r)) = (c.parse::<u16>(), r.parse::<u16>()) {
                                     set_term_size(pty_fd, c, r);
@@ -936,7 +940,24 @@ mod tests {
         assert_eq!(
             drained(file, &path),
             b"ls\r",
-            "the size message is applied to the pty, never forwarded"
+            "the size message is stripped, never forwarded"
+        );
+    }
+
+    #[test]
+    fn client_input_applies_a_size_message_to_the_pty() {
+        // A real pty pair: `feed` writes to the master and TIOCGWINSZ reads back the
+        // window size the session's program would see. A regular file cannot observe
+        // the ioctl, so the applied half of the DCS behaviour needs a pty.
+        let ws = nix::pty::Winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
+        let pty = nix::pty::openpty(Some(&ws), None).expect("a pty pair is opened");
+        let mut input = ClientInput::default();
+        input.feed(b"\x1bPgw-si", pty.master.as_raw_fd());
+        input.feed(b"ze 120 40\x1b\\", pty.master.as_raw_fd());
+        assert_eq!(
+            term_size(pty.master.as_raw_fd()),
+            Some((120, 40)),
+            "a complete size message resizes the session's pty"
         );
     }
 
