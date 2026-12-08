@@ -112,7 +112,9 @@ So "newest crate" and "newest engine" are not the same thing: 0.2.2 ships the Ju
 - `src/program_status.rs` on `wt/osc7501`: **no branch named `wt/osc7501` exists.** The file
   exists on exactly one ref, `origin/test/osc7501-58ba551` @ `14a315a` (2026-10-15), 1685 lines,
   and is **not** an ancestor of master (`git merge-base --is-ancestor` → false). On master
-  (`cf95ad2`), `git grep 'program_status|7501' master -- src tests Cargo.toml` → no hits.
+  (`cf95ad2`), `git grep 'program_status|7501' master -- src tests Cargo.toml` → no hits. Re-checked
+  on `origin/master` `4f7f310` after merging forward: still no `program_status.rs`, still no 7501
+  hit, `Cargo.toml:18` still `0.2.2`, `Cargo.lock` still `libghostty-vt 0.2.2` / `-sys 0.2.2`.
 
 Correcting the record: the 2026-10-14 `PROGRESS.md` note said *"`libghostty-vt-sys` — the crate
 that carries the engine — is still 0.2.1 (2026-07-18)"*. That bullet is out of date — **0.2.2 of
