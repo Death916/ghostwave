@@ -1689,3 +1689,82 @@ Verified here: `assets/ghostd-aarch64 --version` → `ghostd 0.1.4` (rc 0) and `
 and the right `e_machine` (`0x3e` x86-64, `0xb7` aarch64). The x86_64 asset cannot be *executed* on
 this aarch64 host — that check, and the real two-window run over ssh, remain for a vulcan window.
 
+## 2026-12-08 — OSC 7501: upstream has it, the released bindings do not (verdict + re-arm condition)
+
+Card `t_57b61052` (job `t_9d129a51`). Full tarball survey and per-version table:
+`OSC7501-CRATE-EXPOSURE.md` on `wt/verify-osc7501-exposure`, PR #31.
+
+**Verdict: upstream libghostty's C API implements OSC 7501, the released `libghostty-vt` Rust
+bindings do not expose it — so the hand-rolled parser stays and this is deferred, not abandoned.**
+
+- Upstream **C** API has it: ghostty PR **#14560** merged **2026-10-06** (`a4aacd91`). Released C
+  surface: `GHOSTTY_OSC_COMMAND_PROGRAM_STATUS = 28` (`include/ghostty/vt/osc.h:107`),
+  `GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS = 47` (`terminal.h:2644`),
+  `GhosttyTerminalProgramStatus` (`terminal.h:1391`), `GhosttyTerminalProgramStatusFn`
+  (`terminal.h:1469`).
+- Released Rust bindings checked **2026-12-08** (crates.io API, live): `libghostty-vt` and
+  `libghostty-vt-sys` are both **0.2.2**, published **2026-09-28**, five versions each
+  (0.1.0 / 0.1.1 / 0.2.0 / 0.2.1 / 0.2.2), none yanked. No 0.3, no 1.x.
+- Evidence — the OSC variant is absent, measured in the published tarballs, not inferred:
+  - all 10 tarballs unpacked: `grep -rn '7501'` → **0 hits**; `program_status|PROGRAM_STATUS` →
+    **0 hits**.
+  - `libghostty-vt-sys-0.2.2/src/bindings.rs:3101` `pub mod OscCommandType` ends at
+    `KITTY_TEXT_SIZING: Type = 22` (`:3126`) — there is no `PROGRAM_STATUS` (= 28).
+  - `libghostty-vt-0.2.2/src/osc.rs:114-148` maps exactly those 22 types and then
+    `_ => return None`, so even an engine that parsed 7501 would surface nothing to a consumer.
+  - `libghostty-vt-sys-0.2.2/build.rs` pins ghostty `a887df42` (2026-07-11), three months before
+    the merge; `src/terminal/osc/parsers/program_status.zig` is 404 at that commit.
+- **Corrects the 2026-10-14 note** on the `osc7501` branch (which said `-sys` was "still 0.2.1
+  (2026-07-18)" and that ghostwave pins 0.2.1): `libghostty-vt-sys` 0.2.2 *is* published, and
+  ghostwave builds **0.2.2** (`Cargo.toml:18`, `Cargo.lock` 0.2.2/0.2.2). 0.2.2 is a build-script
+  fix, not an engine bump — same `a887df42` pin, and `src/bindings.rs` (4068 lines) and
+  `src/osc.rs` are byte-identical to 0.2.1.
+
+### Re-arm condition
+
+**The first published `libghostty-vt` (expected >= 0.3) whose public OSC command enum carries
+OSC 7501** — both halves, not one: `OscCommandType::PROGRAM_STATUS` (= 28) in `-sys`, *and* a
+`CommandType`/`on_program_status` path in the safe wrapper. A `-sys` that only recognises the
+command cannot replace anything; that is exactly what `ghostty-vt 0.8.0+ghostty.1.4.0-main`
+(2026-10-28) and `ghostty-vt 0.9.0+ghostty-vt.1.0.1` (2026-11-14) already are.
+
+A different, **non-triggering** route exists: the C ABI is released (`vt-1.0.x`) and third-party
+wrappers publish report APIs (`vtmux-ghostty-vt 3.8.0-rc.3`, `yori-vt 0.1.0`). Taking one means
+moving ghostwave's terminal core off `libghostty-vt 0.2.2` across 41 call sites, so it is a
+plan-level decision for hermz/owner, not a re-arm; hermz ruled 2026-11-27 to keep the hand-rolled
+parser and not start that migration.
+
+Re-check (under a minute, copy-paste — `UA` is required, crates.io answers 403 without one):
+
+```sh
+UA='ghostwave-recheck (dev@orac)'
+V=$(curl -s -A "$UA" https://crates.io/api/v1/crates/libghostty-vt \
+    | tr ',' '\n' | sed -n 's/.*"max_stable_version":"\([^"]*\)".*/\1/p' | head -1)
+echo "newest libghostty-vt = $V"           # 2026-12-08: 0.2.2
+D=$(mktemp -d)
+curl -sL -A "$UA" "https://crates.io/api/v1/crates/libghostty-vt/$V/download"     | tar xz -C "$D"
+curl -sL -A "$UA" "https://crates.io/api/v1/crates/libghostty-vt-sys/$V/download" | tar xz -C "$D"
+grep -rn 'PROGRAM_STATUS\|7501' "$D/libghostty-vt-$V/src" "$D/libghostty-vt-sys-$V/src"
+grep -n 'pub mod OscCommandType\|KITTY_TEXT_SIZING' "$D/libghostty-vt-sys-$V/src/bindings.rs"
+grep -n 'ProgramStatus' "$D/libghostty-vt-$V/src/osc.rs"
+```
+
+Unarmed output (measured 2026-12-08): `newest libghostty-vt = 0.2.2`; first `grep` prints nothing
+and exits 1; `bindings.rs` shows `pub mod OscCommandType` at `:3101` with
+`KITTY_TEXT_SIZING: Type = 22` as the last command type; the `osc.rs` grep prints nothing.
+**Armed** = a `PROGRAM_STATUS` constant in `bindings.rs` *and* a `ProgramStatus` arm in `osc.rs`.
+When that happens the work is the swap plan, not this note: upstream takes the parse, spec
+validation and the `OSC 7501;?` reply; the per-id record table, id-hierarchy lifetimes, LRU with
+`blocked` pinning, multiplexer lifetimes and the whole iced surfacing stay ours.
+
+### Current stance: no change now
+
+`src/program_status.rs` stays as-is — the hand-rolled parse/track works and at this pin it is the
+only thing in the tree that parses 7501 at all. It is **not on `master`**: it lives unmerged on
+`origin/test/osc7501-58ba551` @ `14a315a` (2026-10-15), whose own PROGRESS section ("OSC 7501
+Program Status Protocol, consumer side") records **240 tests green** through the build gate —
+`cargo test --all-targets --no-fail-fast` exit 0 (90 lib + 138 bin + 1 `flood_throughput` + 5
+`program_status_pane` + 6 `term_core`). Those figures are quoted from that branch; they were **not
+re-run** for this entry, and on master there is no such module to leave alone. No `src/` change:
+this section is the whole diff.
+
