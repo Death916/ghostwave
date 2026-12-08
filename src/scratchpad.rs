@@ -13,7 +13,7 @@ use ghostwave::layout::SplitDir;
 use iced::{Point, Rectangle, Size};
 
 use crate::app::{AppState, GridPane};
-use crate::pane::{Pane, PaneEntry, PaneId, SharedPane};
+use crate::pane::{Pane, PaneId, SharedPane};
 
 /// Default width ratio for scratchpad overlay (80% of window width).
 pub const DEFAULT_SCRATCHPAD_WIDTH_RATIO: f32 = 0.80;
@@ -184,12 +184,24 @@ fn active_pane_id(app: &AppState) -> Option<PaneId> {
 }
 
 /// State and manager for floating panes and the F12 scratchpad overlay.
-#[derive(Clone, Debug)]
+///
+/// The scratchpad terminal is owned here, not by a tab: it is in no tab's
+/// `panes`, has no grid cell and never moves a tab's focus. That is what keeps
+/// its visibility independent of whichever panes happen to be open, and what
+/// lets it be drawn while any tab is active.
+#[derive(Clone)]
 pub struct ScratchpadState {
     /// Dedicated scratchpad terminal pane ID, if spawned.
     pub scratchpad_pane: Option<PaneId>,
-    /// Whether the scratchpad dropdown is currently open.
+    /// The live scratchpad terminal, if it has been spawned and is still held.
+    pub pane: Option<SharedPane>,
+    /// Whether the scratchpad dropdown is currently open — the only visibility bit.
     pub is_open: bool,
+    /// Whether keys go to the scratchpad rather than the focused layout pane.
+    /// Only meaningful while `is_open`.
+    pub keyboard_focus: bool,
+    /// Overlay bounds, resolved when the scratchpad is opened.
+    pub rect: Option<Rectangle>,
     /// Geometry preset for scratchpad placement.
     pub geometry: ScratchpadGeometry,
     /// Active floating panes managed by this state.
@@ -208,12 +220,34 @@ impl Default for ScratchpadState {
     }
 }
 
+/// Hand-written because the terminal handle it owns is not `Debug`: the pane's
+/// pty and VT state have no printable form, so this reports whether one is held.
+impl std::fmt::Debug for ScratchpadState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScratchpadState")
+            .field("scratchpad_pane", &self.scratchpad_pane)
+            .field("has_pane", &self.pane.is_some())
+            .field("is_open", &self.is_open)
+            .field("keyboard_focus", &self.keyboard_focus)
+            .field("rect", &self.rect)
+            .field("geometry", &self.geometry)
+            .field("floating", &self.floating)
+            .field("next_z_index", &self.next_z_index)
+            .field("focused_float", &self.focused_float)
+            .field("last_window_size", &self.last_window_size)
+            .finish()
+    }
+}
+
 impl ScratchpadState {
     /// Creates a new closed scratchpad manager with default geometry.
     pub fn new() -> Self {
         Self {
             scratchpad_pane: None,
+            pane: None,
             is_open: false,
+            keyboard_focus: false,
+            rect: None,
             geometry: ScratchpadGeometry::default(),
             floating: Vec::new(),
             next_z_index: 1,
@@ -228,8 +262,23 @@ impl ScratchpadState {
     }
 
     /// Returns the scratchpad pane ID, if allocated.
-    pub fn pane(&self) -> Option<PaneId> {
+    pub fn pane_id(&self) -> Option<PaneId> {
         self.scratchpad_pane
+    }
+
+    /// The live scratchpad terminal, if it has been spawned and not dropped.
+    pub fn pane_handle(&self) -> Option<&SharedPane> {
+        self.pane.as_ref()
+    }
+
+    /// The scratchpad's overlay bounds, as resolved the last time it was opened.
+    pub fn rect(&self) -> Option<Rectangle> {
+        self.rect
+    }
+
+    /// Whether keys currently go to the scratchpad rather than the layout pane.
+    pub fn has_keyboard_focus(&self) -> bool {
+        self.is_open && self.keyboard_focus
     }
 
     /// Returns all registered floating panes.
@@ -298,39 +347,26 @@ impl ScratchpadState {
 
     /// Toggles the open/closed state of the scratchpad terminal.
     ///
-    /// If the scratchpad has not yet been spawned, forks a fresh pty pane,
-    /// formats its geometry, adds it to the current tab's pane storage without
-    /// attaching it to the tiled grid, and reveals it. If already spawned, toggles
-    /// its visibility and updates focus.
+    /// The first call spawns a fresh pty and resolves its overlay bounds; every
+    /// later call only flips [`Self::is_open`]. The terminal is owned by this
+    /// state and is never added to a tab, so nothing here touches a tab's
+    /// `panes`, its grid or its focus. Hiding the scratchpad keeps the pty (and
+    /// its scrollback) alive.
     pub fn toggle(&mut self, app: &mut AppState) {
         if let Some(id) = self.scratchpad_pane {
-            if app.pane_by_id(id).is_some() {
+            if self.pane.is_some() {
                 let open = self.toggle_state();
                 if open {
-                    if let Some(pos) = self.floating.iter().position(|f| f.pane == id) {
-                        self.focused_float = Some(pos);
-                    }
-                    if let Some(tab) = app.tabs.get_mut(app.active_tab) {
-                        if let Some(idx) = tab.index_of(id) {
-                            tab.active = idx;
-                        }
-                    }
+                    self.keyboard_focus = true;
+                    self.rect = Some(self.geometry.compute_rect(self.window_size(app)));
                     app.toast("scratchpad opened (F12 to hide)");
                 } else {
-                    let tab = &mut app.tabs[app.active_tab];
-                    if let Some(cell) = tab.grid.iter().next().map(|(c, _)| *c) {
-                        if let Some(grid_pane) = tab.grid.get(cell) {
-                            if let Some(first_id) = grid_pane.active_id() {
-                                if let Some(idx) = tab.index_of(first_id) {
-                                    tab.active = idx;
-                                }
-                            }
-                        }
-                    }
                     app.toast("scratchpad hidden");
                 }
                 return;
             }
+            // The handle is gone (a session load replaced the tabs): forget it
+            // and spawn a fresh one below.
             self.scratchpad_pane = None;
             self.floating.retain(|f| f.pane != id);
         }
@@ -361,13 +397,11 @@ impl ScratchpadState {
                 pane.apply_theme(&app.theme);
                 let id = pane.id;
                 let shared: SharedPane = Arc::new(Mutex::new(pane));
-                let tab = &mut app.tabs[app.active_tab];
-                let idx = tab.panes.len();
-                tab.panes.push(Some(PaneEntry::Term(shared)));
-                tab.active = idx;
                 self.scratchpad_pane = Some(id);
-                self.to_float(id, rect, None);
+                self.pane = Some(shared);
+                self.rect = Some(rect);
                 self.is_open = true;
+                self.keyboard_focus = true;
                 app.toast("scratchpad opened (F12 to hide)");
             }
             Err(e) => {
@@ -376,19 +410,13 @@ impl ScratchpadState {
         }
     }
 
-    /// Toggles the open/closed state flag and updates the associated floating pane.
+    /// Flips the open flag and, when closing, gives the keys back to the layout.
     ///
     /// Returns the new open status.
     pub fn toggle_state(&mut self) -> bool {
         self.is_open = !self.is_open;
-        if let Some(id) = self.scratchpad_pane {
-            if let Some(float) = self.floating.iter_mut().find(|f| f.pane == id) {
-                float.hidden = !self.is_open;
-                if self.is_open {
-                    self.next_z_index += 1;
-                    float.z_index = self.next_z_index;
-                }
-            }
+        if !self.is_open {
+            self.keyboard_focus = false;
         }
         self.is_open
     }
@@ -709,32 +737,35 @@ mod tests {
     fn test_scratchpad_toggle_state() {
         let mut state = ScratchpadState::new();
         assert!(!state.is_open());
-        assert_eq!(state.pane(), None);
+        assert_eq!(state.pane_id(), None);
+        assert!(!state.has_keyboard_focus());
 
         let pane = PaneId(42);
-        let rect = Rectangle {
-            x: 50.0,
-            y: 50.0,
-            width: 500.0,
-            height: 400.0,
-        };
-        state.to_float(pane, rect, None);
         state.scratchpad_pane = Some(pane);
 
-        let opened = state.toggle_state();
-        assert!(opened);
+        assert!(state.toggle_state());
         assert!(state.is_open());
-        assert!(!state.find_float(pane).unwrap().hidden);
+        assert!(
+            !state.has_keyboard_focus(),
+            "opening the flag alone does not take the keys"
+        );
 
-        let closed = state.toggle_state();
-        assert!(!closed);
+        state.keyboard_focus = true;
+        assert!(state.has_keyboard_focus());
+
+        assert!(!state.toggle_state());
         assert!(!state.is_open());
-        assert!(state.find_float(pane).unwrap().hidden);
+        assert!(
+            !state.keyboard_focus,
+            "hiding the scratchpad gives the keys back to the layout"
+        );
 
-        let opened_again = state.toggle_state();
-        assert!(opened_again);
+        assert!(state.toggle_state());
         assert!(state.is_open());
-        assert!(!state.find_float(pane).unwrap().hidden);
+        assert!(
+            state.floating.is_empty(),
+            "the scratchpad is not a float; floats belong to layout panes"
+        );
     }
 
     #[test]
