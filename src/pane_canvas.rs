@@ -1071,6 +1071,7 @@ mod tests {
     #[test]
     fn the_cursor_reaches_the_window_at_the_panes_own_offset() {
         use iced::advanced::Renderer as _;
+        use iced::advanced::graphics::geometry::Renderer as _;
 
         let cell = CellDims {
             w: 9.0,

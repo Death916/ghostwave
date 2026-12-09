@@ -1966,11 +1966,31 @@ mod pixel_probe {
             }
 
             let size = Size::new(160.0, 80.0);
+
+            // What the terminal itself thinks is selected, so the expectation is
+            // the engine's range and not a guess about the drag's end cell.
+            let (c0, c1) = {
+                use libghostty_vt::render::RenderState;
+                let mut guard = pane.lock().unwrap();
+                let crate::pane::Pane { term, scratch, .. } = &mut *guard;
+                let mut state = RenderState::new().expect("render state");
+                let snapshot = state.update(&term.term).expect("snapshot");
+                let mut rows = scratch.row_it.update(&snapshot).expect("rows");
+                let mut range = None;
+                while let Some(row) = rows.next() {
+                    if let Ok(Some(s)) = row.selection() {
+                        range = Some((s.start_x.min(s.end_x), s.start_x.max(s.end_x)));
+                        break;
+                    }
+                }
+                range.unwrap_or_else(|| panic!("at {scale}x the drag selected nothing"))
+            };
+
             let mut element = probe_element(&pane, 14.0, scale);
             let pixmap = render(&mut element, size, scale);
             let bg = rgb8(pane_canvas::rgb(theme().bg));
-            for col in 0..5u32 {
-                let filled = filled_fraction(&pixmap, bg, cell_rect(0, col, scale));
+            for col in c0..=c1 {
+                let filled = filled_fraction(&pixmap, bg, cell_rect(0, col as u32, scale));
                 eprintln!("scale {scale}: selected cell {col} filled {filled:.2}");
                 assert!(
                     filled > 0.5,
@@ -1979,6 +1999,15 @@ mod pixel_probe {
                     census(&pixmap)
                 );
             }
+            // Outside the selection the row is background: a fill that landed
+            // everywhere would satisfy the loop above without being a band.
+            let outside = c1 as u32 + 3;
+            let leak = filled_fraction(&pixmap, bg, cell_rect(0, outside, scale));
+            assert!(
+                leak < 0.5,
+                "at {scale}x cell {outside}, three cells past the selection {c0}..={c1}, is \
+                 {leak:.2} painted: the band is not confined to the selection"
+            );
         }
     }
 
