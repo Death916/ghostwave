@@ -1646,7 +1646,6 @@ mod pixel_probe {
     use super::*;
     use crate::pane::{Pane, PaneId, RenderScratch, SharedPane};
     use ghostwave::term::TermPane;
-    use iced::advanced::graphics::geometry::Renderer as _;
     use iced::advanced::widget::Tree;
     use iced::advanced::{Layout, renderer};
     use iced::widget::Canvas;
