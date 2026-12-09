@@ -1,22 +1,6 @@
-//! Named sessions for the iced front-end: the workspace a session holds, and the
-//! bookkeeping of which session the front-end is running inside.
-//!
-//! The format, the data dir, the pane logs and their pruning belong to the core
-//! (`ghostwave::session`), and the layout a session stores is
-//! `ghostwave::layout::Node` — the same files the macroquad front-end writes, so
-//! a session saved by either front-end opens in the other. This module is only
-//! the translation between a saved session and the port's tabs, through the grid
-//! conversions in [`crate::grid_session`], plus the actions the session binds
-//! perform.
-//!
-//! Three deliberate differences from the reference, so the parity table can name
-//! them: sessions are not *parked* — switching saves the outgoing session and
-//! drops its panes, closing their ptys, instead of keeping them alive in the
-//! background; a pane saved with a durable remote binding is restored
-//! DISCONNECTED (its history replays, no ssh runs until Enter connects it); and
-//! the two-second autosave runs as a background subscription
-//! ([`crate::autosave`]), so a session file is written periodically as well as on
-//! a switch, a delete, a detach and on quit.
+//! Named sessions for the iced front-end: the translation between a saved
+//! session and the port's tabs, through the grid conversions in
+//! [`crate::grid_session`], plus the actions the session binds perform.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};

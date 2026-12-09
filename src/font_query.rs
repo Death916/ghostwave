@@ -1,44 +1,6 @@
-//! OSC 50 — xterm's "Change/Query Font", answered above the VT.
-//!
-//! A program asks the terminal what font it is using with
-//! `ESC ] 50 ; ? ST` (or `BEL` for `ST`) and expects
-//! `ESC ] 50 ; <font name> <same terminator>` back
-//! (<https://terminalguide.namepad.de/seq/osc-50_xterm/>). The pinned VT engine
-//! parses no OSC 50 at all, so nothing answers it today and nothing collides with
-//! this module: the scanner only *reads* the inbound bytes, and the bytes the VT
-//! receives are unchanged.
-//!
-//! [`Scanner`] is the whole protocol. It is fed the raw pty stream chunk by
-//! chunk and returns zero or more complete replies to write back to the pty.
-//!
-//! # Grammar accepted
-//!
-//! A query is exactly `ESC ] 50 ; ?` terminated by `BEL` or `ESC \`. Everything
-//! else is ignored:
-//!
-//! - `50;<font>` is xterm's *set* command, not a query — ignored (changing the
-//!   font at runtime is out of scope).
-//! - any other OSC (`12;?`, `4;0;?`, `52;…`, `0;title`) is ignored.
-//! - a body longer than [`MAX_BODY`] abandons the sequence, so an OSC 8
-//!   hyperlink or a clipboard payload is never buffered.
-//!
-//! # Fragmenting
-//!
-//! Scanner state survives across [`Scanner::feed`] calls: the pty reader hands
-//! over arbitrary chunks, and a query split across two of them still gets
-//! exactly one reply.
-//!
-//! # The answer is sanitised
-//!
-//! The family comes from Fontconfig metadata — i.e. from whichever fonts happen
-//! to be installed — and the answer is written straight into the child pty, so
-//! it is not echoed verbatim: control characters are dropped and the name is
-//! capped at [`MAX_FAMILY`] bytes. See [`encodable_family`]. A normal family
-//! name is unaffected.
-//!
-//! The name is not escaped any further. Family names from `fc-list` do not
-//! normally contain `;`, and one that did would make the reply ambiguous for a
-//! strict parser — a known limit, not a hidden one.
+//! OSC 50 font query: [`Scanner`] reads the raw pty stream and answers
+//! `ESC ] 50 ; ?` with the sanitised family name; everything else is ignored
+//! and scanner state survives across arbitrary chunk boundaries.
 
 /// `ESC` — starts the OSC, and with `\` ends it.
 const ESC: u8 = 0x1b;

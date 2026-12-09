@@ -1,31 +1,6 @@
-//! The durable remote/SSH pane subsystem: session naming, the command lines a
-//! remote pane runs, the ghostd binary bootstrap, and the bounded
-//! auto-reconnect pass.
-//!
-//! This is the port of the reference front-end's `App::remote_attach_cmd` /
-//! `ensure_remote_binary` / `connect_remote_pane` / `kill_remote_pane` /
-//! `live_remote_specs` subsystem (`macroquad-final`, `src/app.rs`). What is
-//! stateless lives here; the state a workspace owns — the staged-pane pool, the
-//! per-host upload results, which panes exist — lives on
-//! [`crate::app::AppState`], which is also where the pieces are driven from.
-//!
-//! Three invariants come straight from the reference and must not drift: every
-//! remote command is wrapped in `sh -c '…'` so a host whose login shell is not
-//! POSIX (fish) still parses it, a remote pane is never auto-connected on
-//! restore — see [`crate::pane::Pane::restore_remote`] — and a durable pane's
-//! daemon session is named after its host.
-//!
-//! The contract for the two values that end up on a remote command line is
-//! enforced here:
-//!
-//! * the **host** is only ever an argv element of the local `ssh` call, never
-//!   shell source, and it has to pass [`host_is_valid`] before any command is
-//!   built for it;
-//! * the **session name** is never taken as given: it is rederived with
-//!   [`remote_session`], checked with [`binding_is_valid`], and then quoted as
-//!   data, so no value out of a session file can become shell or regex syntax;
-//! * every `ssh` child runs under an overall deadline and an in-flight cap
-//!   ([`SystemSsh`]), because `ConnectTimeout` bounds only the connection.
+//! The durable remote/SSH pane subsystem: session naming, the remote command
+//! lines (always `sh -c '…'`), the ghostd bootstrap and bounded auto-reconnect.
+//! Hosts are argv to `ssh` only; session names are rederived and quoted as data.
 
 use std::collections::HashSet;
 use std::io::Write;
@@ -188,28 +163,9 @@ fn attach_argv_with(host: &str, command: &str) -> Vec<String> {
     ]
 }
 
-/// The remote shell command a durable pane runs: check the cached ghostd binary
-/// is present and current, then attach — creating the session only when the
-/// daemon says there is none.
-///
-/// The exit statuses are `ghostd`'s contract: `1` is "no session" *and* "this
-/// session is busy elsewhere", `3` is "the daemon is wedged", so both are
-/// followed by `new` — whose own probe refuses a session that is merely in use,
-/// which is why busy needs no branch of its own here and gets none. `4` is "the
-/// session ended" and `5` is "the session was killed": both are reported to the
-/// pane as a clean exit. The reconnect pass only retries a non-zero status, so a
-/// killed session is not recreated, and `Enter` reconnects it by hand. No other
-/// status creates anything.
-///
-/// `exec` is deliberately absent: the second attach goes through the same
-/// translation, or a session that ends right after being created still reports 4
-/// and the pane loops.
-///
-/// The version check compares the remote binary against this app's own version,
-/// so a rebuilt daemon is re-uploaded rather than reused. The session name is the
-/// only variable text, and it is quoted as data; no host text appears at all,
-/// which is what makes a quote-bearing host harmless here. The script itself is
-/// one single-quoted word ([`sq`]), so a name carrying a `'` cannot end it.
+/// The remote shell command a durable pane runs: version check, then attach,
+/// creating the session only when the daemon reports none. Exit 1/3 are
+/// followed by `new`; 4/5 report a clean exit; anything else creates nothing.
 pub fn attach_cmd(session: &str) -> String {
     attach_script(session, false)
 }
@@ -269,25 +225,9 @@ pub fn sweep_pattern(session: &str) -> String {
     dquoted(&kill_pattern(session))
 }
 
-/// The remote shell command that kills a durable session's daemon.
-///
-/// Runs on its own ssh connection, so it works when the pane is dead or the
-/// daemon is wedged: the daemon escalates TERM → KILL for itself and the
-/// session's process group off its own pidfile, and the anchored `pkill` is the
-/// last resort for a daemon whose pidfile is already gone.
-///
-/// The sweep is skipped when the daemon reports exit status 6 (ghostd's
-/// `KILL_SUPERSEDED`): that
-/// status means another daemon now owns the name, and `daemonize` is
-/// fork+setsid+fork with no exec, so the successor's command line still matches
-/// the pattern. Sweeping it would SIGKILL the session the user just started and
-/// leave its socket and pidfile behind with no tombstone. Every other status —
-/// 0 (killed and tombstoned), 1 (survived SIGKILL) — still sweeps, because an
-/// orphan is exactly what the sweep is for. A daemon that predates the status
-/// never returns 6, so its behaviour is unchanged.
-///
-/// The script is one single-quoted word ([`sq`]), so a session name carrying a
-/// `'` cannot end it.
+/// The remote command that kills a durable session's daemon, on its own ssh
+/// connection so it works when the pane is dead. Exit 6 (`KILL_SUPERSEDED`)
+/// skips the `pkill` sweep because another daemon now owns the name.
 pub fn kill_cmd(session: &str) -> String {
     let script = format!(
         "BIN=\"$HOME/.cache/ghostwave/ghostd-$(uname -m)\"; \

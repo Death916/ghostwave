@@ -84,12 +84,8 @@ impl SearchState {
         }
     }
 
-    /// Whether a match covers `(row, col)`.
-    ///
-    /// [`Self::run_on_rows`] pushes matches in row-major order, so they are
-    /// sorted by `(row, col_start)` and the only match that can contain a cell
-    /// is the last one starting at or before it. A linear scan made this
-    /// `O(cells × matches)` over the whole palette of highlights.
+    /// Whether a match covers `(row, col)`. Matches are appended row-major, so the
+    /// only candidate is the last one starting at or before the cell.
     #[inline]
     pub fn contains(&self, row: u32, col: u16) -> bool {
         let idx = self
@@ -318,10 +314,8 @@ mod tests {
         assert!(!s.row_has_match(3));
     }
 
-    /// The indexed lookup answers exactly what the old linear scan answered.
-    ///
-    /// `run_on_rows` only ever appends matches in row-major order, which is the
-    /// precondition the binary search relies on.
+    /// The indexed lookup answers exactly what a linear scan answered; matches are
+    /// appended in row-major order, which is the binary search's precondition.
     #[test]
     fn contains_matches_a_linear_scan() {
         let mut s = SearchState::default();

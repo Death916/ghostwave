@@ -598,10 +598,6 @@ where
         let mut col_idx: u16 = 0;
         let mut ops: Vec<RowOp> = Vec::new();
         let mut row_glyphs = 0usize;
-        // A run of neighbouring cells that share one background colour, filled
-        // as a single rectangle when it ends. Filling each cell exactly means
-        // the row pitch — which includes `row_gap` — is covered too, so no
-        // pane-background rule is left under a line of text.
         let mut fills: Vec<Option<Color>> = Vec::new();
         // Underline/strikethrough for this row, flushed after the backgrounds:
         // a rect painted earlier is covered by any later cell fill.
@@ -709,10 +705,6 @@ where
 
             if has_glyphs {
                 row_glyphs += 1;
-                // One family per run is all `fill_text` takes, so the face is
-                // chosen here: the primary when it has the codepoint, else the
-                // first fallback that does. Without this a nerd/PUA glyph the
-                // primary lacks is tofu however many fallbacks are registered.
                 let face = text_buf
                     .chars()
                     .next()
@@ -1214,13 +1206,9 @@ mod tests {
         assert_eq!(sy, pane.1 + padding - 5.0, "the body inset still applies");
     }
 
-    /// The proof for the "lined paper": every cell of a row painted with a
-    /// non-default background must leave no pane-background pixel between the
-    /// top of the first row and the bottom of the last.
-    ///
-    /// The cell pitch carries `row_gap`; a block glyph's ink does not, so the
-    /// old painter left a stripe of `theme.bg` under every line. This rasterises
-    /// the row fills through `iced_tiny_skia` and counts them.
+    /// Every cell of a row painted with a non-default background leaves no
+    /// pane-background pixel between the first row's top and the last row's
+    /// bottom at 1.25x: the row pitch including `row_gap` is fully covered.
     #[test]
     fn filled_rows_leave_no_pane_background_between_them() {
         use iced::advanced::graphics::geometry::Renderer as _;

@@ -1874,4 +1874,6 @@ ten longest blocks repo-wide.
 most of the ~240 are older module and method docs that predate the render-gaps merge. The
 follow-up card trims those in the same way.
 
-
+Numbers, whole tree (`src/**/*.rs`, same scanner before and after): rustdoc 3187 → 2888,
+plain `//` 360 → 352, blocks over 3 lines 240 → 194, over 30378 `src` lines. `comment_audit`
+over the branch diff: 229 added lines, 119 rustdoc, 0 plain, 0 blocks over 3 — WITHIN BUDGET.

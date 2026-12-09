@@ -13,13 +13,9 @@ pub const PRIMARY_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Medium.
 
 static ACTIVE_FAMILY: OnceLock<String> = OnceLock::new();
 static ACTIVE_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
-/// The iced [`Font`] the primary family resolves to, built once.
-///
-/// `iced::font::Family::Name` borrows a `&'static str`, so a family name that
-/// is not the bundled one has to be leaked to be handed to iced. Building the
-/// font on every call leaked one copy per call — and the caller that matters
-/// runs inside a canvas' `draw`, i.e. once per pane per frame. The leaked name
-/// now lives as long as the process, the same way a font database entry does.
+/// The iced [`Font`] the primary family resolves to, built once: a system
+/// family name is leaked for iced's `&'static str`, so building it per call
+/// would leak a copy per pane per frame.
 static PRIMARY_FONT: OnceLock<iced::Font> = OnceLock::new();
 /// The faces the painter may fall back to, one per codepoint, in preference
 /// order. Set by [`register_fallbacks`] once the app has picked them.
@@ -32,11 +28,9 @@ struct FallbackFace {
     font: fontdue::Font,
 }
 
-/// Initializes the primary font family and bytes: the configured family when it
-/// exists on the system, else fontconfig's `monospace`, else the bundled face.
-///
-/// Logs one `[ghostwave] font: <family>` line naming what the terminal will
-/// actually draw with, whichever of the three answered.
+/// Initializes the primary font family and bytes: the configured family when
+/// present, else fontconfig's `monospace`, else the bundled face. Logs one
+/// `[ghostwave] font: <family>` line naming what it chose.
 pub fn init(preferred_family: Option<&str>) {
     if let Some(target) = preferred_family {
         let target_clean = target.trim();
@@ -69,19 +63,15 @@ fn activate(family: &str, bytes: Option<Vec<u8>>, source: &str) {
     let _ = PRIMARY_FONT.set(font_for(active_family()));
 }
 
-/// The diagnostic naming the face the terminal draws with.
-///
-/// The family is Fontconfig metadata (or user config), so it goes through
-/// [`loggable`] before it reaches a terminal line.
+/// The diagnostic naming the face the terminal draws with; the family is
+/// external metadata, so it goes through [`loggable`].
 fn font_line(family: &str, source: &str) -> String {
     format!("[ghostwave] font: {}{source}", loggable(family))
 }
 
-/// The family fontconfig answers for `monospace`, e.g. the desktop theme's
-/// IoskeleyMono Nerd Font Mono.
-///
-/// `None` when fontconfig or the query is unavailable; the bundled face is
-/// then the last resort. The first family of a comma-separated answer is used.
+/// The family fontconfig answers for `monospace` (the first of a
+/// comma-separated answer), or `None` when fontconfig or the query is
+/// unavailable — the bundled face is then the last resort.
 pub fn fontconfig_monospace() -> Option<String> {
     for bin in FC_MATCH_BINARIES {
         let Ok(out) = Command::new(bin)
@@ -102,11 +92,8 @@ pub fn fontconfig_monospace() -> Option<String> {
     None
 }
 
-/// Registers the faces the pane painter may draw a codepoint with.
-///
-/// A face that cannot be parsed is skipped: it can never answer a coverage
-/// question, so it would be dead weight in the list. Call once, before the
-/// first frame.
+/// Registers the faces the pane painter may draw a codepoint with; a face that
+/// cannot be parsed is skipped. Call once, before the first frame.
 pub fn register_fallbacks(faces: Vec<(String, Vec<u8>)>) {
     let parsed: Vec<FallbackFace> = faces
         .into_iter()
@@ -138,11 +125,9 @@ pub fn primary() -> iced::Font {
     *PRIMARY_FONT.get_or_init(|| font_for(active_family()))
 }
 
-/// The iced font for `family`: medium weight for the bundled face, normal
-/// weight for a system one.
-///
-/// A system family name is leaked once per call site, so only [`init`] and the
-/// [`primary`] fallback — at most twice per process — may call this.
+/// The iced font for `family`: medium weight for the bundled face, normal for
+/// a system one. Leaks a system name per call site, so only [`init`] and the
+/// [`primary`] fallback may call it.
 fn font_for(family: &str) -> iced::Font {
     if family == "JetBrains Mono" {
         iced::Font {
@@ -357,10 +342,8 @@ impl GlyphCoverage for fontdue::Font {
 }
 
 /// The index of the first fallback face that draws `ch`, or `None` when the
-/// primary face does.
-///
-/// This is what kills tofu: `Frame::fill_text` takes one family per run, so a
-/// registered fallback is never consulted unless the painter picks it here.
+/// primary does — `Frame::fill_text` takes one family per run, so a registered
+/// fallback is only consulted when the painter picks it here.
 pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
     ch: char,
     primary: &C,
@@ -381,11 +364,8 @@ fn primary_face() -> &'static fontdue::Font {
     })
 }
 
-/// The font a cell's text must be drawn with: the primary when it has the
-/// codepoint, else the first registered fallback that does.
-///
-/// Call it with the cell's base codepoint. Drawing the cell with this face is
-/// what makes a nerd/PUA glyph render instead of a tofu box.
+/// The font a cell's base codepoint must be drawn with: the primary when it
+/// has the codepoint, else the first registered fallback that does.
 pub fn face_for(ch: char) -> iced::Font {
     let Some(faces) = FALLBACK_FACES.get() else {
         return primary();
@@ -396,13 +376,9 @@ pub fn face_for(ch: char) -> iced::Font {
     }
 }
 
-/// Priority score for a font family (higher = preferred fallback).
-///
-/// Colour bitmap fonts (CBDT/CBLC) score -1000: the renderer cannot rasterise
-/// them. An unrecognised outline face scores [`UNKNOWN_FACE_SCORE`] rather than
-/// zero — a symbol face whose family name nobody taught this table (Font
-/// Awesome, an icon font) is still the only face that may have the codepoint,
-/// so dropping it guarantees tofu.
+/// Priority score for a font family (higher = preferred fallback): colour
+/// bitmap fonts (CBDT/CBLC) score -1000; an unrecognised outline face scores
+/// [`UNKNOWN_FACE_SCORE`], not zero, since it may be all that has the codepoint.
 fn score_family(family: &str) -> i32 {
     let f = family.to_lowercase();
     let has = |s: &str| f.contains(s);
@@ -545,12 +521,9 @@ fn normalise_family(family: &str) -> String {
 mod tests {
     use super::*;
 
-    /// The primary font is built once and handed out by value.
-    ///
-    /// A canvas calls `primary()` once per pane per frame, and the family name
-    /// iced receives is a leaked `&'static str`; building it per call leaked one
-    /// copy per frame. Pointer equality is the observable that says the name was
-    /// built once, not just that it compares equal.
+    /// The primary font is built once and handed out by value: pointer equality on
+    /// the leaked family name shows it was built once, not just that it compares
+    /// equal.
     #[test]
     fn primary_font_is_cached() {
         let first = primary();
