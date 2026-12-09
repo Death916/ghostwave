@@ -13,6 +13,14 @@ pub const PRIMARY_BYTES: &[u8] = include_bytes!("../assets/JetBrainsMono-Medium.
 
 static ACTIVE_FAMILY: OnceLock<String> = OnceLock::new();
 static ACTIVE_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
+/// The iced [`Font`] the primary family resolves to, built once.
+///
+/// `iced::font::Family::Name` borrows a `&'static str`, so a family name that
+/// is not the bundled one has to be leaked to be handed to iced. Building the
+/// font on every call leaked one copy per call — and the caller that matters
+/// runs inside a canvas' `draw`, i.e. once per pane per frame. The leaked name
+/// now lives as long as the process, the same way a font database entry does.
+static PRIMARY_FONT: OnceLock<iced::Font> = OnceLock::new();
 
 /// Initializes the primary font family and bytes from user config if provided.
 /// Falls back to bundled JetBrains Mono if omitted or not found.
@@ -25,6 +33,7 @@ pub fn init(preferred_family: Option<&str>) {
                 let leaked_bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
                 let _ = ACTIVE_FAMILY.set(family);
                 let _ = ACTIVE_BYTES.set(Some(leaked_bytes));
+                let _ = PRIMARY_FONT.set(font_for(active_family()));
                 return;
             } else {
                 eprintln!(
@@ -36,6 +45,7 @@ pub fn init(preferred_family: Option<&str>) {
     }
     let _ = ACTIVE_FAMILY.set("JetBrains Mono".to_string());
     let _ = ACTIVE_BYTES.set(None);
+    let _ = PRIMARY_FONT.set(font_for("JetBrains Mono"));
 }
 
 /// The family the cells are measured from and the primary text is drawn in —
@@ -48,8 +58,18 @@ pub fn active_family() -> &'static str {
 }
 
 /// Returns the active primary font for iced canvas and widget text.
+///
+/// The font is built once and handed out by value; `iced::Font` is `Copy`.
 pub fn primary() -> iced::Font {
-    let family = ACTIVE_FAMILY.get().map(|s| s.as_str()).unwrap_or("JetBrains Mono");
+    *PRIMARY_FONT.get_or_init(|| font_for(active_family()))
+}
+
+/// The iced font for `family`: medium weight for the bundled face, normal
+/// weight for a system one.
+///
+/// A system family name is leaked once per call site, so only [`init`] and the
+/// [`primary`] fallback — at most twice per process — may call this.
+fn font_for(family: &str) -> iced::Font {
     if family == "JetBrains Mono" {
         iced::Font {
             family: iced::font::Family::Name("JetBrains Mono"),
@@ -389,6 +409,31 @@ fn normalise_family(family: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The primary font is built once and handed out by value.
+    ///
+    /// A canvas calls `primary()` once per pane per frame, and the family name
+    /// iced receives is a leaked `&'static str`; building it per call leaked one
+    /// copy per frame. Pointer equality is the observable that says the name was
+    /// built once, not just that it compares equal.
+    #[test]
+    fn primary_font_is_cached() {
+        let first = primary();
+        for _ in 0..10_000 {
+            let again = primary();
+            match (first.family, again.family) {
+                (
+                    iced::font::Family::Name(a),
+                    iced::font::Family::Name(b),
+                ) => assert!(
+                    std::ptr::eq(a, b),
+                    "primary() rebuilt the family name on a later call"
+                ),
+                _ => panic!("the primary font must name a family"),
+            }
+            assert_eq!(first, again);
+        }
+    }
 
     #[test]
     fn parses_fc_list_styles_and_family_lists() {
