@@ -268,11 +268,8 @@ where
 }
 
 /// Paints the pane, batching neighbouring cells into one `fill_text` per run
-/// when `batch` is set.
-///
-/// `batch = false` draws one `fill_text` per cell — the painter as it was
-/// before batching — and exists so the render test can diff the two arms
-/// against each other. Production always passes `true`.
+/// when `batch` is set; `batch = false` is the old one-`fill_text`-per-cell
+/// painter, for the render test to diff the two arms. Production passes `true`.
 #[allow(clippy::too_many_arguments)]
 fn paint_pane_in<R>(
     frame: &mut Frame<R>,
@@ -496,23 +493,16 @@ where
                     .unwrap_or(font);
                 if face == font && !near_subpixel_edge(x * scale) {
                     runs.push(
-                        frame,
-                        &text_buf,
-                        x,
-                        cw,
-                        baseline_y,
-                        fg,
-                        font,
-                        font_px,
-                        &mut stats,
+                        frame, &text_buf, x, cw, baseline_y, fg, font, font_px, &mut stats,
                     );
                 } else {
-                    // Either a fallback face, whose advance is not the cell
-                    // pitch, or a cell whose pen sits on a subpixel-bin edge:
-                    // draw it on its own so its position is the cell loop's own
-                    // arithmetic. See `near_subpixel_edge`.
+                    // A fallback face or a subpixel-bin-edge cell: drawn alone so
+                    // its position is the cell loop's own arithmetic. See
+                    // `near_subpixel_edge`.
                     runs.flush(frame, font, font_px, &mut stats);
-                    draw_str(frame, &text_buf, x, baseline_y, fg, font_px, face, &mut stats);
+                    draw_str(
+                        frame, &text_buf, x, baseline_y, fg, font_px, face, &mut stats,
+                    );
                 }
             } else if text_buf == " " {
                 // A blank cell carries only an advance, so it can keep a run
@@ -747,13 +737,8 @@ impl TextRuns {
     }
 
     /// Draws the open run, if any, as one `fill_text`.
-    fn flush<R>(
-        &mut self,
-        frame: &mut Frame<R>,
-        font: Font,
-        font_px: f32,
-        stats: &mut PaintStats,
-    ) where
+    fn flush<R>(&mut self, frame: &mut Frame<R>, font: Font, font_px: f32, stats: &mut PaintStats)
+    where
         R: iced::advanced::graphics::geometry::Renderer,
     {
         if !self.open {
@@ -775,12 +760,10 @@ impl TextRuns {
     }
 }
 
-/// Longest run kept in one `fill_text`. A row is bounded by the pane's cols, so
-/// this only bites on a very wide pane; it bounds how far a run's own pen can
-/// drift from the cell loop's — the guard in [`near_subpixel_edge`] is sized for
-/// a run this long.
+/// Longest run kept in one `fill_text`, in bytes and cells: a row is bounded by
+/// the pane's cols, so this only bites on a very wide pane and bounds how far a
+/// run's own pen can drift from the cell loop's. See [`near_subpixel_edge`].
 const MAX_RUN_BYTES: usize = 4096;
-/// Most cells one run may span; see [`MAX_RUN_BYTES`].
 const MAX_RUN_CELLS: usize = 64;
 
 /// How close to a subpixel-bin edge a cell's pen may sit before it loses the
@@ -1654,13 +1637,9 @@ mod tests {
         (pixmap.data().to_vec(), pw, stats)
     }
 
-    /// The proof this change is not a visual one: a full pane rasterised with
-    /// text runs and with one `fill_text` per cell is byte-identical, and the
-    /// batched arm emits an order of magnitude fewer primitives.
-    ///
-    /// Fractional pane origins and the laptop's 1.25 ratio are in the case list
-    /// because a run's glyphs are laid out by the font; one ulp of drift from
-    /// the cell pitch would bin a glyph a quarter pixel off and show up here.
+    /// A full pane rasterised with text runs and with one `fill_text` per cell
+    /// is byte-identical, and the batched arm emits an order of magnitude fewer
+    /// primitives — at fractional origins too, where an ulp of pen drift shows.
     #[test]
     fn batched_text_runs_paint_the_same_pixels_with_far_fewer_primitives() {
         load_primary_face();
@@ -1677,10 +1656,7 @@ mod tests {
         for (scale, ox, oy) in cases {
             let rect = Rectangle::new(
                 Point::new(ox, oy),
-                Size::new(
-                    80.0 * cell.w + 2.0 * PADDING,
-                    23.0 * cell.h + 2.0 * PADDING,
-                ),
+                Size::new(80.0 * cell.w + 2.0 * PADDING, 23.0 * cell.h + 2.0 * PADDING),
             );
             let mut per_cell = pane_with(&screen, cell);
             let mut batched = pane_with(&screen, cell);
@@ -1729,13 +1705,9 @@ mod tests {
         }
     }
 
-    /// A pane whose text origin puts every glyph on a subpixel-bin edge still
-    /// paints the same pixels: those cells keep the one-cell path, where the
-    /// position is the cell loop's own arithmetic.
-    ///
-    /// `6.3` logical px is `15.375` device px at 1.25 and the pitch is
-    /// `9.0000004` device px, so every glyph sits on a bin edge — the case a run
-    /// cannot reproduce without the guard.
+    /// A pane whose origin puts every glyph on a subpixel-bin edge paints the
+    /// same pixels: those cells keep the one-cell path, where the position is the
+    /// cell loop's own arithmetic. `6.3` px is `15.375` device px at 1.25x.
     #[test]
     fn a_pane_on_a_subpixel_bin_edge_paints_the_same_pixels() {
         load_primary_face();
@@ -1744,10 +1716,7 @@ mod tests {
         for (scale, ox, oy) in [(1.25f32, 6.3f32, 4.7f32), (1.25, 0.25, 9.0)] {
             let rect = Rectangle::new(
                 Point::new(ox, oy),
-                Size::new(
-                    80.0 * cell.w + 2.0 * PADDING,
-                    23.0 * cell.h + 2.0 * PADDING,
-                ),
+                Size::new(80.0 * cell.w + 2.0 * PADDING, 23.0 * cell.h + 2.0 * PADDING),
             );
             let mut per_cell = pane_with(&screen, cell);
             let mut batched = pane_with(&screen, cell);
