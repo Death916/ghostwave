@@ -26,20 +26,8 @@ pub(crate) const FRAME_ACTIVE_W: f32 = 2.0;
 pub(crate) const FRAME_INACTIVE_W: f32 = 1.0;
 /// Alpha of the selection band drawn over a selected cell.
 const BAND_ALPHA: f32 = 0.7;
-/// The glyph every block of colour is built from.
-///
-/// Cell backgrounds, the selection band, search matches and the cursor are all
-/// drawn as text rather than as filled rectangles: a pane's filled rectangles do
-/// not reach the screen in every pane, while its glyphs do.
-const BLOCK_GLYPH: char = '\u{2588}';
 /// The glyph for a search row's left-edge marker.
 const MARKER_GLYPH: char = '\u{258F}';
-/// The glyph for a bar cursor.
-const BAR_GLYPH: char = '\u{258F}';
-/// The glyph for an underline cursor and for underlined cells.
-const UNDERLINE_GLYPH: char = '\u{2581}';
-/// The glyph for struck-through cells.
-const STRIKE_GLYPH: char = '\u{2500}';
 
 /// Accumulates the `any_pressed` / `button_down` fields of [`MouseEv`] from the
 /// event stream, which is what the app crate's mouse encoder reads.
@@ -287,6 +275,11 @@ pub(crate) fn paint_pane(
             Ok(it) => it,
             Err(_) => continue,
         };
+        // A run of neighbouring cells that share one background colour, filled
+        // as a single rectangle when it ends. Filling each cell exactly means
+        // the row pitch — which includes `row_gap` — is covered too, so no
+        // pane-background rule is left under a line of text.
+        let mut fills: Vec<Option<Color>> = Vec::new();
         let sel_range = row
             .selection()
             .ok()
@@ -346,20 +339,32 @@ pub(crate) fn paint_pane(
             }
 
             let baseline_y = y + cell.baseline;
-            if matched {
-                draw_glyph(frame, BLOCK_GLYPH, x, baseline_y, match_band, font_px, font);
+            let fill = if matched {
                 fg = rgb(theme.bg);
+                Some(match_band)
             } else if selected {
-                draw_glyph(frame, BLOCK_GLYPH, x, baseline_y, band, font_px, font);
-            } else if let Some(c_bg) = cell_bg {
-                draw_glyph(frame, BLOCK_GLYPH, x, baseline_y, c_bg, font_px, font);
-            }
+                Some(band)
+            } else {
+                cell_bg
+            };
+            fills.push(fill);
 
             if underline {
-                draw_glyph(frame, UNDERLINE_GLYPH, x, baseline_y, fg, font_px, font);
+                let thickness = 1.0;
+                frame.fill_rectangle(
+                    Point::new(x, (baseline_y + 1.0).min(y + ch - thickness)),
+                    Size::new(cw, thickness),
+                    fg,
+                );
             }
             if strikethrough {
-                draw_glyph(frame, STRIKE_GLYPH, x, baseline_y, fg, font_px, font);
+                let thickness = 1.0;
+                let at = baseline_y - font_px * 0.3;
+                frame.fill_rectangle(
+                    Point::new(x, at.clamp(y, y + ch - thickness)),
+                    Size::new(cw, thickness),
+                    fg,
+                );
             }
 
             if has_glyphs {
@@ -369,6 +374,9 @@ pub(crate) fn paint_pane(
             x += cw;
             col_idx += 1;
         }
+
+        fill_row_runs(frame, y, ch, ox, cw, &fills);
+        fills.clear();
 
         if term.search.row_has_match(row_idx) {
             draw_glyph(
@@ -397,20 +405,12 @@ pub(crate) fn paint_pane(
             .cursor_visual_style()
             .unwrap_or(CursorVisualStyle::Block);
 
-        let glyph = match style {
-            CursorVisualStyle::Bar => BAR_GLYPH,
-            CursorVisualStyle::Underline => UNDERLINE_GLYPH,
-            _ => BLOCK_GLYPH,
+        let (at, extent) = match style {
+            CursorVisualStyle::Bar => (Point::new(cx, cy), Size::new((cw / 8.0).max(1.0), ch)),
+            CursorVisualStyle::Underline => (Point::new(cx, cy + ch - 1.0), Size::new(cw, 1.0)),
+            _ => (Point::new(cx, cy), Size::new(cw, ch)),
         };
-        draw_glyph(
-            frame,
-            glyph,
-            cx,
-            cy + cell.baseline,
-            cursor_color,
-            font_px,
-            font,
-        );
+        frame.fill_rectangle(at, extent, cursor_color);
     }
 
     // Placements in the top layer belong over the cells; see the note on the
@@ -436,6 +436,43 @@ pub(crate) fn paint_pane(
     }
 
     let _ = snapshot.set_dirty(Dirty::Clean);
+}
+
+/// Paints a row's cell backgrounds as rectangles, one per run of equal colour.
+///
+/// The fill covers the row's full pitch — the font's ink height *and* the
+/// `row_gap` that sits inside it — because a cell is `cell_h` tall whatever the
+/// glyph inside it is. Painting backgrounds with a block glyph left that gap as
+/// a stripe of pane background under every line: the owner's "lined paper".
+pub(crate) fn fill_row_runs<R>(
+    frame: &mut Frame<R>,
+    y: f32,
+    cell_h: f32,
+    x0: f32,
+    cell_w: f32,
+    fills: &[Option<Color>],
+) where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    let mut run: Option<(Color, f32)> = None;
+    for (i, fill) in fills.iter().enumerate() {
+        let x = x0 + i as f32 * cell_w;
+        match (run, *fill) {
+            (Some((color, start)), Some(next)) if color == next => {
+                run = Some((color, start));
+            }
+            (Some((color, start)), _) => {
+                frame.fill_rectangle(Point::new(start, y), Size::new(x - start, cell_h), color);
+                run = fill.map(|color| (color, x));
+            }
+            (None, Some(color)) => run = Some((color, x)),
+            (None, None) => {}
+        }
+    }
+    if let Some((color, start)) = run {
+        let end = x0 + fills.len() as f32 * cell_w;
+        frame.fill_rectangle(Point::new(start, y), Size::new(end - start, cell_h), color);
+    }
 }
 
 fn draw_glyph(
@@ -585,6 +622,72 @@ mod tests {
         let (sx, sy, ..) = placement_rect(&scrolled, pane, padding);
         assert_eq!(sx, pane.0 + padding - 3.0, "the body inset still applies");
         assert_eq!(sy, pane.1 + padding - 5.0, "the body inset still applies");
+    }
+
+    /// The proof for the "lined paper": every cell of a row painted with a
+    /// non-default background must leave no pane-background pixel between the
+    /// top of the first row and the bottom of the last.
+    ///
+    /// The cell pitch carries `row_gap`; a block glyph's ink does not, so the
+    /// old painter left a stripe of `theme.bg` under every line. This rasterises
+    /// the row fills through `iced_tiny_skia` and counts them.
+    #[test]
+    fn filled_rows_leave_no_pane_background_between_them() {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let pane_bg = rgb(theme.bg);
+        let (pw, ph) = (160u32, 100u32);
+        let (cell_w, cell_h, rows, cols) = (10.0f32, 20.0f32, 5usize, 16usize);
+        let ink = Color::from_rgb(0.2, 0.6, 0.9);
+
+        let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
+        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(
+            &renderer,
+            Size::new(pw as f32, ph as f32),
+        );
+        frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
+        let fills: Vec<Option<Color>> = vec![Some(ink); cols];
+        for row in 0..rows {
+            fill_row_runs(&mut frame, row as f32 * cell_h, cell_h, 0.0, cell_w, &fills);
+        }
+        renderer.draw_geometry(frame.into_geometry());
+
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+                Size::new(pw, ph),
+                1.0,
+            );
+            renderer.draw(
+                pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(Size::new(pw as f32, ph as f32))],
+                pane_bg,
+            );
+        }
+
+        let want = (
+            (pane_bg.r * 255.0).round() as u8,
+            (pane_bg.g * 255.0).round() as u8,
+            (pane_bg.b * 255.0).round() as u8,
+        );
+        let data = pixmap.data();
+        let mut bg_holes = 0usize;
+        for y in 0..(rows as f32 * cell_h) as u32 {
+            for x in 0..(cols as f32 * cell_w) as u32 {
+                let i = ((y * pw + x) * 4) as usize;
+                if (data[i], data[i + 1], data[i + 2]) == want {
+                    bg_holes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            bg_holes, 0,
+            "{bg_holes} pixels of pane background were left between or inside the filled rows"
+        );
     }
 
     /// The marker's ink stays on the canvas, whatever the font makes a cell.
