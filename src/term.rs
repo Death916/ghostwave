@@ -19,6 +19,7 @@ use libghostty_vt::{
     kitty::graphics::{self, Layer, PlacementIterator},
     mouse,
     render::{CellIterator, RenderState, RowIterator},
+    style::RgbColor,
     screen::Screen,
     selection::gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
     terminal::{
@@ -82,9 +83,12 @@ pub struct PlacementBox {
 
 /// Every placement the terminal is currently showing, in storage order.
 ///
-/// Placements scrolled out of the viewport and virtual (unicode-placeholder)
-/// ones are skipped. Any error yields an empty list rather than propagating: a
-/// pane must not lose its text because one placement could not be read.
+/// Placements scrolled out of the viewport are skipped, and so are virtual
+/// (unicode-placeholder) ones: their screen position is not a property of the
+/// placement, so [`virtual_placement_boxes`] reconstructs it from the
+/// placeholder cells instead. Any error yields an empty list rather than
+/// propagating: a pane must not lose its text because one placement could not
+/// be read.
 pub fn placement_boxes(term: &Terminal<'_, '_>, cell: CellDims) -> Vec<PlacementBox> {
     let Ok(graphics) = term.kitty_graphics() else {
         return Vec::new();
@@ -122,6 +126,437 @@ pub fn placement_boxes(term: &Terminal<'_, '_>, cell: CellDims) -> Vec<Placement
         });
     }
     boxes
+}
+
+/// Every placement a pane is currently showing, without touching the image
+/// storage when the pane has never received a kitty graphics APC.
+///
+/// Placement geometry costs a storage iterator and a `Vec` per paint; a
+/// terminal that has only ever printed text has nothing to iterate. See
+/// [`TermPane::saw_kitty_graphics`].
+pub fn pane_placement_boxes(term: &TermPane, cell: CellDims) -> Vec<PlacementBox> {
+    if !term.saw_kitty_graphics {
+        return Vec::new();
+    }
+    placement_boxes(&term.term, cell)
+}
+
+/// The kitty graphics protocol's unicode placeholder cell.
+///
+/// Clients that place images through text (the TUI path) print this codepoint
+/// and encode the image id in the cell's foreground colour plus the cell's
+/// position in the image grid in combining diacritics. The cell itself carries
+/// no ink: drawing it as text is the tofu block the image replaces.
+pub const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
+
+/// The diacritics that carry a placeholder's row, column and high image-id byte:
+/// the index into this table is the value.
+///
+/// Kitty's `rowcolumn-diacritics.txt` list (the same one ghostty compiles in),
+/// in its file order, which is sorted — so the lookup is a binary search.
+const PLACEHOLDER_DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030d}', '\u{030e}', '\u{0310}', '\u{0312}', '\u{033d}', '\u{033e}', '\u{033f}',
+    '\u{0346}', '\u{034a}', '\u{034b}', '\u{034c}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
+    '\u{035b}', '\u{0363}', '\u{0364}', '\u{0365}', '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}',
+    '\u{036a}', '\u{036b}', '\u{036c}', '\u{036d}', '\u{036e}', '\u{036f}', '\u{0483}', '\u{0484}',
+    '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059c}', '\u{059d}', '\u{059e}', '\u{059f}', '\u{05a0}', '\u{05a1}',
+    '\u{05a8}', '\u{05a9}', '\u{05ab}', '\u{05ac}', '\u{05af}', '\u{05c4}', '\u{0610}', '\u{0611}',
+    '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}', '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}',
+    '\u{0659}', '\u{065a}', '\u{065b}', '\u{065d}', '\u{065e}', '\u{06d6}', '\u{06d7}', '\u{06d8}',
+    '\u{06d9}', '\u{06da}', '\u{06db}', '\u{06dc}', '\u{06df}', '\u{06e0}', '\u{06e1}', '\u{06e2}',
+    '\u{06e4}', '\u{06e7}', '\u{06e8}', '\u{06eb}', '\u{06ec}', '\u{0730}', '\u{0732}', '\u{0733}',
+    '\u{0735}', '\u{0736}', '\u{073a}', '\u{073d}', '\u{073f}', '\u{0740}', '\u{0741}', '\u{0743}',
+    '\u{0745}', '\u{0747}', '\u{0749}', '\u{074a}', '\u{07eb}', '\u{07ec}', '\u{07ed}', '\u{07ee}',
+    '\u{07ef}', '\u{07f0}', '\u{07f1}', '\u{07f3}', '\u{0816}', '\u{0817}', '\u{0818}', '\u{0819}',
+    '\u{081b}', '\u{081c}', '\u{081d}', '\u{081e}', '\u{081f}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082a}', '\u{082b}', '\u{082c}',
+    '\u{082d}', '\u{0951}', '\u{0953}', '\u{0954}', '\u{0f82}', '\u{0f83}', '\u{0f86}', '\u{0f87}',
+    '\u{135d}', '\u{135e}', '\u{135f}', '\u{17dd}', '\u{193a}', '\u{1a17}', '\u{1a75}', '\u{1a76}',
+    '\u{1a77}', '\u{1a78}', '\u{1a79}', '\u{1a7a}', '\u{1a7b}', '\u{1a7c}', '\u{1b6b}', '\u{1b6d}',
+    '\u{1b6e}', '\u{1b6f}', '\u{1b70}', '\u{1b71}', '\u{1b72}', '\u{1b73}', '\u{1cd0}', '\u{1cd1}',
+    '\u{1cd2}', '\u{1cda}', '\u{1cdb}', '\u{1ce0}', '\u{1dc0}', '\u{1dc1}', '\u{1dc3}', '\u{1dc4}',
+    '\u{1dc5}', '\u{1dc6}', '\u{1dc7}', '\u{1dc8}', '\u{1dc9}', '\u{1dcb}', '\u{1dcc}', '\u{1dd1}',
+    '\u{1dd2}', '\u{1dd3}', '\u{1dd4}', '\u{1dd5}', '\u{1dd6}', '\u{1dd7}', '\u{1dd8}', '\u{1dd9}',
+    '\u{1dda}', '\u{1ddb}', '\u{1ddc}', '\u{1ddd}', '\u{1dde}', '\u{1ddf}', '\u{1de0}', '\u{1de1}',
+    '\u{1de2}', '\u{1de3}', '\u{1de4}', '\u{1de5}', '\u{1de6}', '\u{1dfe}', '\u{20d0}', '\u{20d1}',
+    '\u{20d4}', '\u{20d5}', '\u{20d6}', '\u{20d7}', '\u{20db}', '\u{20dc}', '\u{20e1}', '\u{20e7}',
+    '\u{20e9}', '\u{20f0}', '\u{2cef}', '\u{2cf0}', '\u{2cf1}', '\u{2de0}', '\u{2de1}', '\u{2de2}',
+    '\u{2de3}', '\u{2de4}', '\u{2de5}', '\u{2de6}', '\u{2de7}', '\u{2de8}', '\u{2de9}', '\u{2dea}',
+    '\u{2deb}', '\u{2dec}', '\u{2ded}', '\u{2dee}', '\u{2def}', '\u{2df0}', '\u{2df1}', '\u{2df2}',
+    '\u{2df3}', '\u{2df4}', '\u{2df5}', '\u{2df6}', '\u{2df7}', '\u{2df8}', '\u{2df9}', '\u{2dfa}',
+    '\u{2dfb}', '\u{2dfc}', '\u{2dfd}', '\u{2dfe}', '\u{2dff}', '\u{a66f}', '\u{a67c}', '\u{a67d}',
+    '\u{a6f0}', '\u{a6f1}', '\u{a8e0}', '\u{a8e1}', '\u{a8e2}', '\u{a8e3}', '\u{a8e4}', '\u{a8e5}',
+    '\u{a8e6}', '\u{a8e7}', '\u{a8e8}', '\u{a8e9}', '\u{a8ea}', '\u{a8eb}', '\u{a8ec}', '\u{a8ed}',
+    '\u{a8ee}', '\u{a8ef}', '\u{a8f0}', '\u{a8f1}', '\u{aab0}', '\u{aab2}', '\u{aab3}', '\u{aab7}',
+    '\u{aab8}', '\u{aabe}', '\u{aabf}', '\u{aac1}', '\u{fe20}', '\u{fe21}', '\u{fe22}', '\u{fe23}',
+    '\u{fe24}', '\u{fe25}', '\u{fe26}', '\u{10a0f}', '\u{10a38}', '\u{1d185}', '\u{1d186}',
+    '\u{1d187}', '\u{1d188}', '\u{1d189}', '\u{1d1aa}', '\u{1d1ab}', '\u{1d1ac}', '\u{1d1ad}',
+    '\u{1d242}', '\u{1d243}', '\u{1d244}',
+];
+
+/// What one placeholder cell says, after the protocol's inheritance rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlaceholderCell {
+    image_id_low: u32,
+    image_id_high: Option<u8>,
+    image_row: u32,
+    image_col: u32,
+}
+
+/// One contiguous run of placeholder cells on one screen row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceholderRun {
+    image_id_low: u32,
+    image_id_high: Option<u8>,
+    image_row: u32,
+    image_col: u32,
+    screen_row: u16,
+    screen_col: u16,
+    width: u16,
+}
+
+impl PlaceholderRun {
+    /// The image id the run names: the high byte is only there when a cell
+    /// carried its diacritic.
+    fn image_id(&self) -> u32 {
+        self.image_id_high
+            .map_or(self.image_id_low, |h| ((h as u32) << 24) | self.image_id_low)
+    }
+}
+
+/// Decodes one cell's placeholder information, or `None` when the cell is not
+/// a placeholder.
+///
+/// Missing diacritics inherit from the cell to the left exactly as the protocol
+/// prescribes: with no diacritics the row, the column and the high id byte
+/// continue from it; with only a row diacritic the column and high byte do.
+/// Anything unparseable is treated as absent — the same leniency kitty has —
+/// so a malformed sequence paints nothing instead of panicking.
+fn placeholder_cell(
+    cell: &libghostty_vt::render::CellIteration<'_, '_>,
+    prev: Option<PlaceholderCell>,
+) -> Option<PlaceholderCell> {
+    let graphemes = cell.graphemes().ok()?;
+    if graphemes.first() != Some(&KITTY_PLACEHOLDER) {
+        return None;
+    }
+    let image_id_low = match cell.fg_color().ok().flatten() {
+        Some(rgb) => ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32,
+        None => 0,
+    };
+    let mut values = [None; 3];
+    for (slot, ch) in values.iter_mut().zip(graphemes.iter().skip(1)) {
+        *slot = PLACEHOLDER_DIACRITICS.binary_search(ch).ok().map(|i| i as u32);
+    }
+    let mut row = values[0];
+    let mut col = values[1];
+    let mut high = values[2].and_then(|v| u8::try_from(v).ok());
+    if let Some(p) = prev.filter(|p| p.image_id_low == image_id_low) {
+        match (row, col) {
+            (None, None) => {
+                row = Some(p.image_row);
+                col = Some(p.image_col + 1);
+                high = high.or(p.image_id_high);
+            }
+            (Some(r), None) if r == p.image_row => {
+                col = Some(p.image_col + 1);
+                high = high.or(p.image_id_high);
+            }
+            (Some(r), Some(c)) if r == p.image_row && c == p.image_col + 1 => {
+                high = high.or(p.image_id_high);
+            }
+            _ => {}
+        }
+    }
+    Some(PlaceholderCell {
+        image_id_low,
+        image_id_high: high,
+        image_row: row.unwrap_or(0),
+        image_col: col.unwrap_or(0),
+    })
+}
+
+/// Every run of placeholder cells on the visible screen, row by row.
+///
+/// Rows without the placeholder flag are skipped without touching their cells,
+/// so text-only screens pay one flag read per row.
+pub fn placeholder_runs(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> Vec<PlaceholderRun> {
+    let mut out: Vec<PlaceholderRun> = Vec::new();
+    let (Ok(mut rows), Ok(mut cells)) = (RowIterator::new(), CellIterator::new()) else {
+        return out;
+    };
+    let Ok(mut row_it) = rows.update(snapshot) else {
+        return out;
+    };
+    let mut row_idx: u16 = 0;
+    while let Some(row) = row_it.next() {
+        let has_placeholder = row
+            .raw_row()
+            .ok()
+            .and_then(|r| r.has_kitty_virtual_placeholder().ok())
+            .unwrap_or(false);
+        if has_placeholder
+            && let Ok(mut it) = cells.update(row)
+        {
+            let mut run: Option<PlaceholderRun> = None;
+            let mut prev: Option<PlaceholderCell> = None;
+            let mut col: u16 = 0;
+            while let Some(c) = it.next() {
+                match placeholder_cell(c, prev) {
+                    Some(cell) => {
+                        let extends = run.is_some_and(|r| {
+                            r.image_id_low == cell.image_id_low
+                                && r.image_id_high == cell.image_id_high
+                                && r.image_row == cell.image_row
+                                && r.screen_col + r.width == col
+                                && r.image_col + r.width as u32 == cell.image_col
+                        });
+                        match run.as_mut() {
+                            Some(r) if extends => r.width += 1,
+                            _ => {
+                                if let Some(done) = run.take() {
+                                    out.push(done);
+                                }
+                                run = Some(PlaceholderRun {
+                                    image_id_low: cell.image_id_low,
+                                    image_id_high: cell.image_id_high,
+                                    image_row: cell.image_row,
+                                    image_col: cell.image_col,
+                                    screen_row: row_idx,
+                                    screen_col: col,
+                                    width: 1,
+                                });
+                            }
+                        }
+                        prev = Some(cell);
+                    }
+                    None => {
+                        if let Some(done) = run.take() {
+                            out.push(done);
+                        }
+                        prev = None;
+                    }
+                }
+                col += 1;
+            }
+            if let Some(done) = run {
+                out.push(done);
+            }
+        }
+        row_idx += 1;
+    }
+    out
+}
+
+/// A virtual placement's image, plus the grid it was declared over.
+struct VirtualPlacement {
+    image_id: u32,
+    columns: u32,
+    rows: u32,
+    z: i32,
+    source: (u32, u32, u32, u32),
+    image_w: u32,
+    image_h: u32,
+}
+
+/// The boxes a pane must paint for its unicode-placeholder (virtual) kitty
+/// placements.
+///
+/// libghostty reports such a placement as not viewport-visible and its
+/// col/row as meaningless: the placement has no screen position of its own, the
+/// placeholder *cells* do. So the cells are decoded here (see
+/// [`placeholder_runs`]), each run is matched to the invisible placement it
+/// names, and the placement's box is the cell grid it was declared over,
+/// positioned from the first cell's own row/column index inside the image.
+///
+/// The image id comes from the cell's foreground colour (kitty's
+/// `38;5;N` and true-colour forms differ only in what the number means), which
+/// libghostty exposes resolved through the palette; a palette index that
+/// resolves to the same colour is therefore tried as well. A run that matches no
+/// stored placement paints nothing.
+pub fn virtual_placement_boxes(
+    term: &Terminal<'_, '_>,
+    snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
+    cell: CellDims,
+) -> Vec<PlacementBox> {
+    if cell.w <= 0.0 || cell.h <= 0.0 {
+        return Vec::new();
+    }
+    let Ok(graphics) = term.kitty_graphics() else {
+        return Vec::new();
+    };
+    let Ok(mut placements_iter) = PlacementIterator::new() else {
+        return Vec::new();
+    };
+    let Ok(mut iter) = placements_iter.update(&graphics) else {
+        return Vec::new();
+    };
+
+    let mut virtuals: Vec<VirtualPlacement> = Vec::new();
+    while let Some(p) = iter.next() {
+        if !p.is_virtual().unwrap_or(false) {
+            continue;
+        }
+        let (Ok(image_id), Ok(columns), Ok(rows), Ok(z)) =
+            (p.image_id(), p.columns(), p.rows(), p.z())
+        else {
+            continue;
+        };
+        let Some(image) = graphics.image(image_id) else {
+            continue;
+        };
+        let (Ok(image_w), Ok(image_h)) = (image.width(), image.height()) else {
+            continue;
+        };
+        let source = match p.source_rect(&image) {
+            Ok(r) => (r.x, r.y, r.width, r.height),
+            Err(_) => (0, 0, image_w, image_h),
+        };
+        virtuals.push(VirtualPlacement {
+            image_id,
+            columns,
+            rows,
+            z,
+            source,
+            image_w,
+            image_h,
+        });
+    }
+    if virtuals.is_empty() {
+        return Vec::new();
+    }
+
+    let runs = placeholder_runs(snapshot);
+    if runs.is_empty() {
+        return Vec::new();
+    }
+    let palette = snapshot.colors().ok().map(|c| c.palette);
+
+    // A placement's screen origin is its first placeholder cell's position
+    // minus that cell's row/column index inside the image; when an image is
+    // drawn in pieces the top-left is the minimum over all of them.
+    let mut origins: Vec<Option<(i64, i64)>> = vec![None; virtuals.len()];
+    for run in &runs {
+        let Some(i) = match_placement(run, &virtuals, palette.as_ref()) else {
+            continue;
+        };
+        let origin = (
+            run.screen_col as i64 - run.image_col as i64,
+            run.screen_row as i64 - run.image_row as i64,
+        );
+        origins[i] = Some(match origins[i] {
+            Some((x, y)) => (x.min(origin.0), y.min(origin.1)),
+            None => origin,
+        });
+    }
+
+    let mut out: Vec<PlacementBox> = Vec::new();
+    for (placement, origin) in virtuals.iter().zip(origins) {
+        let Some((col, row)) = origin else {
+            continue;
+        };
+        let grid_cols = if placement.columns > 0 {
+            placement.columns
+        } else {
+            ((placement.image_w as f32 / cell.w).ceil() as u32).max(1)
+        };
+        let grid_rows = if placement.rows > 0 {
+            placement.rows
+        } else {
+            ((placement.image_h as f32 / cell.h).ceil() as u32).max(1)
+        };
+        let box_w = grid_cols as f32 * cell.w;
+        let box_h = grid_rows as f32 * cell.h;
+        let (_, _, sw, sh) = placement.source;
+        if sw == 0 || sh == 0 {
+            continue;
+        }
+        // The image keeps its aspect ratio inside the declared grid, centred,
+        // which is what kitty's own renderer does.
+        let scale = (box_w / sw as f32).min(box_h / sh as f32);
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
+        let (w, h) = (sw as f32 * scale, sh as f32 * scale);
+        out.push(PlacementBox {
+            image_id: placement.image_id,
+            x: col as f32 * cell.w + (box_w - w) / 2.0,
+            y: row as f32 * cell.h + (box_h - h) / 2.0,
+            w,
+            h,
+            source: placement.source,
+            z: placement.z,
+            layer: layer_of(placement.z),
+        });
+    }
+    out
+}
+
+/// The virtual placement a placeholder run names, if any.
+///
+/// The image id in a placeholder comes from the cell's foreground colour: a
+/// true-colour cell carries the id directly, a 256-colour one carries a palette
+/// index whose *resolved* colour is what the render state reports — so a
+/// palette entry with the same colour is tried against the stored ids too.
+fn match_placement(
+    run: &PlaceholderRun,
+    virtuals: &[VirtualPlacement],
+    palette: Option<&[RgbColor; 256]>,
+) -> Option<usize> {
+    let exact = run.image_id();
+    if let Some(i) = virtuals.iter().position(|v| v.image_id == exact) {
+        return Some(i);
+    }
+    if run.image_id_high.is_some() {
+        // A high byte was declared, so the id is the full 32 bits; a miss is
+        // another image, not a palette indirection.
+        return None;
+    }
+    if let Some(i) = virtuals.iter().position(|v| v.image_id == run.image_id_low) {
+        return Some(i);
+    }
+    let rgb = RgbColor {
+        r: (run.image_id_low >> 16) as u8,
+        g: (run.image_id_low >> 8) as u8,
+        b: run.image_id_low as u8,
+    };
+    let palette = palette?;
+    palette.iter().enumerate().find_map(|(index, entry)| {
+        (*entry == rgb)
+            .then(|| virtuals.iter().position(|v| v.image_id == index as u32))
+            .flatten()
+    })
+}
+
+/// Whether a byte stream contains the kitty graphics APC introducer `ESC _ G`.
+///
+/// The introducer can be split across two chunks of pty output, so the scanner
+/// carries the last two bytes of the previous chunk into the next one.
+#[derive(Default)]
+struct ApcScanner {
+    tail: [u8; 3],
+    len: usize,
+}
+
+impl ApcScanner {
+    /// Whether `data`, continuing where the previous chunk ended, contains
+    /// `ESC _ G`.
+    fn saw_graphics_apc(&mut self, data: &[u8]) -> bool {
+        let mut window = self.tail;
+        let mut len = self.len;
+        let mut found = false;
+        for &b in data {
+            window = [window[1], window[2], b];
+            len = (len + 1).min(3);
+            if len == 3 && window == [0x1b, b'_', b'G'] {
+                found = true;
+            }
+        }
+        self.tail = window;
+        self.len = len;
+        found
+    }
 }
 
 /// The kitty z-layer a placement's index falls in.
@@ -407,6 +842,16 @@ pub struct TermPane {
     pub cursor_style: Option<libghostty_vt::render::CursorVisualStyle>,
     /// Idle scrollback-compression bookkeeping; see [`TermPane::compress_idle_step`].
     compression: IdleCompression,
+    /// Whether any inbound chunk has carried a kitty graphics APC (`ESC _ G`).
+    ///
+    /// Placement geometry costs an iterator over the terminal's image storage
+    /// per paint, and a terminal that has never used graphics has nothing to
+    /// iterate; this gates that work off. It never clears: an image that is
+    /// deleted leaves the flag set, so the cost falls back to the pre-gate one,
+    /// never to a missed placement.
+    pub saw_kitty_graphics: bool,
+    /// Carries the bytes between chunks for [`Self::saw_kitty_graphics`].
+    apc_scan: ApcScanner,
 }
 
 /// How long a terminal must sit unchanged before its scrollback is compressed.
@@ -631,6 +1076,8 @@ impl TermPane {
             log,
             cursor_style: None,
             compression: IdleCompression::new(),
+            saw_kitty_graphics: false,
+            apc_scan: ApcScanner::default(),
         })
         .map(|mut pane| {
             if spawn {
@@ -891,6 +1338,9 @@ impl TermPane {
     pub fn scan_queries(&mut self, data: &[u8]) {
         let replies = self.font_query.feed(data, &self.font_family);
         self.response.extend_from_slice(&replies);
+        if !self.saw_kitty_graphics && self.apc_scan.saw_graphics_apc(data) {
+            self.saw_kitty_graphics = true;
+        }
     }
 
     pub fn flush_response(&mut self) {
@@ -2370,5 +2820,184 @@ mod tests {
             .expect("a bare URL stays clickable");
         assert_eq!(target, "https://example.com/plain");
         assert_eq!((start, end), (4, 29));
+    }
+
+    /// A pane that never used kitty graphics must not walk the image storage.
+    ///
+    /// The gate is the `ESC _ G` introducer, and it has to survive the sequence
+    /// arriving split across two pty chunks — the pty reader hands over
+    /// arbitrary boundaries.
+    #[test]
+    fn a_pane_without_graphics_does_no_placement_work() {
+        let cell = CellDims {
+            w: 8.0,
+            h: 16.0,
+            baseline: 12.0,
+        };
+        let mut pane = TermPane::new(80, 24, cell, None, &[], None, 100, 0, false, None)
+            .expect("a term pane without a child");
+
+        let boxes = pane_placement_boxes(&pane, cell);
+        assert!(boxes.is_empty(), "no images, no placement boxes");
+        assert_eq!(
+            boxes.capacity(),
+            0,
+            "the empty answer must not allocate a Vec"
+        );
+
+        // Text alone never sets the gate.
+        pane.term.vt_write(b"plain text, no images\r\n");
+        pane.scan_queries(b"plain text, no images\r\n");
+        assert!(!pane.saw_kitty_graphics, "text is not a graphics APC");
+        assert_eq!(pane_placement_boxes(&pane, cell).capacity(), 0);
+
+        // The introducer, split so that `ESC` ends the first chunk.
+        pane.scan_queries(b"\x1b");
+        assert!(!pane.saw_kitty_graphics, "half an introducer is not one");
+        pane.scan_queries(b"_Gi=1,a=p;\x1b\\");
+        assert!(
+            pane.saw_kitty_graphics,
+            "an introducer split across chunks must still open the gate"
+        );
+    }
+
+    /// The APC that creates a *virtual* (unicode-placeholder) placement: a 2×2
+    /// raw-RGB image declared over a 2-column, 1-row cell grid. Raw pixels need
+    /// no PNG decoder, so this works on any test thread.
+    fn kitty_virtual_apc(image_id: u32) -> Vec<u8> {
+        let rgb = base64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        format!("\x1b_Ga=T,f=24,s=2,v=2,i={image_id},U=1,c=2,r=1;{rgb}\x1b\\").into_bytes()
+    }
+
+    /// One placeholder cell: the codepoint, the row and column diacritics, and
+    /// the optional high image-id byte diacritic.
+    fn placeholder(row: usize, col: usize, high: Option<usize>) -> String {
+        let mut s = String::from(KITTY_PLACEHOLDER);
+        s.push(PLACEHOLDER_DIACRITICS[row]);
+        s.push(PLACEHOLDER_DIACRITICS[col]);
+        if let Some(h) = high {
+            s.push(PLACEHOLDER_DIACRITICS[h]);
+        }
+        s
+    }
+
+    /// A terminal holding `image_id` as a virtual placement, with `text` printed
+    /// after the cursor is moved to `row`/`col` (0-based) in `fg`.
+    fn term_with_virtual_placement(
+        image_id: u32,
+        row: u16,
+        col: u16,
+        fg: &str,
+        text: &str,
+        cell: CellDims,
+    ) -> Terminal<'static, 'static> {
+        let mut term =
+            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024).unwrap();
+        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
+        term.vt_write(&kitty_virtual_apc(image_id));
+        let seq = format!("\x1b[{};{}H{fg}{text}\x1b[39m", row + 1, col + 1);
+        term.vt_write(seq.as_bytes());
+        term
+    }
+
+    /// RED-first: `virtual_placement_boxes` did not exist when this test was
+    /// written. A TUI places an image by printing U+10EEEE cells; the box must
+    /// land on those cells, at the grid the placement declared.
+    #[test]
+    fn a_placeholder_run_becomes_a_placement_box() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+        // Image id 42 as a true-colour foreground: 0x00002a.
+        let text = format!("{}{}", placeholder(0, 0, None), placeholder(0, 1, None));
+        let term = term_with_virtual_placement(42, 3, 5, "\x1b[38;2;0;0;42m", &text, cell);
+
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+
+        let runs = placeholder_runs(&snapshot);
+        assert_eq!(runs.len(), 1, "one row of placeholders is one run: {runs:?}");
+        assert_eq!(
+            (runs[0].screen_row, runs[0].screen_col, runs[0].width),
+            (3, 5, 2),
+            "the run starts on the cell it was printed at and spans both cells"
+        );
+        assert_eq!(runs[0].image_id(), 42, "the image id comes from the colour");
+
+        let boxes = virtual_placement_boxes(&term, &snapshot, cell);
+        assert_eq!(boxes.len(), 1, "one virtual placement is one box: {boxes:?}");
+        let b = &boxes[0];
+        assert_eq!(b.image_id, 42);
+        assert_eq!(
+            (b.x, b.y),
+            (50.0, 81.0),
+            "the box starts on the first placeholder cell, the image centred in the cell grid"
+        );
+        assert_eq!(
+            (b.w, b.h),
+            (20.0, 20.0),
+            "a 2×2 image in a 2×1 cell grid keeps its aspect ratio: 20×20 px, \
+             centred in the 20×26 box"
+        );
+        assert_eq!(b.source, (0, 0, 2, 2), "the whole image is the source");
+        assert_eq!(b.layer, layer_of(0), "z=0 sits above the text");
+    }
+
+    /// A high byte in the third diacritic makes the id the full 32 bits, which
+    /// is how clients with small ids avoid collisions.
+    #[test]
+    fn a_placeholder_high_byte_completes_the_image_id() {
+        let cell = CellDims {
+            w: 8.0,
+            h: 16.0,
+            baseline: 12.0,
+        };
+        let id = 42 + (2 << 24);
+        let text = placeholder(0, 0, Some(2));
+        let term = term_with_virtual_placement(id, 0, 0, "\x1b[38;2;0;0;42m", &text, cell);
+
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        let boxes = virtual_placement_boxes(&term, &snapshot, cell);
+        assert_eq!(boxes.len(), 1, "{boxes:?}");
+        assert_eq!(boxes[0].image_id, id, "the high diacritic names the id");
+    }
+
+    /// A placeholder that names no stored placement, and one carrying
+    /// nonsense diacritics, both paint nothing — and must not panic.
+    #[test]
+    fn an_unmatched_or_malformed_placeholder_paints_nothing() {
+        let cell = CellDims {
+            w: 8.0,
+            h: 16.0,
+            baseline: 12.0,
+        };
+
+        // No placement for id 99: the cell is still suppressed from text, but
+        // no box is invented.
+        let text = placeholder(0, 0, None);
+        let term = term_with_virtual_placement(7, 0, 0, "\x1b[38;2;0;0;99m", &text, cell);
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        assert!(
+            virtual_placement_boxes(&term, &snapshot, cell).is_empty(),
+            "a placeholder for an unknown image must paint nothing"
+        );
+
+        // Malformed: a placeholder followed by an ordinary combining mark. The
+        // unknown mark is treated as absent, so the placement survives.
+        let text = format!("{}\u{0301}", placeholder(0, 0, None));
+        let term = term_with_virtual_placement(42, 0, 0, "\x1b[38;2;0;0;42m", &text, cell);
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        let boxes = virtual_placement_boxes(&term, &snapshot, cell);
+        assert_eq!(
+            boxes.len(),
+            1,
+            "an unparseable trailing mark must not lose the placement: {boxes:?}"
+        );
     }
 }

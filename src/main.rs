@@ -61,6 +61,8 @@ pub enum Message {
     },
     /// Carries the new window size; every pane's grid follows from it.
     Resized(Size),
+    /// The window's device-pixel ratio, from the compositor.
+    Scaled(f32),
     /// Advances the wave and expires the toast; subscribed only while something
     /// is actually animating.
     Tick,
@@ -161,7 +163,11 @@ impl App {
             state.current().name,
             state.current().panes.iter().filter(|p| p.is_some()).count()
         );
-        (Self { state }, Task::none())
+        let scale = iced::window::latest()
+            .and_then(|id| iced::window::scale_factor(id))
+            .map(Message::Scaled);
+
+        (Self { state }, scale)
     }
 
     fn title(&self) -> String {
@@ -270,6 +276,7 @@ impl App {
                 }
             }
             Message::Resized(size) => self.state.set_window(size),
+            Message::Scaled(scale) => self.state.set_scale(scale),
             Message::Tick => {
                 self.open_visualizer_once();
                 self.self_test_drag();
@@ -612,6 +619,7 @@ impl App {
             cell: self.state.cell,
             font_px: self.state.config.font_size,
             padding: self.state.config.padding,
+            scale: self.state.scale,
             tracking,
             theme,
         })
@@ -716,6 +724,10 @@ impl App {
         let mut subs = vec![
             iced::event::listen_with(key_listener),
             iced::window::resize_events().map(|(_id, size)| Message::Resized(size)),
+            iced::window::events().filter_map(|(_id, event)| match event {
+                iced::window::Event::Rescaled(scale) => Some(Message::Scaled(scale)),
+                _ => None,
+            }),
             iced::window::close_requests().map(Message::CloseRequested),
             Subscription::run_with(autosave::Autosave, autosave::stream),
         ];
@@ -824,8 +836,12 @@ fn main() -> iced::Result {
         app = app.font(custom_bytes);
     }
     app = app.default_font(ui_fonts::primary());
-    for (_family, bytes) in ui_fonts::fallback_bytes(12) {
-        app = app.font(bytes);
+    let fallbacks = ui_fonts::fallback_bytes(12);
+    for (_, bytes) in &fallbacks {
+        app = app.font(bytes.clone());
     }
+    // Registered with iced *and* kept parsed, so the painter can ask which face
+    // has a codepoint the primary lacks.
+    ui_fonts::register_fallbacks(fallbacks);
     app.run()
 }

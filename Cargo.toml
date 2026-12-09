@@ -20,7 +20,9 @@ libghostty-vt = { version = "0.2.2", features = ["png"] }
 # `image-without-codecs` is what makes `canvas::Frame::draw_image` available for
 # kitty placements; the `image` crate it pulls in is already resolved for
 # `arboard`, so this adds no dependency, only the feature.
-iced = { version = "0.14", features = ["canvas", "image-without-codecs"] }
+# `advanced` exposes `iced::advanced`, which the pane-frame painter needs to be
+# generic over the geometry renderer so it can be rasterised headlessly.
+iced = { version = "0.14", features = ["canvas", "image-without-codecs", "advanced"] }
 # PTY handling (forkpty, winsize) — pty module lives under the "term" feature
 nix = { version = "0.31.2", features = ["term", "fs", "signal", "process", "user", "ioctl", "poll"] }
 # font glyph coverage checks for the fallback chain
@@ -36,8 +38,14 @@ ureq = "2.10"
 # Native cross-platform clipboard (Wayland + X11 in-process)
 arboard = { version = "3", features = ["wayland-data-control"] }
 
+[dev-dependencies]
+# The pane-frame render tests rasterise the real canvas primitives headlessly,
+# at the laptop's fractional scale. Both crates are already in Cargo.lock as
+# iced's own dependencies, so this adds no new code to the build.
+iced_tiny_skia = "0.14"
+tiny-skia = "0.11"
+
 [profile.dev]
 opt-level = 1
-
 [profile.release]
 lto = true
