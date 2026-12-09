@@ -619,6 +619,7 @@ impl App {
             cell: self.state.cell,
             font_px: self.state.config.font_size,
             padding: self.state.config.padding,
+            scale: self.state.scale,
             tracking,
             theme,
         })
