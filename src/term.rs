@@ -559,11 +559,11 @@ impl VirtualPlacementCache {
     /// `rows` is the pane's reusable row iterator: the cache runs a single
     /// dirty-flag pass over it and leaves nothing behind, so the caller may
     /// re-point it at the same snapshot afterwards.
-    pub fn update(
+    pub fn update<'a>(
         &mut self,
-        term: &Terminal<'_, '_>,
-        snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
-        rows: &mut RowIterator<'_>,
+        term: &Terminal<'a, '_>,
+        snapshot: &libghostty_vt::render::Snapshot<'a, '_>,
+        rows: &mut RowIterator<'a>,
         cell: CellDims,
     ) -> &[PlacementBox] {
         if cell.w <= 0.0 || cell.h <= 0.0 {
@@ -619,21 +619,17 @@ impl VirtualPlacementCache {
     /// A dirty row matters if it held a run last time, or if it now carries the
     /// placeholder flag — the only way a row gains one is by being written. Rows
     /// without the flag are skipped without touching their cells.
-    fn touches_placeholder_rows(
+    fn touches_placeholder_rows<'a>(
         &self,
-        snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
-        rows: &mut RowIterator<'_>,
+        snapshot: &libghostty_vt::render::Snapshot<'a, '_>,
+        rows: &mut RowIterator<'a>,
     ) -> bool {
         let Ok(mut it) = rows.update(snapshot) else {
             return true;
         };
         let mut idx: u16 = 0;
         while let Some(row) = it.next() {
-            let dirty = row
-                .raw_row()
-                .ok()
-                .and_then(|r| r.is_dirty().ok())
-                .unwrap_or(true);
+            let dirty = row.dirty().unwrap_or(true);
             if dirty {
                 if self.rows.binary_search(&idx).is_ok() {
                     return true;
@@ -3434,8 +3430,8 @@ mod tests {
         assert_eq!(added.len(), 1, "an added image paints one box: {added:?}");
         assert_eq!(
             (added[0].x, added[0].y),
-            (50.0, 3.0 * cell.h),
-            "the box sits on the placeholder cells"
+            (50.0, 3.0 * cell.h + 3.0),
+            "the box sits on the placeholder cells, the 2x2 image centred in the cell row"
         );
         consume_dirty(&snapshot);
         let after_add = cache.stats();
@@ -3462,10 +3458,14 @@ mod tests {
         term.vt_write(format!("\x1b[9;6H\x1b[38;2;0;0;42m{text}").as_bytes());
         let snapshot = state.update(&term).unwrap();
         let moved = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
-        assert_eq!(moved.len(), 1, "the moved placement still paints: {moved:?}");
+        assert_eq!(
+            moved.len(),
+            1,
+            "the moved placement still paints: {moved:?}"
+        );
         assert_eq!(
             moved[0].y,
-            8.0 * cell.h,
+            8.0 * cell.h + 3.0,
             "the box followed the placeholder cells"
         );
         assert_eq!(
@@ -3479,7 +3479,10 @@ mod tests {
         term.vt_write(b"\x1b_Ga=d,d=I,i=42;\x1b\\");
         let snapshot = state.update(&term).unwrap();
         let deleted: Vec<PlacementBox> = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
-        assert!(deleted.is_empty(), "a deleted image paints nothing: {deleted:?}");
+        assert!(
+            deleted.is_empty(),
+            "a deleted image paints nothing: {deleted:?}"
+        );
         assert!(
             cache.stats().descriptor_reads > after_add.descriptor_reads,
             "a delete re-reads the store"

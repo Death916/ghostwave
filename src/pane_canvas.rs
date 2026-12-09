@@ -408,11 +408,8 @@ impl RowPaintCache {
 ///
 /// An unreadable flag is treated as dirty: painting a row that did not change
 /// is a wasted frame, painting a stale one is a wrong screen.
-fn row_is_dirty(row: libghostty_vt::render::RowIteration<'_, '_>) -> bool {
-    row.raw_row()
-        .ok()
-        .and_then(|r| r.is_dirty().ok())
-        .unwrap_or(true)
+fn row_is_dirty(row: &libghostty_vt::render::RowIteration<'_, '_>) -> bool {
+    row.dirty().unwrap_or(true)
 }
 
 /// A fingerprint of the state that decides which cells are highlighted.
@@ -763,8 +760,14 @@ where
         runs.flush(&mut ops, font);
         rects.clear();
         fill_rects(&fills, ox, cw, &mut rects);
+        // `rects` are x-relative to the text origin; the ops below are canvas
+        // coordinates, which the shift at the end of the row normalises.
         for &(x, w, color) in &rects {
-            ops.push(RowOp::Fill { x, w, color });
+            ops.push(RowOp::Fill {
+                x: ox + x,
+                w,
+                color,
+            });
         }
         for (r, color) in &rules {
             ops.push(RowOp::Rule {
@@ -1109,7 +1112,6 @@ fn push_text(
         shaping,
     });
 }
-
 
 /// Perceived-luminance gap between two colours, in `0.0..=1.0`.
 fn luma_gap(a: Color, b: Color) -> f32 {
@@ -1882,6 +1884,7 @@ mod tests {
             crate::ui_fonts::primary(),
             &theme,
             batch,
+            true,
         );
         renderer.draw_geometry(frame.into_geometry());
 
@@ -2032,7 +2035,10 @@ mod tests {
         pane.ingest(b"alpha beta gamma\r\ndelta epsilon\r\nzeta");
 
         let (_, first) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
-        assert!(first.rows_decoded >= 3, "the first frame decodes: {first:?}");
+        assert!(
+            first.rows_decoded >= 3,
+            "the first frame decodes: {first:?}"
+        );
         assert_eq!(first.rows_reused, 0, "nothing to reuse on a first frame");
 
         let (_, second) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
@@ -2115,7 +2121,10 @@ mod tests {
             second.descriptor_reads, first.descriptor_reads,
             "an unchanged frame must not walk the image store"
         );
-        assert_eq!(second.rebuilt, first.rebuilt, "an unchanged frame reuses boxes");
+        assert_eq!(
+            second.rebuilt, first.rebuilt,
+            "an unchanged frame reuses boxes"
+        );
         assert_eq!(second.reused, first.reused + 1);
 
         // Text output on rows without a placeholder moves nothing.
@@ -2125,6 +2134,66 @@ mod tests {
             pane.scratch.placements.stats().descriptor_reads,
             first.descriptor_reads,
             "text output must not re-read the image store"
+        );
+    }
+
+    /// The image pass on its own: how often a frame walks the image storage.
+    ///
+    /// The old path ran the placement iterator and decoded every placeholder
+    /// row on every frame; the cache is keyed on the storage generation, so a
+    /// pane that repaints without a new image pays nothing.
+    #[test]
+    fn placement_geometry_is_not_rebuilt_per_frame() {
+        const FRAMES: u64 = 50;
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let mut pane = pane_with_image(cell, 18);
+        let term = &pane.term.term;
+
+        let mut render = libghostty_vt::render::RenderState::new().expect("render state");
+        let snapshot = render.update(term).expect("snapshot");
+
+        // The old path: a storage walk and a placeholder decode per frame.
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            let boxes = ghostwave::term::virtual_placement_boxes(term, &snapshot, cell);
+            assert_eq!(boxes.len(), 1, "the image is on screen");
+        }
+        let uncached = start.elapsed();
+
+        // The cache on the same snapshot with the frame's dirty flags consumed:
+        // a pane repainting with no new output.
+        let mut rows = libghostty_vt::render::RowIterator::new().expect("row iterator");
+        let mut cache = ghostwave::term::VirtualPlacementCache::default();
+        {
+            let mut it = rows.update(&snapshot).expect("rows");
+            while let Some(row) = it.next() {
+                let _ = row.set_dirty(false);
+            }
+        }
+        let _ = snapshot.set_dirty(libghostty_vt::render::Dirty::Clean);
+        let start = std::time::Instant::now();
+        for _ in 0..FRAMES {
+            assert_eq!(cache.update(term, &snapshot, &mut rows, cell).len(), 1);
+        }
+        let cached = start.elapsed();
+        let stats = cache.stats();
+        println!(
+            "PLACEMENT-WORK frames={FRAMES} uncached={uncached:?} cached={cached:?} \
+             storage_walks={} rebuilt={} reused={}",
+            stats.descriptor_reads, stats.rebuilt, stats.reused
+        );
+        assert_eq!(
+            stats.descriptor_reads, 1,
+            "only the first frame walks the image store"
+        );
+        assert_eq!(
+            stats.reused,
+            FRAMES - 1,
+            "every frame after the first reuses the boxes"
         );
     }
 
