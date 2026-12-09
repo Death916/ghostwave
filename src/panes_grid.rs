@@ -671,13 +671,10 @@ fn grid_style(theme: &GhostTheme) -> pane_grid::Style {
     }
 }
 
-/// One pane's terminal, painted at the canvas's own bounds: the pane-grid layer's
-/// equivalent of the canvas layer's per-pane region.
+/// One pane's terminal, painted at the canvas's own bounds.
 ///
-/// The program is generic over the geometry renderer so a headless test can draw
-/// it through the real widget path — with iced's own layout, translation and
-/// clip — and not only through a frame it built itself.
-///
+/// Generic over the geometry renderer so a headless test can draw it through
+/// iced's own widget path, layout, translation and clip.
 /// Mouse events are forwarded into the pane in its own coordinates, exactly as
 /// the canvas layer forwards them. `bounds` is the canvas's own rect in window
 /// coordinates, so the pane-local position is the cursor offset into it.
@@ -1641,14 +1638,10 @@ mod tests {
     }
 }
 
-/// Renders a pane through the app's own widget path and reads the pixels back.
+/// Pixels of a pane drawn through the app's own widget path at `scale`.
 ///
-/// The seam test and the row-fill test both paint into a frame they created
-/// themselves and clip it with a rectangle they chose, at scale 1.0 — which is
-/// why they cannot see a fill that the widget's own bounds, translation or
-/// fractional scale drops. This probe builds the canvas the grid builds, puts it
-/// in the padded container the grid puts it in, and lets iced lay it out, draw
-/// it and clip it at a chosen window scale.
+/// Builds the canvas the grid builds, in the padded container the grid puts it
+/// in, and lets iced lay out, draw and clip it — no hand-made frame.
 #[cfg(test)]
 mod pixel_probe {
     use super::*;
@@ -1779,10 +1772,7 @@ mod pixel_probe {
         pixmap
     }
 
-    /// One pixel, in RGB, out of the software surface iced just drew.
-    ///
-    /// `iced_tiny_skia` writes B, G, R, A (it targets softbuffer's byte order),
-    /// so the channels come back reversed from tiny-skia's own naming.
+    /// One pixel in RGB; `iced_tiny_skia` writes B, G, R, A (softbuffer order).
     fn rgb_at(pixmap: &tiny_skia::Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
         let i = ((y * pixmap.width() + x) * 4) as usize;
         let data = pixmap.data();
@@ -1814,10 +1804,9 @@ mod pixel_probe {
         }
     }
 
-    /// How much of `area` is painted with anything but `bg`, as a fraction.
+    /// The fraction of `area` painted with anything but `bg`.
     ///
-    /// Glyph ink covers well under half of a cell, so a cell above half is a
-    /// cell something *filled* — a background, a band or a cursor.
+    /// Glyph ink covers well under half a cell, so above half is a fill.
     fn filled_fraction(pixmap: &tiny_skia::Pixmap, bg: (u8, u8, u8), area: Rectangle) -> f32 {
         let (mut filled, mut total) = (0usize, 0usize);
         let x0 = area.x.round().max(0.0) as u32;
@@ -1862,12 +1851,9 @@ mod pixel_probe {
         )
     }
 
-    /// The cursor is a filled cell too, so at the window's real ratio it has to
-    /// land like any other fill.
+    /// A block cursor fills its whole cell, so at the real ratio it must land.
     ///
-    /// A block cursor fills its whole cell; glyph ink does not come close. So a
-    /// cursor cell above half painted is a cursor cell, and one at background is
-    /// the cursor that vanished.
+    /// Glyph ink is far short of half a cell: above half is the cursor.
     #[test]
     fn the_cursor_is_painted_at_any_ratio() {
         use libghostty_vt::render::RenderState;
@@ -2011,13 +1997,8 @@ mod pixel_probe {
         }
     }
 
-    /// A cell with an explicit background must be that colour on screen.
-    ///
-    /// This is the cell-background half of the "nothing painted with
-    /// `fill_rectangle` reaches the screen" regression: the painter fills the
-    /// cell, and at the window's real ratio the fill has to land where the cell
-    /// is. The colour is asked for with an SGR truecolour sequence, so it is the
-    /// terminal's background for those cells and not the theme's.
+    /// A cell whose SGR truecolour background is set must be that colour, in
+    /// that cell, at every ratio.
     #[test]
     fn a_cell_background_reaches_the_window_at_any_ratio() {
         let want = (255u8, 0x40, 0x00);
