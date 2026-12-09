@@ -4,7 +4,6 @@
 
 use ghostwave::term::{CellDims, PlacementBox, ReconnectState, pane_placement_boxes};
 use ghostwave::theme::Theme as GhostTheme;
-use iced::advanced::graphics::geometry::Renderer as GeometryRenderer;
 use iced::widget::canvas::{Frame, Text as CanvasText};
 use iced::widget::text;
 use iced::{Color, Font, Pixels, Point, Rectangle, Size, alignment, mouse};
@@ -104,7 +103,13 @@ pub fn cell_label(
     replace: bool,
 ) -> String {
     let guard = pane.lock().unwrap();
-    let label = format_pane_label(&guard.term.name, index, guard.cached_title(), stack, replace);
+    let label = format_pane_label(
+        &guard.term.name,
+        index,
+        guard.cached_title(),
+        stack,
+        replace,
+    );
     match remote_status(&guard) {
         Some(status) => format!("{label} — {status}"),
         None => label,
@@ -191,8 +196,9 @@ fn paint_placement_layer<R>(
     boxes: &[PlacementBox],
     body: PaneBody,
     layer: graphics::Layer,
-) where
-    R: GeometryRenderer,
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
 {
     let clip = body.clip();
     let origin = (body.bounds.x, body.bounds.y);
@@ -207,6 +213,27 @@ fn paint_placement_layer<R>(
     });
 }
 
+/// The rectangle a cursor of `style` covers in the cell at `origin`.
+///
+/// `origin` is the cell's top-left corner and `cell` its pitch, both in
+/// canvas-local px. A bar is an eighth of the cell wide (at least one pixel, so
+/// it survives a small font), an underline one pixel tall on the cell's last
+/// row, and every other style — block, hollow, … — the whole cell box.
+pub(crate) fn cursor_geometry(
+    origin: Point,
+    cell: Size,
+    style: CursorVisualStyle,
+) -> (Point, Size) {
+    match style {
+        CursorVisualStyle::Bar => (origin, Size::new((cell.width / 8.0).max(1.0), cell.height)),
+        CursorVisualStyle::Underline => (
+            Point::new(origin.x, origin.y + cell.height - 1.0),
+            Size::new(cell.width, 1.0),
+        ),
+        _ => (origin, cell),
+    }
+}
+
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
 pub(crate) fn paint_pane<R>(
     frame: &mut Frame<R>,
@@ -218,13 +245,12 @@ pub(crate) fn paint_pane<R>(
     font: Font,
     theme: &GhostTheme,
 ) where
-    R: GeometryRenderer,
+    R: iced::advanced::graphics::geometry::Renderer,
 {
     let pane_id = pane.id;
     let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
-    let Pane {
-        term, scratch, ..
-    } = pane;
+    let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
+    let Pane { term, scratch, .. } = pane;
     let mut selected_cells = 0usize;
     let crate::pane::RenderScratch {
         render_state,
@@ -249,6 +275,15 @@ pub(crate) fn paint_pane<R>(
 
     let default_bg = rgb(theme.bg);
     let default_fg = to_color(colors.foreground);
+    let cursor_color = colors.cursor.map(to_color).unwrap_or(default_fg);
+    let cursor_style = snapshot
+        .cursor_visual_style()
+        .unwrap_or(CursorVisualStyle::Block);
+    // Read once, so the debug line, the cell loop and the rect drawn at the end
+    // all speak about the same cursor.
+    let cursor_visible = snapshot.cursor_visible().unwrap_or(false);
+    let cursor_viewport = snapshot.cursor_viewport().ok().flatten();
+    let mut cursor_cell_fill: Option<Color> = None;
     frame.fill_rectangle(
         Point::new(rect.x, rect.y),
         Size::new(rect.width, rect.height),
@@ -263,12 +298,13 @@ pub(crate) fn paint_pane<R>(
     let mut boxes = pane_placement_boxes(term, cell);
     if term.saw_kitty_graphics {
         boxes.extend(ghostwave::term::virtual_placement_boxes(
-            &term.term,
-            &snapshot,
-            cell,
+            &term.term, &snapshot, cell,
         ));
     }
-    let body = PaneBody { bounds: rect, padding };
+    let body = PaneBody {
+        bounds: rect,
+        padding,
+    };
     for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
         paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
     }
@@ -372,6 +408,12 @@ pub(crate) fn paint_pane<R>(
             };
             fills.push(fill);
 
+            if debug_cursor
+                && cursor_viewport.is_some_and(|vp| vp.y as u32 == row_idx && vp.x == col_idx)
+            {
+                cursor_cell_fill = Some(fill.unwrap_or(default_bg));
+            }
+
             if underline {
                 let thickness = 1.0;
                 rules.push((
@@ -433,22 +475,30 @@ pub(crate) fn paint_pane<R>(
         row_idx += 1;
     }
 
-    if snapshot.cursor_visible().unwrap_or(false)
-        && let Ok(Some(vp)) = snapshot.cursor_viewport()
-    {
-        let cx = ox + vp.x as f32 * cw;
-        let cy = oy + vp.y as f32 * ch;
-        let cursor_color = colors.cursor.map(to_color).unwrap_or(default_fg);
-        let style = snapshot
-            .cursor_visual_style()
-            .unwrap_or(CursorVisualStyle::Block);
-
-        let (at, extent) = match style {
-            CursorVisualStyle::Bar => (Point::new(cx, cy), Size::new((cw / 8.0).max(1.0), ch)),
-            CursorVisualStyle::Underline => (Point::new(cx, cy + ch - 1.0), Size::new(cw, 1.0)),
-            _ => (Point::new(cx, cy), Size::new(cw, ch)),
-        };
+    if cursor_visible && let Some(vp) = cursor_viewport {
+        let cell_origin = Point::new(ox + vp.x as f32 * cw, oy + vp.y as f32 * ch);
+        let (at, extent) = cursor_geometry(cell_origin, Size::new(cw, ch), cursor_style);
         frame.fill_rectangle(at, extent, cursor_color);
+
+        if debug_cursor {
+            eprintln!(
+                "[cursor] pane={pane_id:?} visible={cursor_visible} blinking={:?} viewport=({},{} wide_tail={}) style={cursor_style:?} color={:?} cell_bg={:?} at=({:.2},{:.2}) extent=({:.2}x{:.2}) cell=({cw}x{ch})",
+                snapshot.cursor_blinking().ok(),
+                vp.x,
+                vp.y,
+                vp.at_wide_tail,
+                cursor_color,
+                cursor_cell_fill,
+                at.x,
+                at.y,
+                extent.width,
+                extent.height,
+            );
+        }
+    } else if debug_cursor {
+        eprintln!(
+            "[cursor] pane={pane_id:?} NOT DRAWN visible={cursor_visible} viewport={cursor_viewport:?} style={cursor_style:?} color={cursor_color:?}"
+        );
     }
 
     // Placements in the top layer belong over the cells; see the note on the
@@ -532,8 +582,9 @@ fn draw_glyph<R>(
     color: Color,
     font_px: f32,
     font: Font,
-) where
-    R: GeometryRenderer,
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
 {
     let mut buf = [0u8; 4];
     let s = glyph.encode_utf8(&mut buf);
@@ -548,8 +599,9 @@ fn draw_str<R>(
     color: Color,
     font_px: f32,
     font: Font,
-) where
-    R: GeometryRenderer,
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
 {
     if text.is_empty() {
         return;
@@ -695,10 +747,8 @@ mod tests {
         let ink = Color::from_rgb(0.2, 0.6, 0.9);
 
         let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
-        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(
-            &renderer,
-            Size::new(pw as f32, ph as f32),
-        );
+        let mut frame =
+            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
         frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
         let fills: Vec<Option<Color>> = vec![Some(ink); cols];
         for row in 0..rows {
@@ -709,10 +759,8 @@ mod tests {
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
             let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
-            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
-                Size::new(pw, ph),
-                1.0,
-            );
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), 1.0);
             renderer.draw(
                 &mut pixmap.as_mut(),
                 &mut mask,
@@ -746,6 +794,415 @@ mod tests {
         );
     }
 
+    /// A pane with no child process: an empty terminal a test can feed bytes to.
+    ///
+    /// The panes are built by hand rather than through `pane::into_pane`, which
+    /// forks a pty; a childless terminal needs none of that.
+    fn headless_pane(cols: u16, rows: u16, cell: CellDims) -> Pane {
+        let term =
+            ghostwave::term::TermPane::new(cols, rows, cell, None, &[], None, 1000, 0, false, None)
+                .expect("headless pane");
+        let mut pane = Pane {
+            id: crate::pane::PaneId(9001),
+            term,
+            scratch: crate::pane::RenderScratch::new().expect("render scratch"),
+            dirty: true,
+            last_bounds: None,
+            rx: crate::pty_bridge::idle(crate::pane::PaneId(9001)),
+            cached_title: String::new(),
+        };
+        pane.apply_theme(&ghostwave::theme::by_name("tokyonight"));
+        pane
+    }
+
+    /// The pane's rect inset by the padding the frame reserves, in canvas-local px.
+    const PADDING: f32 = 6.0;
+    const FONT_PX: f32 = 12.0;
+
+    /// A pane painted into an `iced_tiny_skia` frame and rasterised at `scale`.
+    struct Raster {
+        data: Vec<u8>,
+        w: u32,
+        h: u32,
+    }
+
+    impl Raster {
+        /// The pixel at (x, y) as RGB. `iced_tiny_skia` hands tiny-skia B, G, R
+        /// (softbuffer's byte order), so the first channel is blue.
+        fn at(&self, x: u32, y: u32) -> (u8, u8, u8) {
+            let i = ((y * self.w + x) * 4) as usize;
+            (self.data[i + 2], self.data[i + 1], self.data[i])
+        }
+
+        /// How much of `ink` covers the pixel at (x, y), `0.0..=1.0`.
+        ///
+        /// A pixel is a blend of the background and the ink, so the coverage is
+        /// the position along that segment; the mean over the channels the two
+        /// colours actually differ in is robust to antialiasing.
+        fn coverage(&self, x: u32, y: u32, bg: (u8, u8, u8), ink: (u8, u8, u8)) -> f32 {
+            let px = self.at(x, y);
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for (p, b, f) in [
+                (px.0, bg.0, ink.0),
+                (px.1, bg.1, ink.1),
+                (px.2, bg.2, ink.2),
+            ] {
+                let d = f as f32 - b as f32;
+                if d.abs() < 8.0 {
+                    continue;
+                }
+                sum += ((p as f32 - b as f32) / d).clamp(0.0, 1.0);
+                n += 1.0;
+            }
+            if n == 0.0 { 0.0 } else { sum / n }
+        }
+    }
+
+    fn rasterise(pane: &mut Pane, size: Size, cell: CellDims, scale: f32) -> Raster {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let font = crate::ui_fonts::primary();
+        let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
+        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
+        paint_pane(
+            &mut frame,
+            pane,
+            Rectangle::with_size(size),
+            cell,
+            PADDING,
+            FONT_PX,
+            font,
+            &theme,
+        );
+        renderer.draw_geometry(frame.into_geometry());
+
+        let w = (size.width * scale).round() as u32;
+        let h = (size.height * scale).round() as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(w, h).expect("mask");
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), scale);
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(size)],
+                rgb(theme.bg),
+            );
+        }
+        Raster {
+            data: pixmap.data().to_vec(),
+            w,
+            h,
+        }
+    }
+
+    /// The cursor the render state reports, after an update.
+    fn reported_cursor(pane: &mut Pane) -> Option<(u16, u16)> {
+        let snapshot = pane
+            .scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update");
+        snapshot
+            .cursor_visual_style()
+            .expect("cursor style is readable");
+        snapshot
+            .cursor_viewport()
+            .expect("cursor viewport is readable")
+            .map(|vp| (vp.x, vp.y))
+    }
+
+    /// A cursor of `style` puts ink inside its own cell, at 1.0 and at the
+    /// laptop's 1.25 device ratio.
+    ///
+    /// Rasterised through `iced_tiny_skia`, i.e. the renderer the app draws
+    /// with. The cell under the cursor holds a space, so the only ink in it is
+    /// the cursor's: a shape that never reaches the pixmap leaves the cell at
+    /// exactly the pane background, which is the bug this pins.
+    #[test]
+    fn the_cursor_is_painted_inside_its_cell() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let size = Size::new(240.0, 120.0);
+        let bg = rgb(theme.bg);
+        let bg_rgb = (
+            (bg.r * 255.0).round() as u8,
+            (bg.g * 255.0).round() as u8,
+            (bg.b * 255.0).round() as u8,
+        );
+        // The pane's default foreground, which is what an unthemed cursor uses.
+        let ink = rgb(theme.fg);
+        let ink_rgb = (
+            (ink.r * 255.0).round() as u8,
+            (ink.g * 255.0).round() as u8,
+            (ink.b * 255.0).round() as u8,
+        );
+
+        for (set_style, style) in [
+            ("\x1b[2 q", CursorVisualStyle::Block),
+            ("\x1b[6 q", CursorVisualStyle::Bar),
+            ("\x1b[4 q", CursorVisualStyle::Underline),
+        ] {
+            for scale in [1.0f32, 1.25] {
+                let mut pane = headless_pane(24, 6, cell);
+                pane.ingest(set_style.as_bytes());
+                // Two glyphs, so the cursor sits at column 2 — an empty cell.
+                pane.ingest(b"> ");
+
+                let raster = rasterise(&mut pane, size, cell, scale);
+                let (col, row) = reported_cursor(&mut pane)
+                    .unwrap_or_else(|| panic!("{style:?} at {scale}x reports no cursor"));
+
+                let x0 = (PADDING + col as f32 * cell.w) * scale;
+                let y0 = (PADDING + row as f32 * cell.h) * scale;
+                let x1 = x0 + cell.w * scale;
+                let y1 = y0 + cell.h * scale;
+
+                let mut inked = Vec::new();
+                for y in (y0.floor() as u32)..(y1.ceil() as u32).min(raster.h) {
+                    for x in (x0.floor() as u32)..(x1.ceil() as u32).min(raster.w) {
+                        if raster.coverage(x, y, bg_rgb, ink_rgb) >= 0.5 {
+                            inked.push((x, y));
+                        }
+                    }
+                }
+                assert!(
+                    !inked.is_empty(),
+                    "{style:?} at {scale}x left no cursor pixel in its cell ({x0:.1},{y0:.1} {:.1}x{:.1}); the cell is still pane background",
+                    cell.w * scale,
+                    cell.h * scale
+                );
+
+                // The shape, not just the presence: a bar hugs the cell's left
+                // edge, an underline its last row, a block covers its middle.
+                match style {
+                    CursorVisualStyle::Bar => {
+                        let right = inked.iter().map(|(x, _)| *x).max().unwrap();
+                        assert!(
+                            right as f32 <= x0 + (cell.w / 8.0).max(1.0) * scale + 1.0,
+                            "{style:?} at {scale}x reaches x={right}, past its eighth-wide bar"
+                        );
+                    }
+                    CursorVisualStyle::Underline => {
+                        let top = inked.iter().map(|(_, y)| *y).min().unwrap();
+                        assert!(
+                            top as f32 >= y1 - 2.0 * scale - 1.0,
+                            "{style:?} at {scale}x starts at y={top}, above its bottom row ({y1:.1})"
+                        );
+                    }
+                    _ => {
+                        let cx = ((x0 + x1) / 2.0).floor() as u32;
+                        let cy = ((y0 + y1) / 2.0).floor() as u32;
+                        assert!(
+                            raster.coverage(cx, cy, bg_rgb, ink_rgb) >= 0.5,
+                            "{style:?} at {scale}x leaves its cell's centre ({cx},{cy}) unpainted"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cursor survives a repaint that carries no new terminal output.
+    ///
+    /// `paint_pane` ends every frame with `set_dirty(Clean)`, and the app
+    /// repaints on ticks that produce no output — so the frame the owner sits
+    /// looking at is this one. If the render state dropped the cursor position
+    /// on a clean update, the second frame would lose the cursor's ink.
+    #[test]
+    fn the_cursor_survives_a_repaint_with_no_new_output() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let size = Size::new(240.0, 120.0);
+        let bg = rgb(theme.bg);
+        let ink = rgb(theme.fg);
+        let to_rgb = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        let (bg_rgb, ink_rgb) = (to_rgb(bg), to_rgb(ink));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"> ");
+
+        for frame_no in 1..=2 {
+            let raster = rasterise(&mut pane, size, cell, 1.0);
+            let (col, row) = reported_cursor(&mut pane).unwrap_or_else(|| {
+                panic!("frame {frame_no} reports no cursor after the previous frame ended clean")
+            });
+            let x0 = (PADDING + col as f32 * cell.w).floor() as u32;
+            let y0 = (PADDING + row as f32 * cell.h).floor() as u32;
+            let x1 = x0 + (cell.w) as u32;
+            let y1 = y0 + (cell.h) as u32;
+
+            let inked = (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|(x, y)| raster.coverage(*x, *y, bg_rgb, ink_rgb) >= 0.5)
+                .count();
+            assert!(
+                inked > 0,
+                "frame {frame_no} painted no cursor pixel in cell ({col},{row}) at 1.0x"
+            );
+        }
+    }
+
+    /// The cursor's ink reaches the window at the position the pane actually
+    /// sits, at 1.0 and 1.25.
+    ///
+    /// The canvas draws the pane translated to the widget's position and the
+    /// frame is composited through the renderer's layer stack; a shape that
+    /// survives the paint can still be lost in the compositing, which is the
+    /// failure this app has hit before with canvas rectangles.
+    #[test]
+    fn the_cursor_reaches_the_window_at_the_panes_own_offset() {
+        use iced::advanced::Renderer as _;
+
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let pane_size = Size::new(320.0, 180.0);
+        // A pane of a split: not at the window's origin, like the owner's.
+        let origin = Point::new(613.0, 44.0);
+        let window = Size::new(1600.0, 900.0);
+        let to_rgb = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        let (bg_rgb, ink_rgb) = (to_rgb(rgb(theme.bg)), to_rgb(rgb(theme.fg)));
+
+        for scale in [1.0f32, 1.25] {
+            let mut pane = headless_pane(32, 9, cell);
+            pane.ingest(b"> ");
+
+            let font = crate::ui_fonts::primary();
+            let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
+            {
+                use iced::advanced::graphics::geometry::Renderer as _;
+                renderer.reset(Rectangle::with_size(window));
+            }
+
+            let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, pane_size);
+            paint_pane(
+                &mut frame,
+                &mut pane,
+                Rectangle::with_size(pane_size),
+                cell,
+                PADDING,
+                FONT_PX,
+                font,
+                &theme,
+            );
+            renderer.start_transformation(iced::Transformation::translate(origin.x, origin.y));
+            renderer.draw_geometry(frame.into_geometry());
+            renderer.end_transformation();
+
+            let (col, row) = reported_cursor(&mut pane)
+                .unwrap_or_else(|| panic!("at {scale}x the pane reports no cursor"));
+            let x0 = (origin.x + PADDING + col as f32 * cell.w) * scale;
+            let y0 = (origin.y + PADDING + row as f32 * cell.h) * scale;
+
+            let w = (window.width * scale).round() as u32;
+            let h = (window.height * scale).round() as u32;
+            let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+            {
+                let mut mask = tiny_skia::Mask::new(w, h).expect("mask");
+                let viewport =
+                    iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), scale);
+                renderer.draw(
+                    &mut pixmap.as_mut(),
+                    &mut mask,
+                    &viewport,
+                    &[Rectangle::with_size(window)],
+                    rgb(theme.bg),
+                );
+            }
+            let raster = Raster {
+                data: pixmap.data().to_vec(),
+                w,
+                h,
+            };
+
+            let mut found = false;
+            for y in (y0.floor() as u32)..(y0 + cell.h * scale).ceil() as u32 {
+                for x in (x0.floor() as u32)..(x0 + cell.w * scale).ceil() as u32 {
+                    if raster.coverage(x, y, bg_rgb, ink_rgb) >= 0.5 {
+                        found = true;
+                    }
+                }
+            }
+            assert!(
+                found,
+                "at {scale}x no cursor pixel reached the window in the cell at ({x0:.1},{y0:.1}) — the pane is at {origin:?}"
+            );
+        }
+    }
+
+    /// The marker's ink stays on the canvas, whatever the font makes a cell.
+    ///
+    /// It is drawn one cell left of the text origin and the gutter is only
+    /// `padding` wide, so from `cell_w > padding` on that position is outside
+    /// the canvas; from `cell_w > padding + inset` (font_size >= 17 at the
+    /// defaults) the ink reaches the pane's frame stroke. The x is canvas-local,
+    /// so `0.0` is the canvas edge.
+    #[test]
+    fn search_marker_stays_inside_the_canvas() {
+        // (padding, cell_w) -> where the ink starts, canvas-local.
+        let cases: [(f32, f32, f32); 5] = [
+            (6.0, 7.2, 0.0),
+            (6.0, 9.6, 0.0),
+            (6.0, 10.8, 0.0),
+            (6.0, 20.0, 0.0),
+            (12.0, 7.2, 4.8),
+        ];
+        for (padding, cell_w, want) in cases {
+            let x = marker_x(padding, cell_w);
+            assert!(
+                (x - want).abs() < 1e-4,
+                "marker_x({padding}, {cell_w}) = {x}, want {want}"
+            );
+            assert!(
+                x >= 0.0,
+                "marker_x({padding}, {cell_w}) = {x}, left of the canvas edge"
+            );
+        }
+
+        // No font at the default padding puts the ink past the canvas either.
+        let mut cell_w = 1.0;
+        while cell_w <= 32.0 {
+            let x = marker_x(6.0, cell_w);
+            assert!(
+                x >= 0.0,
+                "marker_x(6.0, {cell_w}) = {x}, left of the canvas edge"
+            );
+            assert!(
+                x + cell_w / 8.0 <= 6.0 + cell_w,
+                "marker ink at cell_w {cell_w} runs past the canvas: {x} + {}",
+                cell_w / 8.0
+            );
+            cell_w += 0.125;
+        }
+    }
     /// Rasterises the painter's order — row fills, then the row's rules — and
     /// reads both pixels: the rule on the last row, the cell fill above it.
     #[test]
@@ -811,51 +1268,5 @@ mod tests {
             bytes(cell_bg),
             "the cell background itself did not paint"
         );
-    }
-
-    /// The marker's ink stays on the canvas, whatever the font makes a cell.
-    ///
-    /// It is drawn one cell left of the text origin and the gutter is only
-    /// `padding` wide, so from `cell_w > padding` on that position is outside
-    /// the canvas; from `cell_w > padding + inset` (font_size >= 17 at the
-    /// defaults) the ink reaches the pane's frame stroke. The x is canvas-local,
-    /// so `0.0` is the canvas edge.
-    #[test]
-    fn search_marker_stays_inside_the_canvas() {
-        // (padding, cell_w) -> where the ink starts, canvas-local.
-        let cases: [(f32, f32, f32); 5] = [
-            (6.0, 7.2, 0.0),
-            (6.0, 9.6, 0.0),
-            (6.0, 10.8, 0.0),
-            (6.0, 20.0, 0.0),
-            (12.0, 7.2, 4.8),
-        ];
-        for (padding, cell_w, want) in cases {
-            let x = marker_x(padding, cell_w);
-            assert!(
-                (x - want).abs() < 1e-4,
-                "marker_x({padding}, {cell_w}) = {x}, want {want}"
-            );
-            assert!(
-                x >= 0.0,
-                "marker_x({padding}, {cell_w}) = {x}, left of the canvas edge"
-            );
-        }
-
-        // No font at the default padding puts the ink past the canvas either.
-        let mut cell_w = 1.0;
-        while cell_w <= 32.0 {
-            let x = marker_x(6.0, cell_w);
-            assert!(
-                x >= 0.0,
-                "marker_x(6.0, {cell_w}) = {x}, left of the canvas edge"
-            );
-            assert!(
-                x + cell_w / 8.0 <= 6.0 + cell_w,
-                "marker ink at cell_w {cell_w} runs past the canvas: {x} + {}",
-                cell_w / 8.0
-            );
-            cell_w += 0.125;
-        }
     }
 }
