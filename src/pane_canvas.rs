@@ -294,6 +294,9 @@ pub(crate) fn paint_pane<R>(
         // the row pitch — which includes `row_gap` — is covered too, so no
         // pane-background rule is left under a line of text.
         let mut fills: Vec<Option<Color>> = Vec::new();
+        // Underline/strikethrough for this row, flushed after the backgrounds:
+        // a rect painted earlier is covered by any later cell fill.
+        let mut rules: Vec<(Rectangle, Color)> = Vec::new();
         let sel_range = row
             .selection()
             .ok()
@@ -371,20 +374,24 @@ pub(crate) fn paint_pane<R>(
 
             if underline {
                 let thickness = 1.0;
-                frame.fill_rectangle(
-                    Point::new(x, (baseline_y + 1.0).min(y + ch - thickness)),
-                    Size::new(cw, thickness),
+                rules.push((
+                    Rectangle::new(
+                        Point::new(x, (baseline_y + 1.0).min(y + ch - thickness)),
+                        Size::new(cw, thickness),
+                    ),
                     fg,
-                );
+                ));
             }
             if strikethrough {
                 let thickness = 1.0;
                 let at = baseline_y - font_px * 0.3;
-                frame.fill_rectangle(
-                    Point::new(x, at.clamp(y, y + ch - thickness)),
-                    Size::new(cw, thickness),
+                rules.push((
+                    Rectangle::new(
+                        Point::new(x, at.clamp(y, y + ch - thickness)),
+                        Size::new(cw, thickness),
+                    ),
                     fg,
-                );
+                ));
             }
 
             if has_glyphs {
@@ -406,6 +413,8 @@ pub(crate) fn paint_pane<R>(
 
         fill_row_runs(frame, y, ch, ox, cw, &fills);
         fills.clear();
+        paint_rules(frame, &rules);
+        rules.clear();
 
         if term.search.row_has_match(row_idx) {
             draw_glyph(
@@ -501,6 +510,17 @@ pub(crate) fn fill_row_runs<R>(
     if let Some((color, start)) = run {
         let end = x0 + fills.len() as f32 * cell_w;
         frame.fill_rectangle(Point::new(start, y), Size::new(end - start, cell_h), color);
+    }
+}
+
+/// Paints a row's underline/strikethrough rects. Must run after
+/// [`fill_row_runs`]: a rect painted first is covered by the cell fills.
+fn paint_rules<R>(frame: &mut Frame<R>, rules: &[(Rectangle, Color)])
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    for (rect, color) in rules {
+        frame.fill_rectangle(rect.position(), rect.size(), *color);
     }
 }
 
@@ -723,6 +743,73 @@ mod tests {
         assert_eq!(
             bg_holes, 0,
             "{bg_holes} pixels of pane background were left between or inside the filled rows"
+        );
+    }
+
+    /// Rasterises the painter's order — row fills, then the row's rules — and
+    /// reads both pixels: the rule on the last row, the cell fill above it.
+    #[test]
+    fn underline_is_painted_above_the_cell_background() {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let pane_bg = rgb(theme.bg);
+        let (pw, ph) = (40u32, 20u32);
+        let (cell_w, cell_h) = (20.0f32, 20.0f32);
+        let cell_bg = Color::from_rgb(0.0, 0.0, 1.0);
+        let rule = Color::from_rgb(1.0, 1.0, 1.0);
+
+        let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
+        let mut frame =
+            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
+        frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
+        fill_row_runs(&mut frame, 0.0, cell_h, 0.0, cell_w, &[Some(cell_bg); 2]);
+        paint_rules(
+            &mut frame,
+            &[(
+                Rectangle::new(Point::new(0.0, cell_h - 1.0), Size::new(cell_w * 2.0, 1.0)),
+                rule,
+            )],
+        );
+        renderer.draw_geometry(frame.into_geometry());
+
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), 1.0);
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(Size::new(pw as f32, ph as f32))],
+                pane_bg,
+            );
+        }
+
+        // `iced_tiny_skia` writes B, G, R (softbuffer order), as the no-holes
+        // test above explains.
+        let data = pixmap.data();
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            (data[i + 2], data[i + 1], data[i])
+        };
+        let bytes = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        assert_eq!(
+            pixel(5, 19),
+            bytes(rule),
+            "the underline was covered by the cell background"
+        );
+        assert_eq!(
+            pixel(5, 5),
+            bytes(cell_bg),
+            "the cell background itself did not paint"
         );
     }
 
