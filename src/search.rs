@@ -84,22 +84,30 @@ impl SearchState {
         }
     }
 
+    /// Whether a match covers `(row, col)`.
+    ///
+    /// [`Self::run_on_rows`] pushes matches in row-major order, so they are
+    /// sorted by `(row, col_start)` and the only match that can contain a cell
+    /// is the last one starting at or before it. A linear scan made this
+    /// `O(cells × matches)` over the whole palette of highlights.
     #[inline]
     pub fn contains(&self, row: u32, col: u16) -> bool {
-        if self.matches.is_empty() {
-            return false;
+        let idx = self
+            .matches
+            .partition_point(|m| (m.row, m.col_start) <= (row, col));
+        match idx.checked_sub(1).map(|i| &self.matches[i]) {
+            Some(m) => m.row == row && col < m.col_end,
+            None => false,
         }
-        self.matches.iter().any(|m| {
-            m.row == row && col >= m.col_start && col < m.col_end
-        })
     }
 
+    /// Whether any match starts on `row`; matches are sorted by row, so one
+    /// binary search answers it.
     #[inline]
     pub fn row_has_match(&self, row: u32) -> bool {
-        if self.matches.is_empty() {
-            return false;
-        }
-        self.matches.iter().any(|m| m.row == row)
+        self.matches
+            .binary_search_by(|m| m.row.cmp(&row))
+            .is_ok()
     }
 
     /// Scan the current viewport rows for the query. Called while a render
@@ -308,6 +316,38 @@ mod tests {
         assert!(s.row_has_match(2));
         assert!(s.row_has_match(5));
         assert!(!s.row_has_match(3));
+    }
+
+    /// The indexed lookup answers exactly what the old linear scan answered.
+    ///
+    /// `run_on_rows` only ever appends matches in row-major order, which is the
+    /// precondition the binary search relies on.
+    #[test]
+    fn contains_matches_a_linear_scan() {
+        let mut s = SearchState::default();
+        for row in 0..40u32 {
+            for k in 0..8u16 {
+                let start = k * 12;
+                s.matches.push(Match {
+                    row,
+                    col_start: start,
+                    col_end: start + 5,
+                });
+            }
+        }
+        assert!(s.matches.len() >= 300, "a few hundred matches");
+
+        for row in 0..45u32 {
+            for col in 0..100u16 {
+                let want = s
+                    .matches
+                    .iter()
+                    .any(|m| m.row == row && col >= m.col_start && col < m.col_end);
+                assert_eq!(s.contains(row, col), want, "row {row} col {col}");
+            }
+            let want_row = s.matches.iter().any(|m| m.row == row);
+            assert_eq!(s.row_has_match(row), want_row, "row {row}");
+        }
     }
 
     #[test]
