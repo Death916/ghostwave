@@ -679,7 +679,10 @@ mod tests {
         for y in 0..(rows as f32 * cell_h) as u32 {
             for x in 0..(cols as f32 * cell_w) as u32 {
                 let i = ((y * pw + x) * 4) as usize;
-                if (data[i], data[i + 1], data[i + 2]) == want {
+                // `iced_tiny_skia` hands tiny-skia B, G, R (it targets
+                // softbuffer's byte order), so the pixmap's first channel is
+                // blue even though tiny-skia's own API calls it red.
+                if (data[i + 2], data[i + 1], data[i]) == want {
                     bg_holes += 1;
                 }
             }

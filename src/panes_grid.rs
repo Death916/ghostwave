@@ -1358,15 +1358,17 @@ mod tests {
                     height: local.height,
                 };
                 let dev = |v: f32| v * scale;
-                assert_eq!(
-                    dev(rect.x).fract(),
-                    0.0,
+                let on_pixel = |v: f32| {
+                    let d = dev(v);
+                    (d - d.round()).abs() < 1e-4
+                };
+                assert!(
+                    on_pixel(rect.x),
                     "{name} at {scale}x: x is not on a device pixel: {}",
                     rect.x
                 );
-                assert_eq!(
-                    dev(rect.y).fract(),
-                    0.0,
+                assert!(
+                    on_pixel(rect.y),
                     "{name} at {scale}x: y is not on a device pixel: {}",
                     rect.y
                 );
@@ -1555,7 +1557,7 @@ mod tests {
                 scale,
             );
             renderer.draw(
-                pixmap.as_mut(),
+                &mut pixmap.as_mut(),
                 &mut mask,
                 &viewport,
                 &[Rectangle::with_size(size)],
@@ -1564,9 +1566,11 @@ mod tests {
         }
 
         let data = pixmap.data();
+        // `iced_tiny_skia` writes B, G, R (softbuffer's byte order), so the
+        // pixmap's first channel is blue.
         let at = |x: u32, y: u32| {
             let i = ((y * pw + x) * 4) as usize;
-            (data[i], data[i + 1], data[i + 2], data[i + 3])
+            (data[i + 2], data[i + 1], data[i], data[i + 3])
         };
         let to_rgb = |c: iced::Color| {
             (
