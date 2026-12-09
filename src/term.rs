@@ -2378,6 +2378,81 @@ mod tests {
         assert_eq!(pane.font_family, family, "pane captured the active family");
     }
 
+    /// TideMail's graphics probe, byte for byte (`internal/termimage/probe.go`):
+    /// a kitty `a=q` carrying one 24-bit RGB pixel, then DA1. Pins the engine's
+    /// own answers in the handler set `TermPane::new` installs.
+    #[test]
+    fn engine_answers_the_tidemail_graphics_probe() {
+        let mut term =
+            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        let resp: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let r = resp.clone();
+        term.on_pty_write(move |_t, data| {
+            r.lock().unwrap().extend_from_slice(data);
+        })
+        .unwrap();
+        term.on_device_attributes(|_t| {
+            Some(DeviceAttributes {
+                primary: PrimaryDeviceAttributes::new(
+                    ConformanceLevel::VT220,
+                    &[
+                        DeviceAttributeFeature::COLUMNS_132,
+                        DeviceAttributeFeature::SELECTIVE_ERASE,
+                        DeviceAttributeFeature::ANSI_COLOR,
+                    ],
+                ),
+                secondary: SecondaryDeviceAttributes {
+                    device_type: DeviceType::VT220,
+                    firmware_version: 1,
+                    rom_cartridge: 0,
+                },
+                tertiary: Default::default(),
+            })
+        })
+        .unwrap();
+
+        term.vt_write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\\x1b[?62;1;6;22c",
+            "the probe must be answered, graphics reply first"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        term.vt_write(b"\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\\x1b[?62;1;6;22c",
+            "a probe split across writes is answered once per half"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b[?62;1;6;22c",
+            "DA1 alone is VT220 with 132 columns, selective erase and ANSI colour"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,a=t,f=24,s=1,v=1;AAAA\x1b\\");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\",
+            "a successful transmit is answered too"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,a=t,f=24,s=1,v=1,q=1;AAAA\x1b\\");
+        assert!(
+            resp.lock().unwrap().is_empty(),
+            "q=1 suppresses the success reply"
+        );
+    }
+
     #[test]
     fn page_keys_encode_to_the_bytes_a_program_reads() {
         let cell = CellDims { w: 10.0, h: 26.0, baseline: 20.0 };
