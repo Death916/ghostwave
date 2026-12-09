@@ -1097,7 +1097,10 @@ mod tests {
 
             let font = crate::ui_fonts::primary();
             let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
-            renderer.reset(Rectangle::with_size(window));
+            {
+                use iced::advanced::graphics::geometry::Renderer as _;
+                renderer.reset(Rectangle::with_size(window));
+            }
 
             let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, pane_size);
             paint_pane(
