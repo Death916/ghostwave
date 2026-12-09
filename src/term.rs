@@ -346,6 +346,10 @@ pub fn placeholder_runs(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> V
 }
 
 /// A virtual placement's image, plus the grid it was declared over.
+///
+/// Everything here is storage state, not screen state: it stays valid until the
+/// image store changes, which [`graphics::Graphics::generation`] reports.
+#[derive(Clone, Copy, Debug)]
 struct VirtualPlacement {
     image_id: u32,
     columns: u32,
@@ -369,6 +373,9 @@ struct VirtualPlacement {
 /// The image id comes from the cell's foreground colour in either form, already
 /// decoded by [`placeholder_cell`]; a run that matches no stored placement
 /// paints nothing.
+///
+/// Everything is recomputed per call; a pane that repaints every tick wants
+/// [`VirtualPlacementCache`] instead.
 pub fn virtual_placement_boxes(
     term: &Terminal<'_, '_>,
     snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
@@ -377,6 +384,19 @@ pub fn virtual_placement_boxes(
     if cell.w <= 0.0 || cell.h <= 0.0 {
         return Vec::new();
     }
+    let virtuals = virtual_placements(term);
+    if virtuals.is_empty() {
+        return Vec::new();
+    }
+    let runs = placeholder_runs(snapshot);
+    place_virtuals(&virtuals, &runs, cell).0
+}
+
+/// One descriptor per virtual placement in the image storage.
+///
+/// This is the storage walk: the caller may keep the result until
+/// [`graphics::Graphics::generation`] changes.
+fn virtual_placements(term: &Terminal<'_, '_>) -> Vec<VirtualPlacement> {
     let Ok(graphics) = term.kitty_graphics() else {
         return Vec::new();
     };
@@ -417,21 +437,35 @@ pub fn virtual_placement_boxes(
             image_h,
         });
     }
-    if virtuals.is_empty() {
-        return Vec::new();
+    virtuals
+}
+
+/// Where each virtual placement lands on screen this frame, plus the screen rows
+/// the placeholder runs came from.
+///
+/// A placement's screen origin is its first placeholder cell's position minus
+/// that cell's row/column index inside the image; when an image is drawn in
+/// pieces the top-left is the minimum over all of them. The returned row list is
+/// sorted and de-duplicated, so a caller can tell whether a later frame's dirty
+/// rows could have moved any of these boxes.
+fn place_virtuals(
+    virtuals: &[VirtualPlacement],
+    runs: &[PlaceholderRun],
+    cell: CellDims,
+) -> (Vec<PlacementBox>, Vec<u16>) {
+    let mut used_rows: Vec<u16> = Vec::new();
+    for run in runs {
+        if used_rows.last() != Some(&run.screen_row) {
+            used_rows.push(run.screen_row);
+        }
+    }
+    if virtuals.is_empty() || runs.is_empty() {
+        return (Vec::new(), used_rows);
     }
 
-    let runs = placeholder_runs(snapshot);
-    if runs.is_empty() {
-        return Vec::new();
-    }
-
-    // A placement's screen origin is its first placeholder cell's position
-    // minus that cell's row/column index inside the image; when an image is
-    // drawn in pieces the top-left is the minimum over all of them.
     let mut origins: Vec<Option<(i64, i64)>> = vec![None; virtuals.len()];
-    for run in &runs {
-        let Some(i) = match_placement(run, &virtuals) else {
+    for run in runs {
+        let Some(i) = match_placement(run, virtuals) else {
             continue;
         };
         let origin = (
@@ -483,7 +517,140 @@ pub fn virtual_placement_boxes(
             layer: layer_of(placement.z),
         });
     }
-    out
+    (out, used_rows)
+}
+
+/// What a [`VirtualPlacementCache`] did on the frames it was asked about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlacementCacheStats {
+    /// Frames answered from the previous boxes without touching the storage.
+    pub reused: u64,
+    /// Frames that decoded placeholder cells again.
+    pub rebuilt: u64,
+    /// Frames that walked the image storage for placement descriptors.
+    pub descriptor_reads: u64,
+}
+
+/// Per-pane cache of [`virtual_placement_boxes`].
+///
+/// Placement descriptors are re-read only when
+/// [`graphics::Graphics::generation`] changes — the crate documents that stamp as
+/// covering every image transmit, placement add and delete — while the box
+/// geometry is rebuilt whenever a row that held a placeholder run (or that now
+/// carries the placeholder flag) was redrawn. A frame in which nothing changed
+/// reuses the previous boxes untouched, allocation-free.
+#[derive(Default)]
+pub struct VirtualPlacementCache {
+    /// Storage generation the descriptors were read at; `None` before the first
+    /// read.
+    generation: Option<u64>,
+    /// Cell pitch the boxes were built for.
+    cell: (f32, f32),
+    virtuals: Vec<VirtualPlacement>,
+    boxes: Vec<PlacementBox>,
+    /// Screen rows that carried a placeholder run when `boxes` was built.
+    rows: Vec<u16>,
+    stats: PlacementCacheStats,
+}
+
+impl VirtualPlacementCache {
+    /// The boxes to paint this frame.
+    ///
+    /// `rows` is the pane's reusable row iterator: the cache runs a single
+    /// dirty-flag pass over it and leaves nothing behind, so the caller may
+    /// re-point it at the same snapshot afterwards.
+    pub fn update(
+        &mut self,
+        term: &Terminal<'_, '_>,
+        snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
+        rows: &mut RowIterator<'_>,
+        cell: CellDims,
+    ) -> &[PlacementBox] {
+        if cell.w <= 0.0 || cell.h <= 0.0 {
+            self.clear();
+            return &self.boxes;
+        }
+        let Ok(graphics) = term.kitty_graphics() else {
+            self.clear();
+            return &self.boxes;
+        };
+        let generation = graphics.generation().unwrap_or(0);
+        let fresh_descriptors = self.generation != Some(generation);
+        let resized = self.cell != (cell.w, cell.h);
+        if !fresh_descriptors && !resized && !self.touches_placeholder_rows(snapshot, rows) {
+            self.stats.reused += 1;
+            return &self.boxes;
+        }
+
+        self.stats.rebuilt += 1;
+        if fresh_descriptors {
+            self.stats.descriptor_reads += 1;
+            self.virtuals = virtual_placements(term);
+            self.generation = Some(generation);
+        }
+        self.cell = (cell.w, cell.h);
+        if self.virtuals.is_empty() {
+            self.boxes.clear();
+            self.rows.clear();
+            return &self.boxes;
+        }
+        let runs = placeholder_runs(snapshot);
+        let (boxes, rows) = place_virtuals(&self.virtuals, &runs, cell);
+        self.boxes = boxes;
+        self.rows = rows;
+        &self.boxes
+    }
+
+    /// What the cache did over its lifetime; for tests that count the work
+    /// rather than eyeball it.
+    pub fn stats(&self) -> PlacementCacheStats {
+        self.stats
+    }
+
+    fn clear(&mut self) {
+        self.generation = None;
+        self.virtuals.clear();
+        self.boxes.clear();
+        self.rows.clear();
+    }
+
+    /// Whether this frame's dirty rows could have moved a placeholder.
+    ///
+    /// A dirty row matters if it held a run last time, or if it now carries the
+    /// placeholder flag — the only way a row gains one is by being written. Rows
+    /// without the flag are skipped without touching their cells.
+    fn touches_placeholder_rows(
+        &self,
+        snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
+        rows: &mut RowIterator<'_>,
+    ) -> bool {
+        let Ok(mut it) = rows.update(snapshot) else {
+            return true;
+        };
+        let mut idx: u16 = 0;
+        while let Some(row) = it.next() {
+            let dirty = row
+                .raw_row()
+                .ok()
+                .and_then(|r| r.is_dirty().ok())
+                .unwrap_or(true);
+            if dirty {
+                if self.rows.binary_search(&idx).is_ok() {
+                    return true;
+                }
+                let holds_placeholder = row
+                    .raw_row()
+                    .ok()
+                    .and_then(|r| r.has_kitty_virtual_placeholder().ok())
+                    .unwrap_or(true);
+                if holds_placeholder {
+                    return true;
+                }
+            }
+            idx = idx.saturating_add(1);
+        }
+        false
+    }
 }
 
 /// The virtual placement a placeholder run names, if any.
@@ -3212,6 +3379,110 @@ mod tests {
         assert!(
             virtual_placement_boxes(&term, &snapshot, cell).is_empty(),
             "a placeholder for an unknown image must paint nothing"
+        );
+    }
+
+    /// Ends a frame the way `paint_pane` does: both dirty layers consumed.
+    fn consume_dirty(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) {
+        let mut rows = RowIterator::new().expect("row iterator");
+        let mut it = rows.update(snapshot).expect("row iteration");
+        while let Some(row) = it.next() {
+            let _ = row.set_dirty(false);
+        }
+        let _ = snapshot.set_dirty(libghostty_vt::render::Dirty::Clean);
+    }
+
+    /// The cache follows the image store: an added image appears, a moved
+    /// placeholder block moves its box, and a deleted image paints nothing.
+    ///
+    /// RED-first: [`VirtualPlacementCache`] did not exist when this test was
+    /// written.
+    #[test]
+    fn a_placement_cache_follows_the_image_store() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
+        let mut state = RenderState::new().unwrap();
+        let mut rows = RowIterator::new().unwrap();
+        let mut cache = VirtualPlacementCache::default();
+
+        // Frame 1: nothing stored, nothing painted.
+        let snapshot = state.update(&term).unwrap();
+        assert!(
+            cache.update(&term, &snapshot, &mut rows, cell).is_empty(),
+            "an empty image store paints nothing"
+        );
+        consume_dirty(&snapshot);
+
+        // Frame 2: the image arrives, its placeholder block appears at row 3.
+        let text = format!("{}{}", placeholder(0, 0, None), placeholder(0, 1, None));
+        term.vt_write(&kitty_virtual_apc(42));
+        term.vt_write(format!("\x1b[4;6H\x1b[38;2;0;0;42m{text}").as_bytes());
+        let snapshot = state.update(&term).unwrap();
+        let added: Vec<PlacementBox> = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
+        assert_eq!(added.len(), 1, "an added image paints one box: {added:?}");
+        assert_eq!(
+            (added[0].x, added[0].y),
+            (50.0, 3.0 * cell.h),
+            "the box sits on the placeholder cells"
+        );
+        consume_dirty(&snapshot);
+        let after_add = cache.stats();
+
+        // Frame 3: nothing changed — the boxes are reused without a store walk.
+        let snapshot = state.update(&term).unwrap();
+        let unchanged = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
+        assert_eq!(unchanged, added, "an unchanged frame keeps the same boxes");
+        let reused = cache.stats();
+        assert_eq!(
+            reused.reused,
+            after_add.reused + 1,
+            "an unchanged frame is answered from the cache"
+        );
+        assert_eq!(
+            reused.descriptor_reads, after_add.descriptor_reads,
+            "an unchanged frame must not walk the image store"
+        );
+        consume_dirty(&snapshot);
+
+        // Frame 4: the block scrolls to another row — the box follows it,
+        // without the store having changed.
+        term.vt_write(b"\x1b[2J");
+        term.vt_write(format!("\x1b[9;6H\x1b[38;2;0;0;42m{text}").as_bytes());
+        let snapshot = state.update(&term).unwrap();
+        let moved = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
+        assert_eq!(moved.len(), 1, "the moved placement still paints: {moved:?}");
+        assert_eq!(
+            moved[0].y,
+            8.0 * cell.h,
+            "the box followed the placeholder cells"
+        );
+        assert_eq!(
+            cache.stats().descriptor_reads,
+            after_add.descriptor_reads,
+            "a move is a text change, not a storage change"
+        );
+        consume_dirty(&snapshot);
+
+        // Frame 5: the image is deleted — the box goes with it.
+        term.vt_write(b"\x1b_Ga=d,d=I,i=42;\x1b\\");
+        let snapshot = state.update(&term).unwrap();
+        let deleted: Vec<PlacementBox> = cache.update(&term, &snapshot, &mut rows, cell).to_vec();
+        assert!(deleted.is_empty(), "a deleted image paints nothing: {deleted:?}");
+        assert!(
+            cache.stats().descriptor_reads > after_add.descriptor_reads,
+            "a delete re-reads the store"
         );
     }
 }

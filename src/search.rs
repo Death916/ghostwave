@@ -3,7 +3,7 @@
 
 use libghostty_vt::render::RowIteration;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Match {
     pub row: u32,
     pub col_start: u16,

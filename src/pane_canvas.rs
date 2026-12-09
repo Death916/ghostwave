@@ -242,6 +242,190 @@ pub(crate) struct PaintStats {
     pub fill_text: usize,
     /// Cells that carried a glyph.
     pub glyph_cells: usize,
+    /// Rows replayed from the previous frame's decoded paint.
+    pub rows_reused: usize,
+    /// Rows whose cells were walked and decoded.
+    pub rows_decoded: usize,
+}
+
+/// One primitive of a decoded row, in canvas coordinates until [`Self::shift`]
+/// moves it to the pane's text origin.
+#[derive(Clone, Debug)]
+enum RowOp {
+    /// A background run covering `w` px from `x`, the row's full pitch tall.
+    Fill { x: f32, w: f32, color: Color },
+    /// An underline/strikethrough rect, `y` px below the row's top.
+    Rule {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Color,
+    },
+    /// Glyphs (or the search marker) at `x`, baseline `baseline` px below the
+    /// row's top.
+    Text {
+        content: String,
+        x: f32,
+        baseline: f32,
+        color: Color,
+        font: Font,
+        shaping: text::Shaping,
+    },
+}
+
+impl RowOp {
+    /// Moves the op from canvas coordinates to the origin a replay draws from.
+    fn shift(&mut self, dx: f32, dy: f32) {
+        match self {
+            RowOp::Fill { x, .. } => *x += dx,
+            RowOp::Rule { x, y, .. } => {
+                *x += dx;
+                *y += dy;
+            }
+            RowOp::Text { x, baseline, .. } => {
+                *x += dx;
+                *baseline += dy;
+            }
+        }
+    }
+
+    /// Emits the op with its row's top-left at (`ox`, `top`).
+    fn draw<R>(
+        &self,
+        frame: &mut Frame<R>,
+        ox: f32,
+        top: f32,
+        cell_h: f32,
+        font_px: f32,
+        stats: &mut PaintStats,
+    ) where
+        R: iced::advanced::graphics::geometry::Renderer,
+    {
+        match self {
+            RowOp::Fill { x, w, color } => {
+                frame.fill_rectangle(Point::new(ox + x, top), Size::new(*w, cell_h), *color);
+            }
+            RowOp::Rule { x, y, w, h, color } => {
+                frame.fill_rectangle(Point::new(ox + x, top + y), Size::new(*w, *h), *color);
+            }
+            RowOp::Text {
+                content,
+                x,
+                baseline,
+                color,
+                font,
+                shaping,
+            } => emit_text(
+                frame,
+                content.clone(),
+                ox + x,
+                top + baseline,
+                *color,
+                font_px,
+                *font,
+                *shaping,
+                stats,
+            ),
+        }
+    }
+}
+
+/// The per-frame inputs a decoded row depends on besides the terminal's cells.
+///
+/// A row whose dirty flag is clear still has to be decoded again if any of these
+/// changed: they decide colours, positions and which cells join a run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowKey {
+    cols: u16,
+    rows: u16,
+    cell_w: f32,
+    cell_h: f32,
+    baseline: f32,
+    font_px: f32,
+    scale: f32,
+    default_bg: Color,
+    default_fg: Color,
+    band: Color,
+    match_band: Color,
+    /// Fingerprint of the search state, which highlights cells without dirtying
+    /// any row.
+    search: u64,
+}
+
+/// One row's decoded paint, kept until the row changes.
+#[derive(Default)]
+struct RowPaint {
+    /// `None` until the row has been decoded once.
+    key: Option<RowKey>,
+    /// The row's selection when it was decoded: selecting does not dirty a row.
+    selection: Option<(u16, u16)>,
+    ops: Vec<RowOp>,
+    glyph_cells: usize,
+    /// Per-cell backgrounds, kept only while the cursor debug line is on.
+    fills: Vec<Option<Color>>,
+}
+
+impl RowPaint {
+    fn reset(&mut self) {
+        self.key = None;
+        self.selection = None;
+        self.ops.clear();
+        self.glyph_cells = 0;
+        self.fills.clear();
+    }
+}
+
+/// Per-pane reuse of decoded rows: a pane that repaints on a tick with no new
+/// output replays the previous frame's per-row primitives instead of walking
+/// every cell again.
+#[derive(Default)]
+pub(crate) struct RowPaintCache {
+    rows: Vec<RowPaint>,
+}
+
+impl RowPaintCache {
+    /// The cached paint for row `idx`, if it was decoded and is still valid.
+    fn get(&self, idx: usize, key: RowKey, selection: Option<(u16, u16)>) -> Option<&RowPaint> {
+        let paint = self.rows.get(idx)?;
+        (paint.key == Some(key) && paint.selection == selection).then_some(paint)
+    }
+
+    fn slot(&mut self, idx: usize) -> &mut RowPaint {
+        while self.rows.len() <= idx {
+            self.rows.push(RowPaint::default());
+        }
+        &mut self.rows[idx]
+    }
+
+    /// Drops rows past `len` (the viewport shrank).
+    fn truncate(&mut self, len: usize) {
+        self.rows.truncate(len);
+    }
+}
+
+/// Whether the terminal marked a row as needing a redraw.
+///
+/// An unreadable flag is treated as dirty: painting a row that did not change
+/// is a wasted frame, painting a stale one is a wrong screen.
+fn row_is_dirty(row: libghostty_vt::render::RowIteration<'_, '_>) -> bool {
+    row.raw_row()
+        .ok()
+        .and_then(|r| r.is_dirty().ok())
+        .unwrap_or(true)
+}
+
+/// A fingerprint of the state that decides which cells are highlighted.
+///
+/// Search repaints cells without touching the terminal, so a row's cached paint
+/// must be thrown away when any of it changes.
+fn search_fingerprint(search: &ghostwave::search::SearchState) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    search.active.hash(&mut hasher);
+    search.query.hash(&mut hasher);
+    search.matches.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
@@ -263,13 +447,17 @@ where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     paint_pane_in(
-        frame, pane, rect, cell, padding, scale, font_px, font, theme, true,
+        frame, pane, rect, cell, padding, scale, font_px, font, theme, true, true,
     )
 }
 
 /// Paints the pane, batching neighbouring cells into one `fill_text` per run
 /// when `batch` is set; `batch = false` is the old one-`fill_text`-per-cell
 /// painter, for the render test to diff the two arms. Production passes `true`.
+///
+/// `reuse` replays the previous frame's decoded rows for rows the terminal did
+/// not dirty; the render test runs the same paint both ways to prove the pixels
+/// are identical. Production passes `true`.
 #[allow(clippy::too_many_arguments)]
 fn paint_pane_in<R>(
     frame: &mut Frame<R>,
@@ -282,6 +470,7 @@ fn paint_pane_in<R>(
     font: Font,
     theme: &GhostTheme,
     batch: bool,
+    reuse: bool,
 ) -> PaintStats
 where
     R: iced::advanced::graphics::geometry::Renderer,
@@ -297,6 +486,8 @@ where
         row_it,
         cell_it,
         images,
+        rows: row_cache,
+        placements,
     } = scratch;
 
     let cw = cell.w;
@@ -337,9 +528,8 @@ where
     // cells, so they are reconstructed from this frame's snapshot.
     let mut boxes = pane_placement_boxes(term, cell);
     if term.saw_kitty_graphics {
-        boxes.extend(ghostwave::term::virtual_placement_boxes(
-            &term.term, &snapshot, cell,
-        ));
+        let virtual_boxes = placements.update(&term.term, &snapshot, row_it, cell);
+        boxes.extend_from_slice(virtual_boxes);
     }
     let body = PaneBody {
         bounds: rect,
@@ -358,17 +548,67 @@ where
     let mut row_idx: u32 = 0;
     let mut text_buf = String::with_capacity(128);
     let mut runs = TextRuns::new(batch);
+    let mut rects: Vec<(f32, f32, Color)> = Vec::new();
+    let band = Color {
+        a: BAND_ALPHA,
+        ..selection_band(theme, default_bg, default_fg)
+    };
+    let match_band = rgb(theme.search_match);
+    let key = RowKey {
+        cols: snapshot.cols().unwrap_or(0),
+        rows: snapshot.rows().unwrap_or(0),
+        cell_w: cw,
+        cell_h: ch,
+        baseline: cell.baseline,
+        font_px,
+        scale,
+        default_bg,
+        default_fg,
+        band,
+        match_band,
+        search: search_fingerprint(&term.search),
+    };
 
     while let Some(row) = rows.next() {
+        let sel_range = row
+            .selection()
+            .ok()
+            .flatten()
+            .map(|s| (s.start_x.min(s.end_x), s.start_x.max(s.end_x)));
+
+        // A row the terminal did not dirty keeps last frame's primitives; the
+        // key covers everything else that can move its ink.
+        if reuse
+            && !row_is_dirty(row)
+            && let Some(cached) = row_cache.get(row_idx as usize, key, sel_range)
+        {
+            for op in &cached.ops {
+                op.draw(frame, ox, y, ch, font_px, &mut stats);
+            }
+            stats.glyph_cells += cached.glyph_cells;
+            stats.rows_reused += 1;
+            if debug_cursor
+                && let Some(vp) = cursor_viewport
+                && vp.y as u32 == row_idx
+            {
+                cursor_cell_fill = Some(
+                    cached
+                        .fills
+                        .get(vp.x as usize)
+                        .copied()
+                        .flatten()
+                        .unwrap_or(default_bg),
+                );
+            }
+            y += ch;
+            row_idx += 1;
+            continue;
+        }
+
         let mut x = ox;
         let mut col_idx: u16 = 0;
-        let mut cells = match cell_it.update(row) {
-            Ok(it) => it,
-            Err(_) => {
-                runs.flush(frame, font, font_px, &mut stats);
-                continue;
-            }
-        };
+        let mut ops: Vec<RowOp> = Vec::new();
+        let mut row_glyphs = 0usize;
         // A run of neighbouring cells that share one background colour, filled
         // as a single rectangle when it ends. Filling each cell exactly means
         // the row pitch — which includes `row_gap` — is covered too, so no
@@ -377,16 +617,14 @@ where
         // Underline/strikethrough for this row, flushed after the backgrounds:
         // a rect painted earlier is covered by any later cell fill.
         let mut rules: Vec<(Rectangle, Color)> = Vec::new();
-        let sel_range = row
-            .selection()
-            .ok()
-            .flatten()
-            .map(|s| (s.start_x.min(s.end_x), s.start_x.max(s.end_x)));
-        let band = Color {
-            a: BAND_ALPHA,
-            ..selection_band(theme, default_bg, default_fg)
+
+        let Ok(mut cells) = cell_it.update(row) else {
+            // The row was not painted, so it stays dirty for the next frame.
+            row_cache.slot(row_idx as usize).reset();
+            y += ch;
+            row_idx += 1;
+            continue;
         };
-        let match_band = rgb(theme.search_match);
 
         while let Some(c) = cells.next() {
             text_buf.clear();
@@ -481,7 +719,7 @@ where
             }
 
             if has_glyphs {
-                stats.glyph_cells += 1;
+                row_glyphs += 1;
                 // One family per run is all `fill_text` takes, so the face is
                 // chosen here: the primary when it has the codepoint, else the
                 // first fallback that does. Without this a nerd/PUA glyph the
@@ -492,16 +730,20 @@ where
                     .map(crate::ui_fonts::face_for)
                     .unwrap_or(font);
                 if face == font && !near_subpixel_edge(x * scale) {
-                    runs.push(
-                        frame, &text_buf, x, cw, baseline_y, fg, font, font_px, &mut stats,
-                    );
+                    runs.push(&mut ops, &text_buf, x, cw, baseline_y, fg, font);
                 } else {
                     // A fallback face or a subpixel-bin-edge cell: drawn alone so
                     // its position is the cell loop's own arithmetic. See
                     // `near_subpixel_edge`.
-                    runs.flush(frame, font, font_px, &mut stats);
-                    draw_str(
-                        frame, &text_buf, x, baseline_y, fg, font_px, face, &mut stats,
+                    runs.flush(&mut ops, font);
+                    push_text(
+                        &mut ops,
+                        &text_buf,
+                        x,
+                        baseline_y,
+                        fg,
+                        face,
+                        text::Shaping::Advanced,
                     );
                 }
             } else if text_buf == " " {
@@ -511,36 +753,64 @@ where
             } else {
                 // A cell without ink and without a space is a hole: whatever
                 // moves the pen next, this run cannot span it.
-                runs.flush(frame, font, font_px, &mut stats);
+                runs.flush(&mut ops, font);
             }
 
             x += cw;
             col_idx += 1;
         }
 
-        runs.flush(frame, font, font_px, &mut stats);
-        fill_row_runs(frame, y, ch, ox, cw, &fills);
-        fills.clear();
-        paint_rules(frame, &rules);
-        rules.clear();
+        runs.flush(&mut ops, font);
+        rects.clear();
+        fill_rects(&fills, ox, cw, &mut rects);
+        for &(x, w, color) in &rects {
+            ops.push(RowOp::Fill { x, w, color });
+        }
+        for (r, color) in &rules {
+            ops.push(RowOp::Rule {
+                x: r.x,
+                y: r.y,
+                w: r.width,
+                h: r.height,
+                color: *color,
+            });
+        }
 
         if term.search.row_has_match(row_idx) {
-            draw_glyph(
-                frame,
-                MARKER_GLYPH,
-                rect.x + marker_x(padding, cw),
-                y + cell.baseline,
-                match_band,
-                font_px,
+            ops.push(RowOp::Text {
+                content: MARKER_GLYPH.to_string(),
+                x: rect.x + marker_x(padding, cw),
+                baseline: y + cell.baseline,
+                color: match_band,
                 font,
-                &mut stats,
-            );
+                shaping: text::Shaping::Advanced,
+            });
+        }
+
+        for op in &mut ops {
+            op.shift(-ox, -y);
+        }
+        for op in &ops {
+            op.draw(frame, ox, y, ch, font_px, &mut stats);
+        }
+        stats.glyph_cells += row_glyphs;
+        stats.rows_decoded += 1;
+
+        let paint = row_cache.slot(row_idx as usize);
+        paint.reset();
+        paint.key = Some(key);
+        paint.selection = sel_range;
+        paint.ops = ops;
+        paint.glyph_cells = row_glyphs;
+        if debug_cursor {
+            paint.fills = fills;
         }
 
         let _ = row.set_dirty(false);
         y += ch;
         row_idx += 1;
     }
+    row_cache.truncate(row_idx as usize);
 
     if cursor_visible && let Some(vp) = cursor_viewport {
         let cell_origin = Point::new(ox + vp.x as f32 * cw, oy + vp.y as f32 * ch);
@@ -596,6 +866,30 @@ where
     stats
 }
 
+/// The rectangles that cover `fills`, one per run of equal colour, with `x`
+/// relative to `x0`.
+fn fill_rects(fills: &[Option<Color>], x0: f32, cell_w: f32, out: &mut Vec<(f32, f32, Color)>) {
+    let mut run: Option<(Color, f32)> = None;
+    for (i, fill) in fills.iter().enumerate() {
+        let x = x0 + i as f32 * cell_w;
+        match (run, *fill) {
+            (Some((color, start)), Some(next)) if color == next => {
+                run = Some((color, start));
+            }
+            (Some((color, start)), _) => {
+                out.push((start - x0, x - start, color));
+                run = fill.map(|color| (color, x));
+            }
+            (None, Some(color)) => run = Some((color, x)),
+            (None, None) => {}
+        }
+    }
+    if let Some((color, start)) = run {
+        let end = x0 + fills.len() as f32 * cell_w;
+        out.push((start - x0, end - start, color));
+    }
+}
+
 /// Paints a row's cell backgrounds as rectangles, one per run of equal colour.
 ///
 /// The fill covers the row's full pitch — the font's ink height *and* the
@@ -612,24 +906,10 @@ pub(crate) fn fill_row_runs<R>(
 ) where
     R: iced::advanced::graphics::geometry::Renderer,
 {
-    let mut run: Option<(Color, f32)> = None;
-    for (i, fill) in fills.iter().enumerate() {
-        let x = x0 + i as f32 * cell_w;
-        match (run, *fill) {
-            (Some((color, start)), Some(next)) if color == next => {
-                run = Some((color, start));
-            }
-            (Some((color, start)), _) => {
-                frame.fill_rectangle(Point::new(start, y), Size::new(x - start, cell_h), color);
-                run = fill.map(|color| (color, x));
-            }
-            (None, Some(color)) => run = Some((color, x)),
-            (None, None) => {}
-        }
-    }
-    if let Some((color, start)) = run {
-        let end = x0 + fills.len() as f32 * cell_w;
-        frame.fill_rectangle(Point::new(start, y), Size::new(end - start, cell_h), color);
+    let mut rects = Vec::new();
+    fill_rects(fills, x0, cell_w, &mut rects);
+    for (x, w, color) in rects {
+        frame.fill_rectangle(Point::new(x0 + x, y), Size::new(w, cell_h), color);
     }
 }
 
@@ -681,22 +961,19 @@ impl TextRuns {
         matches!(text.as_bytes(), [b] if b.is_ascii_graphic())
     }
 
-    /// Adds one cell's glyphs, joining the open run or drawing the cell alone.
+    /// Adds one cell's glyphs to `ops`, joining the open run or adding the cell
+    /// on its own.
     #[allow(clippy::too_many_arguments)]
-    fn push<R>(
+    fn push(
         &mut self,
-        frame: &mut Frame<R>,
+        ops: &mut Vec<RowOp>,
         text: &str,
         x: f32,
         cell_w: f32,
         baseline_y: f32,
         fg: Color,
         font: Font,
-        font_px: f32,
-        stats: &mut PaintStats,
-    ) where
-        R: iced::advanced::graphics::geometry::Renderer,
-    {
+    ) {
         let joins = self.batch
             && Self::joins_runs(text)
             && self.open
@@ -705,9 +982,9 @@ impl TextRuns {
             && self.next_x == x
             && self.cells < MAX_RUN_CELLS;
         if !joins {
-            self.flush(frame, font, font_px, stats);
+            self.flush(ops, font);
             if !self.batch || !Self::joins_runs(text) {
-                draw_str(frame, text, x, baseline_y, fg, font_px, font, stats);
+                push_text(ops, text, x, baseline_y, fg, font, text::Shaping::Advanced);
                 return;
             }
             self.open = true;
@@ -736,27 +1013,24 @@ impl TextRuns {
         }
     }
 
-    /// Draws the open run, if any, as one `fill_text`.
-    fn flush<R>(&mut self, frame: &mut Frame<R>, font: Font, font_px: f32, stats: &mut PaintStats)
-    where
-        R: iced::advanced::graphics::geometry::Renderer,
-    {
+    /// Emits the open run, if any, as one `fill_text`.
+    fn flush(&mut self, ops: &mut Vec<RowOp>, font: Font) {
         if !self.open {
             return;
         }
         self.open = false;
         let content = std::mem::take(&mut self.buf);
-        emit_text(
-            frame,
+        if content.is_empty() {
+            return;
+        }
+        ops.push(RowOp::Text {
             content,
-            self.x,
-            self.baseline_y,
-            self.fg,
-            font_px,
+            x: self.x,
+            baseline: self.baseline_y,
+            color: self.fg,
             font,
-            text::Shaping::Basic,
-            stats,
-        );
+            shaping: text::Shaping::Basic,
+        });
     }
 }
 
@@ -812,53 +1086,30 @@ fn emit_text<R>(
     stats.fill_text += 1;
 }
 
+/// Adds one cell's text to `ops`, shaped as the cell's own characters.
 #[allow(clippy::too_many_arguments)]
-fn draw_glyph<R>(
-    frame: &mut Frame<R>,
-    glyph: char,
-    x: f32,
-    baseline_y: f32,
-    color: Color,
-    font_px: f32,
-    font: Font,
-    stats: &mut PaintStats,
-) where
-    R: iced::advanced::graphics::geometry::Renderer,
-{
-    let mut buf = [0u8; 4];
-    let s = glyph.encode_utf8(&mut buf);
-    draw_str(frame, s, x, baseline_y, color, font_px, font, stats);
-}
-
-/// Draws one cell's text on its own, shaped as the cell's own characters.
-#[allow(clippy::too_many_arguments)]
-fn draw_str<R>(
-    frame: &mut Frame<R>,
+fn push_text(
+    ops: &mut Vec<RowOp>,
     text: &str,
     x: f32,
     baseline_y: f32,
     color: Color,
-    font_px: f32,
     font: Font,
-    stats: &mut PaintStats,
-) where
-    R: iced::advanced::graphics::geometry::Renderer,
-{
+    shaping: text::Shaping,
+) {
     if text.is_empty() {
         return;
     }
-    emit_text(
-        frame,
-        text.to_string(),
+    ops.push(RowOp::Text {
+        content: text.to_string(),
         x,
-        baseline_y,
+        baseline: baseline_y,
         color,
-        font_px,
         font,
-        text::Shaping::Advanced,
-        stats,
-    );
+        shaping,
+    });
 }
+
 
 /// Perceived-luminance gap between two colours, in `0.0..=1.0`.
 fn luma_gap(a: Color, b: Color) -> f32 {
@@ -1113,6 +1364,18 @@ mod tests {
         scale: f32,
         batch: bool,
     ) -> (Raster, PaintStats) {
+        rasterise_arm(pane, size, cell, scale, batch, true)
+    }
+
+    /// [`rasterise_with`] with the row cache on or off.
+    fn rasterise_arm(
+        pane: &mut Pane,
+        size: Size,
+        cell: CellDims,
+        scale: f32,
+        batch: bool,
+        reuse: bool,
+    ) -> (Raster, PaintStats) {
         use iced::advanced::graphics::geometry::Renderer as _;
 
         let theme = ghostwave::theme::by_name("tokyonight");
@@ -1130,6 +1393,7 @@ mod tests {
             font,
             &theme,
             batch,
+            reuse,
         );
         renderer.draw_geometry(frame.into_geometry());
 
@@ -1728,5 +1992,218 @@ mod tests {
                  the per-cell one on a subpixel-bin edge"
             );
         }
+    }
+
+    /// The kitty APC a TUI sends before its placeholder cells: a 2×2 raw-RGB
+    /// image (`f=24`) as a virtual (`U=1`) placement over a 2×1 cell grid.
+    const IMAGE_APC: &[u8] = b"\x1b_Ga=T,f=24,s=2,v=2,i=7,U=1,c=2,r=1;/wAAAP8AAAD///8A\x1b\\";
+
+    /// Two placeholder cells — image id 7 as true colour, row 0 col 0 and col 1.
+    const PLACEHOLDER_CELLS: &str = "\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}";
+
+    /// `pane` with [`IMAGE_APC`] placed on the second row and `scroll` lines of
+    /// text printed under it.
+    fn pane_with_image(cell: CellDims, scroll: usize) -> Pane {
+        let mut pane = headless_pane(80, 20, cell);
+        pane.ingest(IMAGE_APC);
+        pane.ingest(b"\x1b[2;3H\x1b[38;2;0;0;7m");
+        pane.ingest(PLACEHOLDER_CELLS.as_bytes());
+        for _ in 0..scroll {
+            pane.ingest(b"line of scrolling text with words\r\n");
+        }
+        pane.ingest(b"\x1b[1;1H");
+        pane
+    }
+
+    /// A repaint with no new terminal output replays every row instead of
+    /// walking its cells again.
+    ///
+    /// The Fast tick repaints continuously, so a pane sitting still used to pay
+    /// a full cell walk per tick for rows libghostty had already narrowed.
+    #[test]
+    fn a_repaint_with_no_new_output_reuses_every_row() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(400.0, 200.0);
+        let mut pane = headless_pane(40, 10, cell);
+        pane.ingest(b"alpha beta gamma\r\ndelta epsilon\r\nzeta");
+
+        let (_, first) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(first.rows_decoded >= 3, "the first frame decodes: {first:?}");
+        assert_eq!(first.rows_reused, 0, "nothing to reuse on a first frame");
+
+        let (_, second) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert_eq!(
+            second.rows_decoded, 0,
+            "no new output, so no row may be decoded again: {second:?}"
+        );
+        assert_eq!(
+            second.rows_reused, first.rows_decoded,
+            "every row came back from the cache"
+        );
+        assert_eq!(
+            second.fill_text, first.fill_text,
+            "the cached rows emit the same primitives"
+        );
+        assert_eq!(second.glyph_cells, first.glyph_cells);
+
+        // New output decodes only what changed.
+        pane.ingest(b"\x1b[1;1Hnew");
+        let (_, third) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(
+            third.rows_decoded >= 1 && third.rows_decoded < first.rows_decoded,
+            "only the row that changed is decoded: {third:?}"
+        );
+    }
+
+    /// A reused row must not change a pixel: the second frame of an unchanged
+    /// pane rasterises identically with the row cache on and off, at 1.0 and at
+    /// the laptop's 1.25 device ratio.
+    #[test]
+    fn a_reused_row_paints_the_same_pixels() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(400.0, 200.0);
+        for scale in [1.0f32, 1.25] {
+            let mut cached = headless_pane(40, 10, cell);
+            let mut fresh = headless_pane(40, 10, cell);
+            for pane in [&mut cached, &mut fresh] {
+                pane.ingest(b"alpha beta gamma\r\ndelta epsilon\r\n\x1b[4mzeta underline\x1b[0m");
+            }
+            let _ = rasterise_arm(&mut cached, size, cell, scale, true, true);
+            let _ = rasterise_arm(&mut fresh, size, cell, scale, true, false);
+            let (a, cached_stats) = rasterise_arm(&mut cached, size, cell, scale, true, true);
+            let (b, fresh_stats) = rasterise_arm(&mut fresh, size, cell, scale, true, false);
+            assert!(
+                cached_stats.rows_reused > 0,
+                "at {scale}x the second frame did not reuse a row: {cached_stats:?}"
+            );
+            assert!(
+                a.data == b.data,
+                "at {scale}x a reused row paints different pixels than a decoded one"
+            );
+            assert_eq!(cached_stats.fill_text, fresh_stats.fill_text);
+        }
+    }
+
+    /// Placement geometry is not rebuilt for a frame in which only text moved.
+    #[test]
+    fn a_pane_with_an_image_reuses_its_placement_geometry() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(360.0, 180.0);
+        let mut pane = pane_with_image(cell, 0);
+
+        let _ = rasterise(&mut pane, size, cell, 1.0);
+        let first = pane.scratch.placements.stats();
+        assert_eq!(first.descriptor_reads, 1, "the first frame walks the store");
+        assert!(first.rebuilt >= 1, "the first frame builds the boxes");
+
+        // A repaint with no new output touches neither the store nor the boxes.
+        let _ = rasterise(&mut pane, size, cell, 1.0);
+        let second = pane.scratch.placements.stats();
+        assert_eq!(
+            second.descriptor_reads, first.descriptor_reads,
+            "an unchanged frame must not walk the image store"
+        );
+        assert_eq!(second.rebuilt, first.rebuilt, "an unchanged frame reuses boxes");
+        assert_eq!(second.reused, first.reused + 1);
+
+        // Text output on rows without a placeholder moves nothing.
+        pane.ingest(b"\x1b[9;1Hmore output\r\n");
+        let _ = rasterise(&mut pane, size, cell, 1.0);
+        assert_eq!(
+            pane.scratch.placements.stats().descriptor_reads,
+            first.descriptor_reads,
+            "text output must not re-read the image store"
+        );
+    }
+
+    /// What one arm of [`repaint_work_with_an_image_and_scrolling_text`] did.
+    struct Measured {
+        rows_decoded: usize,
+        fill_text: usize,
+        descriptors: u64,
+        rebuilt: u64,
+        reused: u64,
+        elapsed: std::time::Duration,
+    }
+
+    fn measure(scroll: bool, reuse: bool, frames: usize) -> Measured {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(720.0, 360.0);
+        let mut pane = pane_with_image(cell, 18);
+        let mut rows_decoded = 0;
+        let mut fill_text = 0;
+        let start = std::time::Instant::now();
+        for _ in 0..frames {
+            if scroll {
+                pane.ingest(b"another line\r\n");
+            }
+            let (_, stats) = rasterise_arm(&mut pane, size, cell, 1.0, true, reuse);
+            rows_decoded += stats.rows_decoded;
+            fill_text += stats.fill_text;
+        }
+        let elapsed = start.elapsed();
+        let stats = pane.scratch.placements.stats();
+        Measured {
+            rows_decoded,
+            fill_text,
+            descriptors: stats.descriptor_reads,
+            rebuilt: stats.rebuilt,
+            reused: stats.reused,
+            elapsed,
+        }
+    }
+
+    /// The repaint-heavy case the audit names — a pane holding an image under
+    /// text — measured for both painters. Run with `--nocapture` for the numbers
+    /// the PR quotes.
+    #[test]
+    fn repaint_work_with_an_image_and_scrolling_text() {
+        const FRAMES: usize = 20;
+        let mut report = String::new();
+        for (label, scroll) in [("still", false), ("scrolling", true)] {
+            let decoded = measure(scroll, false, FRAMES);
+            let reused = measure(scroll, true, FRAMES);
+            report.push_str(&format!(
+                "{label}: decoded rows={} -> {}, fill_text={} -> {}, \
+                 placement descriptors={} -> {}, rebuilt={} -> {}, cached frames={} ; \
+                 {:?} -> {:?}\n",
+                decoded.rows_decoded,
+                reused.rows_decoded,
+                decoded.fill_text,
+                reused.fill_text,
+                decoded.descriptors,
+                reused.descriptors,
+                decoded.rebuilt,
+                reused.rebuilt,
+                reused.reused,
+                decoded.elapsed,
+                reused.elapsed,
+            ));
+            assert!(
+                reused.rows_decoded <= decoded.rows_decoded,
+                "{label}: reuse decoded more rows than the plain painter"
+            );
+            assert!(
+                reused.descriptors <= decoded.descriptors,
+                "{label}: reuse walked the image store more often"
+            );
+        }
+        println!("REPAINT-WORK\n{report}");
     }
 }
