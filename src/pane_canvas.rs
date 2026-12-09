@@ -189,14 +189,17 @@ impl PaneBody {
 /// Kitty puts a placement either below the background, between background and
 /// text, or above text, and the pane has to paint the matching group before or
 /// after its cells to preserve that order.
-fn paint_placement_layer(
-    frame: &mut Frame,
+fn paint_placement_layer<R>(
+    frame: &mut Frame<R>,
     images: &mut crate::pane::ImageCache,
     term: &libghostty_vt::Terminal<'_, '_>,
     boxes: &[PlacementBox],
     body: PaneBody,
     layer: graphics::Layer,
-) {
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
     let clip = body.clip();
     let origin = (body.bounds.x, body.bounds.y);
     frame.with_clip(clip, |f| {
@@ -232,8 +235,8 @@ pub(crate) fn cursor_geometry(
 }
 
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
-pub(crate) fn paint_pane(
-    frame: &mut Frame,
+pub(crate) fn paint_pane<R>(
+    frame: &mut Frame<R>,
     pane: &mut Pane,
     rect: Rectangle,
     cell: CellDims,
@@ -241,7 +244,9 @@ pub(crate) fn paint_pane(
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
-) {
+) where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
     let pane_id = pane.id;
     let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
     let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
@@ -569,29 +574,35 @@ where
     }
 }
 
-fn draw_glyph(
-    frame: &mut Frame,
+fn draw_glyph<R>(
+    frame: &mut Frame<R>,
     glyph: char,
     x: f32,
     baseline_y: f32,
     color: Color,
     font_px: f32,
     font: Font,
-) {
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
     let mut buf = [0u8; 4];
     let s = glyph.encode_utf8(&mut buf);
     draw_str(frame, s, x, baseline_y, color, font_px, font);
 }
 
-fn draw_str(
-    frame: &mut Frame,
+fn draw_str<R>(
+    frame: &mut Frame<R>,
     text: &str,
     x: f32,
     baseline_y: f32,
     color: Color,
     font_px: f32,
     font: Font,
-) {
+)
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
     if text.is_empty() {
         return;
     }
