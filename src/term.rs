@@ -225,20 +225,9 @@ impl PlaceholderRun {
     }
 }
 
-/// Decodes one cell's placeholder information, or `None` when the cell is not
-/// a placeholder.
-///
-/// The low 24 bits of the image id are the cell's foreground colour: in the
-/// protocol's 256-colour form (`38;5;N`) that is the palette *index* `N`, in
-/// the true-colour form (`38;2;r;g;b`) the r/g/b triple. The style is read
-/// unresolved for exactly that reason — the resolved colour has already
-/// replaced the index with the palette entry's RGB.
-///
-/// Missing diacritics inherit from the cell to the left exactly as the protocol
-/// prescribes: with no diacritics the row, the column and the high id byte
-/// continue from it; with only a row diacritic the column and high byte do.
-/// Anything unparseable is treated as absent — the same leniency kitty has —
-/// so a malformed sequence paints nothing instead of panicking.
+/// Decodes one placeholder cell, or `None` when the cell is not one. The id's
+/// low 24 bits are the *unresolved* fg colour — palette index for `38;5;N`,
+/// r/g/b for `38;2;r;g;b`; missing diacritics inherit from the left cell.
 fn placeholder_cell(
     cell: &libghostty_vt::render::CellIteration<'_, '_>,
     prev: Option<PlaceholderCell>,
@@ -377,10 +366,9 @@ struct VirtualPlacement {
 /// names, and the placement's box is the cell grid it was declared over,
 /// positioned from the first cell's own row/column index inside the image.
 ///
-/// The image id comes from the cell's foreground colour: the 256-colour form
-/// carries a palette index, the true-colour form the id's bytes, and
-/// [`placeholder_cell`] has already decoded both into an id. A run that matches
-/// no stored placement paints nothing.
+/// The image id comes from the cell's foreground colour in either form, already
+/// decoded by [`placeholder_cell`]; a run that matches no stored placement
+/// paints nothing.
 pub fn virtual_placement_boxes(
     term: &Terminal<'_, '_>,
     snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
@@ -3066,10 +3054,9 @@ mod tests {
         .into_bytes()
     }
 
-    /// TideMail's placeholder block: one SGR-prefixed row per image row, each
-    /// four placeholder cells wide, every cell carrying row, column and high-id
-    /// diacritics, and `SGR 39` closing the row. `fg` is the whole SGR that
-    /// carries the image id.
+    /// TideMail's placeholder block: one SGR-prefixed row per image row, four
+    /// cells wide, row/column/high-id diacritics per cell, `SGR 39` closing the
+    /// row. `fg` is the whole SGR that carries the image id.
     fn tidemail_placeholder_rows(fg: &str, rows: usize, cols: usize, high: usize) -> String {
         (0..rows)
             .map(|r| {
@@ -3084,13 +3071,9 @@ mod tests {
             .collect()
     }
 
-    /// RED-first: TideMail writes the image id as a 256-colour SGR parameter
-    /// (`38;5;7`), so the low 24 bits of the id are the palette *index* 7, not
-    /// palette entry 7's resolved colour. Reading the resolved colour loses the
-    /// id and the reserved image band stays blank.
-    ///
-    /// Runs in a child process because the PNG decoder install is one-way and
-    /// would poison `png_payload_is_rejected_without_a_decoder`.
+    /// RED-first: TideMail sends the id as SGR `38;5;7`, a palette *index*; the
+    /// resolved colour loses it and the band stays blank. A child process, since
+    /// the PNG decoder install is one-way and would poison the no-decoder test.
     #[test]
     fn tidemail_placeholder_cells_read_the_fg_index_as_the_image_id() {
         const CHILD_ENV: &str = "GHOSTWAVE_TIDEMAIL_PLACEHOLDER_CHILD";
