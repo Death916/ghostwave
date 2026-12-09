@@ -773,8 +773,12 @@ fn main() -> iced::Result {
         app = app.font(custom_bytes);
     }
     app = app.default_font(ui_fonts::primary());
-    for (_family, bytes) in ui_fonts::fallback_bytes(12) {
-        app = app.font(bytes);
+    let fallbacks = ui_fonts::fallback_bytes(12);
+    for (_, bytes) in &fallbacks {
+        app = app.font(bytes.clone());
     }
+    // Registered with iced *and* kept parsed, so the painter can ask which face
+    // has a codepoint the primary lacks.
+    ui_fonts::register_fallbacks(fallbacks);
     app.run()
 }

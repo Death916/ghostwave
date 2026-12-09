@@ -21,31 +21,105 @@ static ACTIVE_BYTES: OnceLock<Option<&'static [u8]>> = OnceLock::new();
 /// runs inside a canvas' `draw`, i.e. once per pane per frame. The leaked name
 /// now lives as long as the process, the same way a font database entry does.
 static PRIMARY_FONT: OnceLock<iced::Font> = OnceLock::new();
+/// The faces the painter may fall back to, one per codepoint, in preference
+/// order. Set by [`register_fallbacks`] once the app has picked them.
+static FALLBACK_FACES: OnceLock<Vec<FallbackFace>> = OnceLock::new();
 
-/// Initializes the primary font family and bytes from user config if provided.
-/// Falls back to bundled JetBrains Mono if omitted or not found.
+/// A loaded fallback face: the iced font that draws with it, and the parsed
+/// face used to answer "does this face have this codepoint".
+struct FallbackFace {
+    iced: iced::Font,
+    font: fontdue::Font,
+}
+
+/// Initializes the primary font family and bytes: the configured family when it
+/// exists on the system, else fontconfig's `monospace`, else the bundled face.
+///
+/// Logs one `[ghostwave] font: <family>` line naming what the terminal will
+/// actually draw with, whichever of the three answered.
 pub fn init(preferred_family: Option<&str>) {
     if let Some(target) = preferred_family {
         let target_clean = target.trim();
         if !target_clean.is_empty() {
             if let Some((family, bytes)) = resolve_family(target_clean) {
-                eprintln!("{}", custom_font_message(&family));
-                let leaked_bytes: &'static [u8] = Box::leak(bytes.into_boxed_slice());
-                let _ = ACTIVE_FAMILY.set(family);
-                let _ = ACTIVE_BYTES.set(Some(leaked_bytes));
-                let _ = PRIMARY_FONT.set(font_for(active_family()));
+                activate(&family, Some(bytes), "");
                 return;
-            } else {
-                eprintln!(
-                    "[ghostwave] font '{}' not found on system; falling back to bundled JetBrains Mono",
-                    loggable(target_clean)
-                );
             }
+            eprintln!(
+                "[ghostwave] font '{}' not found on system; using the system monospace or bundled JetBrains Mono",
+                loggable(target_clean)
+            );
         }
     }
-    let _ = ACTIVE_FAMILY.set("JetBrains Mono".to_string());
-    let _ = ACTIVE_BYTES.set(None);
-    let _ = PRIMARY_FONT.set(font_for("JetBrains Mono"));
+    if let Some(mono) = fontconfig_monospace() {
+        if let Some((family, bytes)) = resolve_family(&mono) {
+            activate(&family, Some(bytes), " (fontconfig monospace)");
+            return;
+        }
+    }
+    activate("JetBrains Mono", None, " (bundled)");
+}
+
+/// Makes `family` the primary face and publishes the font iced measures with.
+fn activate(family: &str, bytes: Option<Vec<u8>>, source: &str) {
+    eprintln!("{}", font_line(family, source));
+    let leaked_bytes: Option<&'static [u8]> = bytes.map(|b| &*Box::leak(b.into_boxed_slice()));
+    let _ = ACTIVE_FAMILY.set(family.to_string());
+    let _ = ACTIVE_BYTES.set(leaked_bytes);
+    let _ = PRIMARY_FONT.set(font_for(active_family()));
+}
+
+/// The diagnostic naming the face the terminal draws with.
+///
+/// The family is Fontconfig metadata (or user config), so it goes through
+/// [`loggable`] before it reaches a terminal line.
+fn font_line(family: &str, source: &str) -> String {
+    format!("[ghostwave] font: {}{source}", loggable(family))
+}
+
+/// The family fontconfig answers for `monospace`, e.g. the desktop theme's
+/// IoskeleyMono Nerd Font Mono.
+///
+/// `None` when fontconfig or the query is unavailable; the bundled face is
+/// then the last resort. The first family of a comma-separated answer is used.
+pub fn fontconfig_monospace() -> Option<String> {
+    for bin in FC_MATCH_BINARIES {
+        let Ok(out) = Command::new(bin)
+            .args(["-f", "%{family}", "monospace"])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let family = normalise_family(text.split(',').next().unwrap_or(""));
+        if !family.is_empty() {
+            return Some(family);
+        }
+    }
+    None
+}
+
+/// Registers the faces the pane painter may draw a codepoint with.
+///
+/// A face that cannot be parsed is skipped: it can never answer a coverage
+/// question, so it would be dead weight in the list. Call once, before the
+/// first frame.
+pub fn register_fallbacks(faces: Vec<(String, Vec<u8>)>) {
+    let parsed: Vec<FallbackFace> = faces
+        .into_iter()
+        .filter_map(|(family, bytes)| {
+            let font = fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default())
+                .ok()?;
+            Some(FallbackFace {
+                iced: font_for(&family),
+                font,
+            })
+        })
+        .collect();
+    let _ = FALLBACK_FACES.set(parsed);
 }
 
 /// The family the cells are measured from and the primary text is drawn in —
@@ -132,6 +206,13 @@ const FC_LIST_BINARIES: [&str; 3] = [
     "fc-list",
     "/run/current-system/sw/bin/fc-list",
     "/usr/bin/fc-list",
+];
+
+/// `fc-match` locations, in the same probe order as [`FC_LIST_BINARIES`].
+const FC_MATCH_BINARIES: [&str; 3] = [
+    "fc-match",
+    "/run/current-system/sw/bin/fc-match",
+    "/usr/bin/fc-match",
 ];
 
 /// Registered separately, so it must not also be loaded as a fallback.
@@ -261,25 +342,67 @@ fn fallback_summary(names: &[&str]) -> String {
     format!("{} ({})", names.len(), escaped.join(", "))
 }
 
-/// The diagnostic logged when a configured family resolves to a system face.
+/// Whether a face can draw a codepoint.
 ///
-/// The family is Fontconfig metadata, so it goes through [`loggable`].
-fn custom_font_message(family: &str) -> String {
-    format!("[ghostwave] custom font configured: {}", loggable(family))
+/// Implemented for a parsed face, and by tests that need to dictate coverage
+/// without carrying a real font around.
+pub(crate) trait GlyphCoverage {
+    fn covers(&self, ch: char) -> bool;
 }
 
-struct Candidate {
-    score: i32,
-    /// Position in `fc-list` output; the final tie-break so ordering is stable.
-    order: usize,
-    family: String,
-    path: String,
+impl GlyphCoverage for fontdue::Font {
+    fn covers(&self, ch: char) -> bool {
+        self.lookup_glyph_index(ch) != 0
+    }
+}
+
+/// The index of the first fallback face that draws `ch`, or `None` when the
+/// primary face does.
+///
+/// This is what kills tofu: `Frame::fill_text` takes one family per run, so a
+/// registered fallback is never consulted unless the painter picks it here.
+pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
+    ch: char,
+    primary: &C,
+    fallbacks: impl IntoIterator<Item = &'a C>,
+) -> Option<usize> {
+    if primary.covers(ch) {
+        return None;
+    }
+    fallbacks.into_iter().position(|f| f.covers(ch))
+}
+
+/// The primary face, parsed once, for codepoint coverage questions.
+fn primary_face() -> &'static fontdue::Font {
+    static FACE: OnceLock<fontdue::Font> = OnceLock::new();
+    FACE.get_or_init(|| {
+        fontdue::Font::from_bytes(primary_bytes(), fontdue::FontSettings::default())
+            .expect("fontdue: parse primary font")
+    })
+}
+
+/// The font a cell's text must be drawn with: the primary when it has the
+/// codepoint, else the first registered fallback that does.
+///
+/// Call it with the cell's base codepoint. Drawing the cell with this face is
+/// what makes a nerd/PUA glyph render instead of a tofu box.
+pub fn face_for(ch: char) -> iced::Font {
+    let Some(faces) = FALLBACK_FACES.get() else {
+        return primary();
+    };
+    match pick_fallback(ch, primary_face(), faces.iter().map(|f| &f.font)) {
+        Some(i) => faces[i].iced,
+        None => primary(),
+    }
 }
 
 /// Priority score for a font family (higher = preferred fallback).
 ///
-/// `<= 0` means "do not load": colour bitmap fonts (CBDT/CBLC) score -1000,
-/// because the renderer cannot rasterise them.
+/// Colour bitmap fonts (CBDT/CBLC) score -1000: the renderer cannot rasterise
+/// them. An unrecognised outline face scores [`UNKNOWN_FACE_SCORE`] rather than
+/// zero — a symbol face whose family name nobody taught this table (Font
+/// Awesome, an icon font) is still the only face that may have the codepoint,
+/// so dropping it guarantees tofu.
 fn score_family(family: &str) -> i32 {
     let f = family.to_lowercase();
     let has = |s: &str| f.contains(s);
@@ -314,8 +437,20 @@ fn score_family(family: &str) -> i32 {
     {
         50
     } else {
-        0
+        UNKNOWN_FACE_SCORE
     }
+}
+
+/// Score of an outline face this table does not know: last in line, but in
+/// line.
+const UNKNOWN_FACE_SCORE: i32 = 10;
+
+struct Candidate {
+    score: i32,
+    /// Position in `fc-list` output; the final tie-break so ordering is stable.
+    order: usize,
+    family: String,
+    path: String,
 }
 
 /// Every `JetBrainsMono*` design collapses into one slot.
@@ -472,8 +607,48 @@ mod tests {
         assert_eq!(score_family("Symbola"), 70);
         assert_eq!(score_family("Noto Emoji"), 65);
         assert_eq!(score_family("Fira Code"), 50);
-        assert_eq!(score_family("Fira Sans"), 0);
+        assert_eq!(score_family("Fira Sans"), UNKNOWN_FACE_SCORE);
+        // An icon face nobody taught the table must survive: it is the only
+        // face that can have a Font Awesome codepoint.
+        assert!(score_family("Font Awesome 6 Free") > 0);
+        assert!(
+            score_family("Font Awesome 6 Free") < score_family("DejaVu Sans Mono"),
+            "a symbol face must still rank below a real mono face"
+        );
         assert!(score_family("Noto Color Emoji") <= 0);
+    }
+
+    /// A codepoint the primary lacks is drawn with the first fallback that has
+    /// it; a codepoint the primary has never leaves the primary.
+    #[test]
+    fn pick_face_for_codepoint_falls_through_to_a_covering_face() {
+        struct Stub(&'static [char]);
+        impl GlyphCoverage for Stub {
+            fn covers(&self, ch: char) -> bool {
+                self.0.contains(&ch)
+            }
+        }
+
+        let primary = Stub(&['a', 'b']);
+        let symbols = Stub(&['\u{2713}']);
+        let empty = Stub(&[]);
+        let faces = [&symbols, &empty];
+
+        assert_eq!(
+            pick_fallback('\u{2713}', &primary, faces),
+            Some(0),
+            "a missing codepoint must fall through to the face that has it"
+        );
+        assert_eq!(
+            pick_fallback('a', &primary, faces),
+            None,
+            "a covered codepoint must stay on the primary face"
+        );
+        assert_eq!(
+            pick_fallback('\u{2603}', &primary, faces),
+            None,
+            "a codepoint no face has must stay on the primary (tofu, not a wrong face)"
+        );
     }
 
     #[test]
@@ -561,32 +736,36 @@ mod tests {
 
     /// The custom-font diagnostic takes the same treatment.
     #[test]
-    fn custom_font_message_is_terminal_safe() {
-        let msg = custom_font_message("Evil\u{1b}[2J\u{7} Mono");
+    fn font_line_is_terminal_safe() {
+        let msg = font_line("Evil\u{1b}[2J\u{7} Mono", "");
         assert_eq!(
             msg,
-            "[ghostwave] custom font configured: Evil\\u{1b}[2J\\u{7} Mono"
+            "[ghostwave] font: Evil\\u{1b}[2J\\u{7} Mono"
         );
         assert!(!msg.chars().any(char::is_control), "{msg:?}");
         assert_eq!(
-            custom_font_message("DejaVu Sans Mono"),
-            "[ghostwave] custom font configured: DejaVu Sans Mono"
+            font_line("DejaVu Sans Mono", ""),
+            "[ghostwave] font: DejaVu Sans Mono"
+        );
+        assert_eq!(
+            font_line("IoskeleyMono Nerd Font Mono", " (fontconfig monospace)"),
+            "[ghostwave] font: IoskeleyMono Nerd Font Mono (fontconfig monospace)"
         );
     }
 
-    /// A configured family carrying a right-to-left override must be escaped in
-    /// the same diagnostic, with ordinary family text left untouched.
+    /// A family carrying a right-to-left override must be escaped in the same
+    /// diagnostic, with ordinary family text left untouched.
     #[test]
-    fn custom_font_message_escapes_bidi_controls() {
-        let msg = custom_font_message("\u{202e}Mono\u{2067}\u{61c}");
+    fn font_line_escapes_bidi_controls() {
+        let msg = font_line("\u{202e}Mono\u{2067}\u{61c}", "");
         assert_eq!(
             msg,
-            "[ghostwave] custom font configured: \\u{202e}Mono\\u{2067}\\u{61c}"
+            "[ghostwave] font: \\u{202e}Mono\\u{2067}\\u{61c}"
         );
         assert_no_hostile_controls(&msg);
         assert_eq!(
-            custom_font_message("Noto Sans Mono"),
-            "[ghostwave] custom font configured: Noto Sans Mono"
+            font_line("Noto Sans Mono", ""),
+            "[ghostwave] font: Noto Sans Mono"
         );
     }
 

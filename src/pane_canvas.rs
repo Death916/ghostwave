@@ -383,7 +383,16 @@ pub(crate) fn paint_pane(
             }
 
             if has_glyphs {
-                draw_str(frame, &text_buf, x, baseline_y, fg, font_px, font);
+                // One family per run is all `fill_text` takes, so the face is
+                // chosen here: the primary when it has the codepoint, else the
+                // first fallback that does. Without this a nerd/PUA glyph the
+                // primary lacks is tofu however many fallbacks are registered.
+                let face = text_buf
+                    .chars()
+                    .next()
+                    .map(crate::ui_fonts::face_for)
+                    .unwrap_or(font);
+                draw_str(frame, &text_buf, x, baseline_y, fg, font_px, face);
             }
 
             x += cw;
