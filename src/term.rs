@@ -124,6 +124,49 @@ pub fn placement_boxes(term: &Terminal<'_, '_>, cell: CellDims) -> Vec<Placement
     boxes
 }
 
+/// Every placement a pane is currently showing, without touching the image
+/// storage when the pane has never received a kitty graphics APC.
+///
+/// Placement geometry costs a storage iterator and a `Vec` per paint; a
+/// terminal that has only ever printed text has nothing to iterate. See
+/// [`TermPane::saw_kitty_graphics`].
+pub fn pane_placement_boxes(term: &TermPane, cell: CellDims) -> Vec<PlacementBox> {
+    if !term.saw_kitty_graphics {
+        return Vec::new();
+    }
+    placement_boxes(&term.term, cell)
+}
+
+/// Whether a byte stream contains the kitty graphics APC introducer `ESC _ G`.
+///
+/// The introducer can be split across two chunks of pty output, so the scanner
+/// carries the last two bytes of the previous chunk into the next one.
+#[derive(Default)]
+struct ApcScanner {
+    tail: [u8; 3],
+    len: usize,
+}
+
+impl ApcScanner {
+    /// Whether `data`, continuing where the previous chunk ended, contains
+    /// `ESC _ G`.
+    fn saw_graphics_apc(&mut self, data: &[u8]) -> bool {
+        let mut window = self.tail;
+        let mut len = self.len;
+        let mut found = false;
+        for &b in data {
+            window = [window[1], window[2], b];
+            len = (len + 1).min(3);
+            if len == 3 && window == [0x1b, b'_', b'G'] {
+                found = true;
+            }
+        }
+        self.tail = window;
+        self.len = len;
+        found
+    }
+}
+
 /// The kitty z-layer a placement's index falls in.
 ///
 /// The boundaries are the protocol's: below everything, between background and
@@ -407,6 +450,16 @@ pub struct TermPane {
     pub cursor_style: Option<libghostty_vt::render::CursorVisualStyle>,
     /// Idle scrollback-compression bookkeeping; see [`TermPane::compress_idle_step`].
     compression: IdleCompression,
+    /// Whether any inbound chunk has carried a kitty graphics APC (`ESC _ G`).
+    ///
+    /// Placement geometry costs an iterator over the terminal's image storage
+    /// per paint, and a terminal that has never used graphics has nothing to
+    /// iterate; this gates that work off. It never clears: an image that is
+    /// deleted leaves the flag set, so the cost falls back to the pre-gate one,
+    /// never to a missed placement.
+    pub saw_kitty_graphics: bool,
+    /// Carries the bytes between chunks for [`Self::saw_kitty_graphics`].
+    apc_scan: ApcScanner,
 }
 
 /// How long a terminal must sit unchanged before its scrollback is compressed.
@@ -631,6 +684,8 @@ impl TermPane {
             log,
             cursor_style: None,
             compression: IdleCompression::new(),
+            saw_kitty_graphics: false,
+            apc_scan: ApcScanner::default(),
         })
         .map(|mut pane| {
             if spawn {
@@ -891,6 +946,9 @@ impl TermPane {
     pub fn scan_queries(&mut self, data: &[u8]) {
         let replies = self.font_query.feed(data, &self.font_family);
         self.response.extend_from_slice(&replies);
+        if !self.saw_kitty_graphics && self.apc_scan.saw_graphics_apc(data) {
+            self.saw_kitty_graphics = true;
+        }
     }
 
     pub fn flush_response(&mut self) {
@@ -2370,5 +2428,44 @@ mod tests {
             .expect("a bare URL stays clickable");
         assert_eq!(target, "https://example.com/plain");
         assert_eq!((start, end), (4, 29));
+    }
+
+    /// A pane that never used kitty graphics must not walk the image storage.
+    ///
+    /// The gate is the `ESC _ G` introducer, and it has to survive the sequence
+    /// arriving split across two pty chunks — the pty reader hands over
+    /// arbitrary boundaries.
+    #[test]
+    fn a_pane_without_graphics_does_no_placement_work() {
+        let cell = CellDims {
+            w: 8.0,
+            h: 16.0,
+            baseline: 12.0,
+        };
+        let mut pane = TermPane::new(80, 24, cell, None, &[], None, 100, 0, false, None)
+            .expect("a term pane without a child");
+
+        let boxes = pane_placement_boxes(&pane, cell);
+        assert!(boxes.is_empty(), "no images, no placement boxes");
+        assert_eq!(
+            boxes.capacity(),
+            0,
+            "the empty answer must not allocate a Vec"
+        );
+
+        // Text alone never sets the gate.
+        pane.term.vt_write(b"plain text, no images\r\n");
+        pane.scan_queries(b"plain text, no images\r\n");
+        assert!(!pane.saw_kitty_graphics, "text is not a graphics APC");
+        assert_eq!(pane_placement_boxes(&pane, cell).capacity(), 0);
+
+        // The introducer, split so that `ESC` ends the first chunk.
+        pane.scan_queries(b"\x1b");
+        assert!(!pane.saw_kitty_graphics, "half an introducer is not one");
+        pane.scan_queries(b"_Gi=1,a=p;\x1b\\");
+        assert!(
+            pane.saw_kitty_graphics,
+            "an introducer split across chunks must still open the gate"
+        );
     }
 }

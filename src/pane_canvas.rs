@@ -2,7 +2,7 @@
 //! per-cell fg/bg, text, underline/strikethrough, cursor, then the pane frames
 //! and their labels. Rects are canvas-local coordinates.
 
-use ghostwave::term::{CellDims, PlacementBox, ReconnectState, placement_boxes};
+use ghostwave::term::{CellDims, PlacementBox, ReconnectState, pane_placement_boxes};
 use ghostwave::theme::Theme as GhostTheme;
 use iced::widget::canvas::{Frame, Text as CanvasText};
 use iced::widget::text;
@@ -265,7 +265,7 @@ pub(crate) fn paint_pane(
     // Kitty images: the two lower layers go under the cells, AboveText goes over
     // them. Everything is clipped to the pane body, so a placement can never
     // paint on the pane's frame stroke.
-    let boxes = placement_boxes(&term.term, cell);
+    let boxes = pane_placement_boxes(term, cell);
     let body = PaneBody { bounds: rect, padding };
     for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
         paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
