@@ -8,7 +8,7 @@ use ghostwave::ui_fonts;
 use iced::{
     keyboard,
     widget::{pane_grid, Stack},
-    Background, Element, Fill, Length, Padding, Size, Subscription, Task,
+    Background, Element, Fill, Length, Padding, Point, Size, Subscription, Task,
 };
 use libghostty_vt::key;
 
@@ -78,6 +78,9 @@ pub enum Message {
     FocusTab(usize),
     /// Focuses a pane by its tab-local index.
     FocusPane(usize),
+    /// Takes the keyboard for the scratchpad overlay without touching the layout's
+    /// focus: published when the overlay is clicked.
+    FocusScratchpad,
     /// A pane-local mouse event: forwarded into the application (when it tracks
     /// the mouse) or into selection / viewport scrolling.
     Mouse {
@@ -289,6 +292,11 @@ impl App {
                 }
             }
             Message::FocusPane(index) => self.state.focus(index),
+            Message::FocusScratchpad => {
+                if self.state.scratchpad.is_open() {
+                    self.state.scratchpad.keyboard_focus = true;
+                }
+            }
             Message::Mouse {
                 tab,
                 pane,
@@ -373,7 +381,7 @@ impl App {
             }
             Message::Search(message) => {
                 let closing = matches!(message, search_overlay::SearchMessage::Close);
-                let pane = self.state.active_pane();
+                let pane = self.state.input_pane();
                 let mut term = pane.as_ref().map(|pane| pane.lock().unwrap());
                 if let Some(search) = self.state.search.as_mut() {
                     search.update_with_term(message, term.as_mut().map(|guard| &mut guard.term));
@@ -524,11 +532,8 @@ impl App {
     /// absolute positioning, so a full-size layer carries the float at `position()` via
     /// padding.
     fn float_layer(&self) -> Option<Element<'_, Message>> {
-        use iced::widget::{Canvas, Column, container, mouse_area, text};
-
         let tab = self.state.current();
         let tab_index = self.state.active_tab;
-        let theme = self.state.theme;
         let mut floats: Vec<_> = self.state.scratchpad.visible_floats().collect();
         floats.sort_by_key(|float| float.z_index);
 
@@ -540,69 +545,118 @@ impl App {
             let Some(handle) = tab.pane(index).cloned() else {
                 continue;
             };
-            let tracking = handle.lock().unwrap().mouse_tracking();
-            let title = {
-                let guard = handle.lock().unwrap();
-                let cached = guard.cached_title();
-                if cached.is_empty() {
-                    "float".to_string()
-                } else {
-                    cached.to_string()
-                }
-            };
-            let (pos, size) = (float.position(), float.size());
-            let canvas = Canvas::new(panes_grid::PaneCanvas {
-                tab: tab_index,
-                pane: index,
-                pane_id: float.id(),
+            layers.push(self.pane_layer(
                 handle,
-                cell: self.state.cell,
-                font_px: self.state.config.font_size,
-                padding: self.state.config.padding,
-                scale: self.state.scale,
-                tracking,
-                theme,
-            })
-            .width(Fill)
-            .height(Fill);
-            let window = Column::with_children(vec![
-                container(text(title).size(12.0).font(ui_fonts::primary()))
-                    .width(Fill)
-                    .padding([2.0, 6.0])
-                    .style(move |_theme| container::Style {
-                        background: Some(Background::Color(pane_canvas::rgb(theme.tab_active))),
-                        ..Default::default()
-                    })
-                    .into(),
-                container(canvas)
-                    .width(Fill)
-                    .height(Fill)
-                    .style(move |_theme| container::Style {
-                        border: iced::Border {
-                            color: pane_canvas::rgb(theme.frame_active),
-                            width: 2.0,
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    })
-                    .into(),
-            ])
-            .width(size.width)
-            .height(size.height);
-            layers.push(
-                container(mouse_area(window).on_press(Message::FocusPane(index)))
-                    .width(Fill)
-                    .height(Fill)
-                    .padding(Padding {
-                        top: pos.y,
-                        left: pos.x,
-                        ..Padding::ZERO
-                    })
-                    .into(),
-            );
+                float.id(),
+                tab_index,
+                index,
+                float.position(),
+                float.size(),
+                Message::FocusPane(index),
+            ));
         }
 
         (!layers.is_empty()).then(|| Stack::with_children(layers).into())
+    }
+
+    /// The scratchpad overlay, painted for every tab while it is open.
+    ///
+    /// The terminal is owned by the scratchpad state, not by a tab, so this layer
+    /// never resolves a tab's `panes` and does not care which panes are open.
+    fn scratchpad_layer(&self) -> Option<Element<'_, Message>> {
+        let scratchpad = &self.state.scratchpad;
+        if !scratchpad.is_open() {
+            return None;
+        }
+        let handle = scratchpad.pane_handle()?.clone();
+        let pane_id = scratchpad.pane_id()?;
+        let rect = scratchpad.rect()?;
+        Some(self.pane_layer(
+            handle,
+            pane_id,
+            self.state.active_tab,
+            // No tab-local index exists for the scratchpad; the canvas keeps this
+            // field for its debug log only.
+            usize::MAX,
+            Point::new(rect.x, rect.y),
+            Size::new(rect.width, rect.height),
+            Message::FocusScratchpad,
+        ))
+    }
+
+    /// One overlay pane — title bar plus terminal canvas — at `pos` and `size`.
+    ///
+    /// `tab_index` and `index` are only what the canvas tags its mouse events with
+    /// and logs; pty messages are routed by `pane_id` instead.
+    fn pane_layer(
+        &self,
+        handle: pane::SharedPane,
+        pane_id: pane::PaneId,
+        tab_index: usize,
+        index: usize,
+        pos: Point,
+        size: Size,
+        on_press: Message,
+    ) -> Element<'_, Message> {
+        use iced::widget::{Canvas, Column, container, mouse_area, text};
+
+        let theme = self.state.theme;
+        let tracking = handle.lock().unwrap().mouse_tracking();
+        let title = {
+            let guard = handle.lock().unwrap();
+            let cached = guard.cached_title();
+            if cached.is_empty() {
+                "float".to_string()
+            } else {
+                cached.to_string()
+            }
+        };
+        let canvas = Canvas::new(panes_grid::PaneCanvas {
+            tab: tab_index,
+            pane: index,
+            pane_id,
+            handle,
+            cell: self.state.cell,
+            font_px: self.state.config.font_size,
+            padding: self.state.config.padding,
+            tracking,
+            theme,
+        })
+        .width(Fill)
+        .height(Fill);
+        let window = Column::with_children(vec![
+            container(text(title).size(12.0).font(ui_fonts::primary()))
+                .width(Fill)
+                .padding([2.0, 6.0])
+                .style(move |_theme| container::Style {
+                    background: Some(Background::Color(pane_canvas::rgb(theme.tab_active))),
+                    ..Default::default()
+                })
+                .into(),
+            container(canvas)
+                .width(Fill)
+                .height(Fill)
+                .style(move |_theme| container::Style {
+                    border: iced::Border {
+                        color: pane_canvas::rgb(theme.frame_active),
+                        width: 2.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                })
+                .into(),
+        ])
+        .width(size.width)
+        .height(size.height);
+        container(mouse_area(window).on_press(on_press))
+            .width(Fill)
+            .height(Fill)
+            .padding(Padding {
+                top: pos.y,
+                left: pos.x,
+                ..Padding::ZERO
+            })
+            .into()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -633,6 +687,9 @@ impl App {
         }
         if let Some(floats) = floats {
             layers.push(floats);
+        }
+        if let Some(scratchpad) = self.scratchpad_layer() {
+            layers.push(scratchpad);
         }
         if let Some(search) = self.state.search.as_ref() {
             layers.push(search_overlay::search_overlay_mapped(
@@ -694,6 +751,11 @@ impl App {
                 let slot = { handle.lock().unwrap().rx.clone() };
                 subs.push(Subscription::run_with(slot, pty_bridge::stream));
             }
+        }
+        // The scratchpad is in no tab, so its pty bridge is subscribed here.
+        if let Some(handle) = self.state.scratchpad.pane_handle() {
+            let slot = { handle.lock().unwrap().rx.clone() };
+            subs.push(Subscription::run_with(slot, pty_bridge::stream));
         }
         Subscription::batch(subs)
     }
