@@ -3049,9 +3049,14 @@ mod tests {
             return;
         }
 
-        let mut term =
-            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
-        term.set_kitty_image_storage_limit(64 * 1024 * 1024).unwrap();
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
         term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
         install_png_decoder().unwrap();
 
@@ -3087,8 +3092,29 @@ mod tests {
         assert_eq!(b.source, (0, 0, 2, 2), "the whole image is the source");
     }
 
+    /// A terminal holding a `2×2` raw-RGB (`f=24`) virtual placement in a 4×2
+    /// cell grid. Raw pixels need no PNG decoder, so this runs on any thread.
+    fn term_with_rgb_virtual_placement(
+        image_id: u32,
+        cell: CellDims,
+    ) -> Terminal<'static, 'static> {
+        let rgb = base64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        let apc = format!("\x1b_Ga=T,f=24,s=2,v=2,i={image_id},U=1,c=4,r=2;{rgb}\x1b\\");
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
+        term.vt_write(apc.as_bytes());
+        term
+    }
+
     /// The true-colour form still works: `38;2;r;g;b` carries the id as the
-    /// r/g/b triple. Raw pixels (`f=24`) so this test needs no PNG decoder.
+    /// r/g/b triple.
     #[test]
     fn a_truecolour_placeholder_still_names_the_image_id() {
         let cell = CellDims {
@@ -3096,19 +3122,17 @@ mod tests {
             h: 26.0,
             baseline: 20.0,
         };
-        let rgb = base64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
-        let apc = format!("\x1b_Ga=T,f=24,s=2,v=2,i=7,U=1,c=4,r=2;{rgb}\x1b\\");
-        let mut term =
-            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
-        term.set_kitty_image_storage_limit(64 * 1024 * 1024).unwrap();
-        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
-        term.vt_write(apc.as_bytes());
+        let mut term = term_with_rgb_virtual_placement(7, cell);
         term.vt_write(tidemail_placeholder_rows("\x1b[38;2;0;0;7m", 2, 4, 0).as_bytes());
 
         let mut state = RenderState::new().unwrap();
         let snapshot = state.update(&term).unwrap();
         let boxes = virtual_placement_boxes(&term, &snapshot, cell);
-        assert_eq!(boxes.len(), 1, "the true-colour id must still match: {boxes:?}");
+        assert_eq!(
+            boxes.len(),
+            1,
+            "the true-colour id must still match: {boxes:?}"
+        );
         assert_eq!(boxes[0].image_id, 7);
     }
 
@@ -3121,13 +3145,7 @@ mod tests {
             h: 26.0,
             baseline: 20.0,
         };
-        let rgb = base64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
-        let apc = format!("\x1b_Ga=T,f=24,s=2,v=2,i=7,U=1,c=4,r=2;{rgb}\x1b\\");
-        let mut term =
-            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
-        term.set_kitty_image_storage_limit(64 * 1024 * 1024).unwrap();
-        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
-        term.vt_write(apc.as_bytes());
+        let mut term = term_with_rgb_virtual_placement(7, cell);
         term.vt_write(tidemail_placeholder_rows("\x1b[38;5;99m", 2, 4, 0).as_bytes());
         term.vt_write(tidemail_placeholder_rows("\x1b[38;2;0;0;99m", 2, 4, 0).as_bytes());
 
