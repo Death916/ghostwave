@@ -252,8 +252,17 @@ pub(crate) fn paint_pane(
 
     // Kitty images: the two lower layers go under the cells, AboveText goes over
     // them. Everything is clipped to the pane body, so a placement can never
-    // paint on the pane's frame stroke.
-    let boxes = pane_placement_boxes(term, cell);
+    // paint on the pane's frame stroke. Virtual (unicode-placeholder) placements
+    // are not in the explicit list — their position lives in the placeholder
+    // cells, so they are reconstructed from this frame's snapshot.
+    let mut boxes = pane_placement_boxes(term, cell);
+    if term.saw_kitty_graphics {
+        boxes.extend(ghostwave::term::virtual_placement_boxes(
+            &term.term,
+            &snapshot,
+            cell,
+        ));
+    }
     let body = PaneBody { bounds: rect, padding };
     for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
         paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
@@ -301,6 +310,12 @@ pub(crate) fn paint_pane(
             if c.graphemes_len().unwrap_or(0) > 0 {
                 let _ = c.graphemes_utf8(&mut text_buf);
                 strip_ignorables(&mut text_buf);
+                // A kitty unicode placeholder is a drawing instruction for an
+                // image, not text: the image is painted by the placement pass,
+                // and drawing U+10EEEE here is the tofu block it replaces.
+                if text_buf.starts_with(ghostwave::term::KITTY_PLACEHOLDER) {
+                    text_buf.clear();
+                }
                 has_glyphs = !text_buf.trim().is_empty();
                 if let Ok(Some(fg_c)) = c.fg_color() {
                     fg = to_color(fg_c);
@@ -661,7 +676,7 @@ mod tests {
                 1.0,
             );
             renderer.draw(
-                pixmap.as_mut(),
+                &mut pixmap.as_mut(),
                 &mut mask,
                 &viewport,
                 &[Rectangle::with_size(Size::new(pw as f32, ph as f32))],
