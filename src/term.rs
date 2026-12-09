@@ -441,13 +441,8 @@ fn virtual_placements(term: &Terminal<'_, '_>) -> Vec<VirtualPlacement> {
 }
 
 /// Where each virtual placement lands on screen this frame, plus the screen rows
-/// the placeholder runs came from.
-///
-/// A placement's screen origin is its first placeholder cell's position minus
-/// that cell's row/column index inside the image; when an image is drawn in
-/// pieces the top-left is the minimum over all of them. The returned row list is
-/// sorted and de-duplicated, so a caller can tell whether a later frame's dirty
-/// rows could have moved any of these boxes.
+/// their runs came from (sorted, de-duplicated) so a caller can tell whether a
+/// later frame's dirty rows could move them.
 fn place_virtuals(
     virtuals: &[VirtualPlacement],
     runs: &[PlaceholderRun],
@@ -531,14 +526,9 @@ pub struct PlacementCacheStats {
     pub descriptor_reads: u64,
 }
 
-/// Per-pane cache of [`virtual_placement_boxes`].
-///
-/// Placement descriptors are re-read only when
-/// [`graphics::Graphics::generation`] changes — the crate documents that stamp as
-/// covering every image transmit, placement add and delete — while the box
-/// geometry is rebuilt whenever a row that held a placeholder run (or that now
-/// carries the placeholder flag) was redrawn. A frame in which nothing changed
-/// reuses the previous boxes untouched, allocation-free.
+/// Per-pane cache of [`virtual_placement_boxes`]: descriptors keyed on
+/// [`graphics::Graphics::generation`], geometry on the placeholder rows' dirty
+/// flags. A frame where neither changed is answered from the previous boxes.
 #[derive(Default)]
 pub struct VirtualPlacementCache {
     /// Storage generation the descriptors were read at; `None` before the first
@@ -554,11 +544,10 @@ pub struct VirtualPlacementCache {
 }
 
 impl VirtualPlacementCache {
-    /// The boxes to paint this frame.
+    /// The boxes to paint this frame, from the cache's own buffer.
     ///
-    /// `rows` is the pane's reusable row iterator: the cache runs a single
-    /// dirty-flag pass over it and leaves nothing behind, so the caller may
-    /// re-point it at the same snapshot afterwards.
+    /// `rows` is the pane's reusable iterator: the dirty pass leaves it
+    /// re-pointable at the same snapshot.
     pub fn update<'a>(
         &mut self,
         term: &Terminal<'a, '_>,
@@ -614,11 +603,9 @@ impl VirtualPlacementCache {
         self.rows.clear();
     }
 
-    /// Whether this frame's dirty rows could have moved a placeholder.
-    ///
-    /// A dirty row matters if it held a run last time, or if it now carries the
-    /// placeholder flag — the only way a row gains one is by being written. Rows
-    /// without the flag are skipped without touching their cells.
+    /// Whether this frame's dirty rows could have moved a placeholder: a row
+    /// that held a run last time, or one that now carries the placeholder flag
+    /// (the only way a row gains one is by being written).
     fn touches_placeholder_rows<'a>(
         &self,
         snapshot: &libghostty_vt::render::Snapshot<'a, '_>,
@@ -3389,10 +3376,7 @@ mod tests {
     }
 
     /// The cache follows the image store: an added image appears, a moved
-    /// placeholder block moves its box, and a deleted image paints nothing.
-    ///
-    /// RED-first: [`VirtualPlacementCache`] did not exist when this test was
-    /// written.
+    /// placeholder block moves its box, a deleted image paints nothing.
     #[test]
     fn a_placement_cache_follows_the_image_store() {
         let cell = CellDims {

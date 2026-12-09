@@ -893,12 +893,10 @@ fn fill_rects(fills: &[Option<Color>], x0: f32, cell_w: f32, out: &mut Vec<(f32,
     }
 }
 
-/// Paints a row's cell backgrounds as rectangles, one per run of equal colour.
-///
-/// The fill covers the row's full pitch — the font's ink height *and* the
-/// `row_gap` that sits inside it — because a cell is `cell_h` tall whatever the
-/// glyph inside it is. Painting backgrounds with a block glyph left that gap as
-/// a stripe of pane background under every line: the owner's "lined paper".
+/// Paints a row's cell backgrounds as rectangles, one per run of equal colour,
+/// covering the row's full pitch so no pane-background stripe is left under a
+/// line of text.
+#[cfg(test)]
 pub(crate) fn fill_row_runs<R>(
     frame: &mut Frame<R>,
     y: f32,
@@ -918,6 +916,7 @@ pub(crate) fn fill_row_runs<R>(
 
 /// Paints a row's underline/strikethrough rects. Must run after
 /// [`fill_row_runs`]: a rect painted first is covered by the cell fills.
+#[cfg(test)]
 fn paint_rules<R>(frame: &mut Frame<R>, rules: &[(Rectangle, Color)])
 where
     R: iced::advanced::graphics::geometry::Renderer,
@@ -2020,9 +2019,6 @@ mod tests {
 
     /// A repaint with no new terminal output replays every row instead of
     /// walking its cells again.
-    ///
-    /// The Fast tick repaints continuously, so a pane sitting still used to pay
-    /// a full cell walk per tick for rows libghostty had already narrowed.
     #[test]
     fn a_repaint_with_no_new_output_reuses_every_row() {
         let cell = CellDims {
@@ -2137,11 +2133,7 @@ mod tests {
         );
     }
 
-    /// The image pass on its own: how often a frame walks the image storage.
-    ///
-    /// The old path ran the placement iterator and decoded every placeholder
-    /// row on every frame; the cache is keyed on the storage generation, so a
-    /// pane that repaints without a new image pays nothing.
+    /// The image pass on its own: uncached versus cached, on one snapshot.
     #[test]
     fn placement_geometry_is_not_rebuilt_per_frame() {
         const FRAMES: u64 = 50;
@@ -2150,7 +2142,7 @@ mod tests {
             h: 18.0,
             baseline: 14.0,
         };
-        let mut pane = pane_with_image(cell, 18);
+        let pane = pane_with_image(cell, 18);
         let term = &pane.term.term;
 
         let mut render = libghostty_vt::render::RenderState::new().expect("render state");
