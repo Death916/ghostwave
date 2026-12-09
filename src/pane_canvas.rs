@@ -234,19 +234,59 @@ pub(crate) fn cursor_geometry(
     }
 }
 
+/// What one paint emitted, so a test can count the work rather than eyeball it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaintStats {
+    /// `fill_text` primitives: one per run, plus one per cell that cannot join
+    /// a run.
+    pub fill_text: usize,
+    /// Cells that carried a glyph.
+    pub glyph_cells: usize,
+}
+
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
+///
+/// `scale` is the canvas's device ratio; it decides which cells may join a text
+/// run (see [`near_subpixel_edge`]).
 pub(crate) fn paint_pane<R>(
     frame: &mut Frame<R>,
     pane: &mut Pane,
     rect: Rectangle,
     cell: CellDims,
     padding: f32,
+    scale: f32,
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
-) where
+) -> PaintStats
+where
     R: iced::advanced::graphics::geometry::Renderer,
 {
+    paint_pane_in(
+        frame, pane, rect, cell, padding, scale, font_px, font, theme, true,
+    )
+}
+
+/// Paints the pane, batching neighbouring cells into one `fill_text` per run
+/// when `batch` is set; `batch = false` is the old one-`fill_text`-per-cell
+/// painter, for the render test to diff the two arms. Production passes `true`.
+#[allow(clippy::too_many_arguments)]
+fn paint_pane_in<R>(
+    frame: &mut Frame<R>,
+    pane: &mut Pane,
+    rect: Rectangle,
+    cell: CellDims,
+    padding: f32,
+    scale: f32,
+    font_px: f32,
+    font: Font,
+    theme: &GhostTheme,
+    batch: bool,
+) -> PaintStats
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    let mut stats = PaintStats::default();
     let pane_id = pane.id;
     let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
     let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
@@ -266,11 +306,11 @@ pub(crate) fn paint_pane<R>(
 
     let snapshot = match render_state.update(&term.term) {
         Ok(s) => s,
-        Err(_) => return,
+        Err(_) => return stats,
     };
     let colors = match snapshot.colors() {
         Ok(c) => c,
-        Err(_) => return,
+        Err(_) => return stats,
     };
 
     let default_bg = rgb(theme.bg);
@@ -311,19 +351,23 @@ pub(crate) fn paint_pane<R>(
 
     let mut rows = match row_it.update(&snapshot) {
         Ok(it) => it,
-        Err(_) => return,
+        Err(_) => return stats,
     };
 
     let mut y = oy;
     let mut row_idx: u32 = 0;
     let mut text_buf = String::with_capacity(128);
+    let mut runs = TextRuns::new(batch);
 
     while let Some(row) = rows.next() {
         let mut x = ox;
         let mut col_idx: u16 = 0;
         let mut cells = match cell_it.update(row) {
             Ok(it) => it,
-            Err(_) => continue,
+            Err(_) => {
+                runs.flush(frame, font, font_px, &mut stats);
+                continue;
+            }
         };
         // A run of neighbouring cells that share one background colour, filled
         // as a single rectangle when it ends. Filling each cell exactly means
@@ -437,6 +481,7 @@ pub(crate) fn paint_pane<R>(
             }
 
             if has_glyphs {
+                stats.glyph_cells += 1;
                 // One family per run is all `fill_text` takes, so the face is
                 // chosen here: the primary when it has the codepoint, else the
                 // first fallback that does. Without this a nerd/PUA glyph the
@@ -446,13 +491,34 @@ pub(crate) fn paint_pane<R>(
                     .next()
                     .map(crate::ui_fonts::face_for)
                     .unwrap_or(font);
-                draw_str(frame, &text_buf, x, baseline_y, fg, font_px, face);
+                if face == font && !near_subpixel_edge(x * scale) {
+                    runs.push(
+                        frame, &text_buf, x, cw, baseline_y, fg, font, font_px, &mut stats,
+                    );
+                } else {
+                    // A fallback face or a subpixel-bin-edge cell: drawn alone so
+                    // its position is the cell loop's own arithmetic. See
+                    // `near_subpixel_edge`.
+                    runs.flush(frame, font, font_px, &mut stats);
+                    draw_str(
+                        frame, &text_buf, x, baseline_y, fg, font_px, face, &mut stats,
+                    );
+                }
+            } else if text_buf == " " {
+                // A blank cell carries only an advance, so it can keep a run
+                // going but never starts one.
+                runs.advance_blank(x, cw, baseline_y);
+            } else {
+                // A cell without ink and without a space is a hole: whatever
+                // moves the pen next, this run cannot span it.
+                runs.flush(frame, font, font_px, &mut stats);
             }
 
             x += cw;
             col_idx += 1;
         }
 
+        runs.flush(frame, font, font_px, &mut stats);
         fill_row_runs(frame, y, ch, ox, cw, &fills);
         fills.clear();
         paint_rules(frame, &rules);
@@ -467,6 +533,7 @@ pub(crate) fn paint_pane<R>(
                 match_band,
                 font_px,
                 font,
+                &mut stats,
             );
         }
 
@@ -514,16 +581,19 @@ pub(crate) fn paint_pane<R>(
 
     if debug {
         eprintln!(
-            "[paint] pane={pane_id:?} rect=({:.1},{:.1} {:.1}x{:.1}) selected_cells={selected_cells} matches={}",
+            "[paint] pane={pane_id:?} rect=({:.1},{:.1} {:.1}x{:.1}) selected_cells={selected_cells} matches={} glyphs={} fill_text={}",
             rect.x,
             rect.y,
             rect.width,
             rect.height,
-            term.search.matches.len()
+            term.search.matches.len(),
+            stats.glyph_cells,
+            stats.fill_text
         );
     }
 
     let _ = snapshot.set_dirty(Dirty::Clean);
+    stats
 }
 
 /// Paints a row's cell backgrounds as rectangles, one per run of equal colour.
@@ -574,6 +644,175 @@ where
     }
 }
 
+/// A pending `fill_text` run: neighbours in one row that share ink colour and
+/// baseline. Only a single printable-ASCII character in the grid face joins a
+/// run, and runs are shaped `Basic` so no pair kerning moves a glyph off pitch.
+struct TextRuns {
+    buf: String,
+    open: bool,
+    /// Where the run's first glyph goes, and the x the next cell must have for
+    /// the run to continue.
+    x: f32,
+    next_x: f32,
+    baseline_y: f32,
+    fg: Color,
+    /// Cells the pending run spans.
+    cells: usize,
+    /// Whether runs are built at all; `false` reproduces the per-cell painter.
+    batch: bool,
+}
+
+impl TextRuns {
+    fn new(batch: bool) -> Self {
+        Self {
+            buf: String::with_capacity(256),
+            open: false,
+            x: 0.0,
+            next_x: 0.0,
+            baseline_y: 0.0,
+            fg: Color::BLACK,
+            cells: 0,
+            batch,
+        }
+    }
+
+    /// Whether a cell's text may ride in a run at all.
+    fn joins_runs(text: &str) -> bool {
+        matches!(text.as_bytes(), [b] if b.is_ascii_graphic())
+    }
+
+    /// Adds one cell's glyphs, joining the open run or drawing the cell alone.
+    #[allow(clippy::too_many_arguments)]
+    fn push<R>(
+        &mut self,
+        frame: &mut Frame<R>,
+        text: &str,
+        x: f32,
+        cell_w: f32,
+        baseline_y: f32,
+        fg: Color,
+        font: Font,
+        font_px: f32,
+        stats: &mut PaintStats,
+    ) where
+        R: iced::advanced::graphics::geometry::Renderer,
+    {
+        let joins = self.batch
+            && Self::joins_runs(text)
+            && self.open
+            && self.fg == fg
+            && self.baseline_y == baseline_y
+            && self.next_x == x
+            && self.cells < MAX_RUN_CELLS;
+        if !joins {
+            self.flush(frame, font, font_px, stats);
+            if !self.batch || !Self::joins_runs(text) {
+                draw_str(frame, text, x, baseline_y, fg, font_px, font, stats);
+                return;
+            }
+            self.open = true;
+            self.cells = 0;
+            self.x = x;
+            self.baseline_y = baseline_y;
+            self.fg = fg;
+        }
+        self.buf.push_str(text);
+        self.cells += 1;
+        self.next_x = x + cell_w;
+    }
+
+    /// Extends the open run over a blank cell, which carries only an advance.
+    fn advance_blank(&mut self, x: f32, cell_w: f32, baseline_y: f32) {
+        if self.batch
+            && self.open
+            && self.baseline_y == baseline_y
+            && self.next_x == x
+            && self.cells < MAX_RUN_CELLS
+            && self.buf.len() < MAX_RUN_BYTES
+        {
+            self.buf.push(' ');
+            self.cells += 1;
+            self.next_x = x + cell_w;
+        }
+    }
+
+    /// Draws the open run, if any, as one `fill_text`.
+    fn flush<R>(&mut self, frame: &mut Frame<R>, font: Font, font_px: f32, stats: &mut PaintStats)
+    where
+        R: iced::advanced::graphics::geometry::Renderer,
+    {
+        if !self.open {
+            return;
+        }
+        self.open = false;
+        let content = std::mem::take(&mut self.buf);
+        emit_text(
+            frame,
+            content,
+            self.x,
+            self.baseline_y,
+            self.fg,
+            font_px,
+            font,
+            text::Shaping::Basic,
+            stats,
+        );
+    }
+}
+
+/// Longest run kept in one `fill_text`, in bytes and cells: a row is bounded by
+/// the pane's cols, so this only bites on a very wide pane and bounds how far a
+/// run's own pen can drift from the cell loop's. See [`near_subpixel_edge`].
+const MAX_RUN_BYTES: usize = 4096;
+const MAX_RUN_CELLS: usize = 64;
+
+/// How close to a subpixel-bin edge a cell's pen may sit before it loses the
+/// run: larger than the drift a 64-cell run can accumulate (a few hundredths of
+/// a device pixel at the wide end of a 2880 px canvas), smaller than a bin.
+const BIN_EDGE_PX: f32 = 0.02;
+
+/// Whether a glyph's device-space x sits on one of cosmic-text's quarter-pixel
+/// bin edges. A cell there keeps the one-cell path, whose position is the cell
+/// loop's own arithmetic rather than a run's accumulated pen.
+fn near_subpixel_edge(device_x: f32) -> bool {
+    const EDGES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+    let fract = device_x - device_x.floor();
+    EDGES.iter().any(|edge| (fract - edge).abs() < BIN_EDGE_PX)
+}
+
+/// Draws one run (or cell) of text and counts the primitive.
+#[allow(clippy::too_many_arguments)]
+fn emit_text<R>(
+    frame: &mut Frame<R>,
+    content: String,
+    x: f32,
+    baseline_y: f32,
+    color: Color,
+    font_px: f32,
+    font: Font,
+    shaping: text::Shaping,
+    stats: &mut PaintStats,
+) where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    if content.is_empty() {
+        return;
+    }
+    frame.fill_text(CanvasText {
+        content,
+        position: Point::new(x, baseline_y - crate::measure::ascent(font_px)),
+        color,
+        size: Pixels(font_px),
+        font,
+        align_x: alignment::Horizontal::Left.into(),
+        align_y: alignment::Vertical::Top,
+        shaping,
+        ..CanvasText::default()
+    });
+    stats.fill_text += 1;
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_glyph<R>(
     frame: &mut Frame<R>,
     glyph: char,
@@ -582,15 +821,17 @@ fn draw_glyph<R>(
     color: Color,
     font_px: f32,
     font: Font,
-)
-where
+    stats: &mut PaintStats,
+) where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     let mut buf = [0u8; 4];
     let s = glyph.encode_utf8(&mut buf);
-    draw_str(frame, s, x, baseline_y, color, font_px, font);
+    draw_str(frame, s, x, baseline_y, color, font_px, font, stats);
 }
 
+/// Draws one cell's text on its own, shaped as the cell's own characters.
+#[allow(clippy::too_many_arguments)]
 fn draw_str<R>(
     frame: &mut Frame<R>,
     text: &str,
@@ -599,24 +840,24 @@ fn draw_str<R>(
     color: Color,
     font_px: f32,
     font: Font,
-)
-where
+    stats: &mut PaintStats,
+) where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     if text.is_empty() {
         return;
     }
-    frame.fill_text(CanvasText {
-        content: text.to_string(),
-        position: Point::new(x, baseline_y - crate::measure::ascent(font_px)),
+    emit_text(
+        frame,
+        text.to_string(),
+        x,
+        baseline_y,
         color,
-        size: Pixels(font_px),
+        font_px,
         font,
-        align_x: alignment::Horizontal::Left.into(),
-        align_y: alignment::Vertical::Top,
-        shaping: text::Shaping::Advanced,
-        ..CanvasText::default()
-    });
+        text::Shaping::Advanced,
+        stats,
+    );
 }
 
 /// Perceived-luminance gap between two colours, in `0.0..=1.0`.
@@ -860,21 +1101,35 @@ mod tests {
     }
 
     fn rasterise(pane: &mut Pane, size: Size, cell: CellDims, scale: f32) -> Raster {
+        rasterise_with(pane, size, cell, scale, true).0
+    }
+
+    /// A pane painted with the text-run painter (`batch`) or the per-cell one,
+    /// rasterised at `scale`, with the primitives that paint emitted.
+    fn rasterise_with(
+        pane: &mut Pane,
+        size: Size,
+        cell: CellDims,
+        scale: f32,
+        batch: bool,
+    ) -> (Raster, PaintStats) {
         use iced::advanced::graphics::geometry::Renderer as _;
 
         let theme = ghostwave::theme::by_name("tokyonight");
         let font = crate::ui_fonts::primary();
         let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
         let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
-        paint_pane(
+        let stats = paint_pane_in(
             &mut frame,
             pane,
             Rectangle::with_size(size),
             cell,
             PADDING,
+            scale,
             FONT_PX,
             font,
             &theme,
+            batch,
         );
         renderer.draw_geometry(frame.into_geometry());
 
@@ -893,11 +1148,12 @@ mod tests {
                 rgb(theme.bg),
             );
         }
-        Raster {
+        let raster = Raster {
             data: pixmap.data().to_vec(),
             w,
             h,
-        }
+        };
+        (raster, stats)
     }
 
     /// The cursor the render state reports, after an update.
@@ -1110,6 +1366,7 @@ mod tests {
                 Rectangle::with_size(pane_size),
                 cell,
                 PADDING,
+                scale,
                 FONT_PX,
                 font,
                 &theme,
@@ -1269,5 +1526,207 @@ mod tests {
             bytes(cell_bg),
             "the cell background itself did not paint"
         );
+    }
+
+    /// Registers the bundled face with iced's font system, which the app does
+    /// with `iced::application(..).font(PRIMARY_BYTES)`.
+    fn load_primary_face() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            iced::advanced::graphics::text::font_system()
+                .write()
+                .expect("font system")
+                .load_font(std::borrow::Cow::Borrowed(crate::ui_fonts::primary_bytes()));
+        });
+    }
+
+    /// 24 rows of the output the painter is slowest on: an `ls -la` listing with
+    /// colours, underline / strike / inverse, a box drawing, a wide glyph and
+    /// lines padded with spaces. No trailing newline: the screen is full.
+    fn ls_screen() -> Vec<u8> {
+        let rows = [
+            "\x1b[1;34mtotal 48\x1b[0m",
+            "drwxr-xr-x  3 death916 death916 4096 Dec  9 03:14 \x1b[1;34msrc\x1b[0m",
+            "drwxr-xr-x  2 death916 death916 4096 Dec  9 03:14 \x1b[1;34massets\x1b[0m",
+            "-rw-r--r--  1 death916 death916 6613 Dec  9 03:14 \x1b[32mCargo.toml\x1b[0m",
+            "-rw-r--r--  1 death916 death916 4520 Dec  9 03:14 build.rs",
+            "-rwxr-xr-x  1 death916 death916 9216 Dec  9 03:14 \x1b[1;32mghostwave\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[4munderlined.rs\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[9mstruck.rs\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[7minverse.rs\x1b[0m",
+            "-rw-r--r--  1 death916 death916   88 Dec  9 03:14 \x1b[33msession.json\x1b[0m",
+            "-rw-r--r--  1 death916 death916 8192 Dec  9 03:14 README.md      ",
+            "drwxr-xr-x  4 death916 death916 4096 Dec  9 03:14 tests          ",
+            "├── src  │ └── main.rs",
+            "日本語のテキスト px 混在",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[4;33munderline-bold\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 plain.txt",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[36mcyan.txt\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[35mmagenta.txt\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 \x1b[31mred.txt\x1b[0m",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 mixed-case-File.TXT",
+            "",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 spaced.txt   ",
+            "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 last.txt",
+            "\x1b[2m$ git status --short\x1b[0m",
+        ];
+        rows.join("\r\n").into_bytes()
+    }
+
+    /// An 80x24 pane holding `screen`, with one search match marked on row 2, so
+    /// the match band and the row marker are in both renders.
+    fn pane_with(screen: &[u8], cell: CellDims) -> Pane {
+        let mut pane = headless_pane(80, 24, cell);
+        pane.ingest(screen);
+        pane.term.search.matches = vec![ghostwave::search::Match {
+            row: 2,
+            col_start: 31,
+            col_end: 36,
+        }];
+        pane
+    }
+
+    /// Rasterises one pane through the real painter at a fractional origin.
+    fn render_pane(
+        pane: &mut Pane,
+        cell: CellDims,
+        padding: f32,
+        rect: Rectangle,
+        scale: f32,
+        batch: bool,
+    ) -> (Vec<u8>, u32, PaintStats) {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let size = Size::new(rect.x + rect.width, rect.y + rect.height);
+        let (pw, ph) = (
+            (size.width * scale).round() as u32,
+            (size.height * scale).round() as u32,
+        );
+
+        let mut renderer =
+            iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(FONT_PX));
+        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
+        let stats = paint_pane_in(
+            &mut frame,
+            pane,
+            rect,
+            cell,
+            padding,
+            scale,
+            FONT_PX,
+            crate::ui_fonts::primary(),
+            &theme,
+            batch,
+        );
+        renderer.draw_geometry(frame.into_geometry());
+
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), scale);
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(size)],
+                rgb(theme.bg),
+            );
+        }
+        (pixmap.data().to_vec(), pw, stats)
+    }
+
+    /// A full pane rasterised with text runs and with one `fill_text` per cell
+    /// is byte-identical, and the batched arm emits an order of magnitude fewer
+    /// primitives — at fractional origins too, where an ulp of pen drift shows.
+    #[test]
+    fn batched_text_runs_paint_the_same_pixels_with_far_fewer_primitives() {
+        load_primary_face();
+        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), FONT_PX, 4.0);
+        let screen = ls_screen();
+
+        let cases = [
+            (1.0f32, 0.0f32, 0.0f32),
+            (1.25, 0.0, 0.0),
+            (1.25, 0.4, 0.0),
+            (2.0, 0.0, 0.0),
+        ];
+        let mut numbers = Vec::new();
+        for (scale, ox, oy) in cases {
+            let rect = Rectangle::new(
+                Point::new(ox, oy),
+                Size::new(80.0 * cell.w + 2.0 * PADDING, 23.0 * cell.h + 2.0 * PADDING),
+            );
+            let mut per_cell = pane_with(&screen, cell);
+            let mut batched = pane_with(&screen, cell);
+            let (want, width, before) =
+                render_pane(&mut per_cell, cell, PADDING, rect, scale, false);
+            let (got, _, after) = render_pane(&mut batched, cell, PADDING, rect, scale, true);
+
+            let pixels: Vec<(u32, u32)> = want
+                .iter()
+                .zip(&got)
+                .enumerate()
+                .filter(|(_, (a, b))| a != b)
+                .map(|(i, _)| ((i as u32 / 4) % width, (i as u32 / 4) / width))
+                .collect();
+            assert!(
+                pixels.is_empty(),
+                "at {scale}x with the pane at ({ox},{oy}) the batched render differs from \
+                 the per-cell one over {} of {} bytes ({} pixels differ, first {:?})",
+                want.iter().zip(&got).filter(|(a, b)| a != b).count(),
+                want.len(),
+                pixels.len(),
+                &pixels[..pixels.len().min(12)]
+            );
+            assert_eq!(
+                before.glyph_cells, after.glyph_cells,
+                "the two arms must draw the same cells"
+            );
+            assert!(
+                after.fill_text * 10 <= before.fill_text,
+                "at {scale}x batching only cut fill_text from {} to {} ({} glyph cells): \
+                 not the order of magnitude this change is for",
+                before.fill_text,
+                after.fill_text,
+                before.glyph_cells
+            );
+            numbers.push((scale, before, after));
+        }
+        for (scale, before, after) in numbers {
+            println!(
+                "at {scale}x: {} fill_text for {} glyph cells before, {} after ({}x fewer)",
+                before.fill_text,
+                before.glyph_cells,
+                after.fill_text,
+                before.fill_text as f32 / after.fill_text as f32
+            );
+        }
+    }
+
+    /// A pane whose origin puts every glyph on a subpixel-bin edge paints the
+    /// same pixels: those cells keep the one-cell path, where the position is the
+    /// cell loop's own arithmetic. `6.3` px is `15.375` device px at 1.25x.
+    #[test]
+    fn a_pane_on_a_subpixel_bin_edge_paints_the_same_pixels() {
+        load_primary_face();
+        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), FONT_PX, 4.0);
+        let screen = ls_screen();
+        for (scale, ox, oy) in [(1.25f32, 6.3f32, 4.7f32), (1.25, 0.25, 9.0)] {
+            let rect = Rectangle::new(
+                Point::new(ox, oy),
+                Size::new(80.0 * cell.w + 2.0 * PADDING, 23.0 * cell.h + 2.0 * PADDING),
+            );
+            let mut per_cell = pane_with(&screen, cell);
+            let mut batched = pane_with(&screen, cell);
+            let (want, _, _) = render_pane(&mut per_cell, cell, PADDING, rect, scale, false);
+            let (got, _, _) = render_pane(&mut batched, cell, PADDING, rect, scale, true);
+            assert!(
+                want == got,
+                "at {scale}x with the pane at ({ox},{oy}) the batched render differs from \
+                 the per-cell one on a subpixel-bin edge"
+            );
+        }
     }
 }
