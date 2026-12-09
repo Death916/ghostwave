@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use ghostwave::config::AiConfig;
 use ghostwave::keymap::KeyPress;
-use ghostwave::term::{CellDims, PlacementBox, ReconnectState, RemoteSpec, TermPane};
+use ghostwave::term::{
+    CellDims, PlacementBox, ReconnectState, RemoteSpec, TermPane, VirtualPlacementCache,
+};
 use libghostty_vt::key::{self, Mods};
 use libghostty_vt::render::{CellIterator, RenderState, RowIterator};
 use libghostty_vt::Terminal;
@@ -33,6 +35,12 @@ pub struct RenderScratch {
     pub cell_it: CellIterator<'static>,
     /// Kitty placement textures, see [`ImageCache`].
     pub images: ImageCache,
+    /// Decoded rows that did not change since the last paint, see
+    /// [`crate::pane_canvas::RowPaintCache`].
+    pub(crate) rows: crate::pane_canvas::RowPaintCache,
+    /// Virtual (unicode-placeholder) placement geometry, see
+    /// [`ghostwave::term::VirtualPlacementCache`].
+    pub placements: VirtualPlacementCache,
 }
 
 impl RenderScratch {
@@ -42,6 +50,8 @@ impl RenderScratch {
             row_it: RowIterator::new()?,
             cell_it: CellIterator::new()?,
             images: ImageCache::default(),
+            rows: crate::pane_canvas::RowPaintCache::default(),
+            placements: VirtualPlacementCache::default(),
         })
     }
 }
