@@ -819,12 +819,15 @@ impl canvas::Program<Message> for PaneCanvas {
 
         let pane_rect = snap_to_device(bounds, self.scale);
 
-        pane_canvas::paint_pane(
+        // The paint stats (fill_text per paint) are only read by the render
+        // test; production drops them.
+        let _ = pane_canvas::paint_pane(
             &mut frame,
             &mut guard,
             pane_rect,
             self.cell,
             self.padding,
+            self.scale,
             self.font_px,
             ui_fonts::primary(),
             &self.theme,
