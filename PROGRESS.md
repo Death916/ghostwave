@@ -166,9 +166,16 @@ knobs + runtime theme switch), M6 (selection/copy, search, palette, preview/visu
 kitty graphics last), M7 (side-by-side parity + idle-perf numbers before any
 default-binary flip). Rationale and the module map: `ghost-iced/PORT-PLAN.md` §13 and §15.
 
-**Convention, applies to the whole port**: Rust sources carry only rustdoc (`//!`, `///`)
-written for a caller; everything that explains a decision, cites another file, records
-history or addresses a future maintainer goes in these markdown files instead.
+**Convention, applies to the whole tree — stated on content, not marker** (the old wording
+was satisfied by putting an essay inside `///`, so it now says what a doc comment may carry):
+a doc comment states what a caller can rely on — the contract, units, invariants,
+`None`/`Err` semantics, panic and safety preconditions, and non-obvious protocol notes.
+It does not carry: why a decision was made, what a test proves, what the code used to do,
+a reference to a card/screenshot/person, or a line-by-line narration of the code below.
+Cap a block at 3 lines unless it is a real public contract, and keep `//` prose out of
+function bodies. Decisions, proofs, history and the rest go in these markdown files — the
+milestone entry for the work, tracked in git, not a scratch doc. Measure with
+`python3 ~/.hermes/scripts/comment_audit.py . origin/master...HEAD`.
 
 The user's read on the two builds: iced's text looks sharper and is preferred, and the port
 stays reversible — a wipe and continue with macroquad remains a live option until iced
