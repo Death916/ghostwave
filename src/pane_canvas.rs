@@ -331,10 +331,9 @@ impl RowOp {
     }
 }
 
-/// The per-frame inputs a decoded row depends on besides the terminal's cells.
-///
-/// A row whose dirty flag is clear still has to be decoded again if any of these
-/// changed: they decide colours, positions and which cells join a run.
+/// The per-frame inputs a decoded row depends on besides the terminal's cells:
+/// colours, positions and which cells join a run, all of which can change while
+/// a row stays clean.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowKey {
     cols: u16,
@@ -404,18 +403,16 @@ impl RowPaintCache {
     }
 }
 
-/// Whether the terminal marked a row as needing a redraw.
-///
-/// An unreadable flag is treated as dirty: painting a row that did not change
-/// is a wasted frame, painting a stale one is a wrong screen.
+/// Whether the terminal marked a row as needing a redraw. An unreadable flag is
+/// treated as dirty: a stale row is a wrong screen, a redrawn one is only a
+/// wasted frame.
 fn row_is_dirty(row: &libghostty_vt::render::RowIteration<'_, '_>) -> bool {
     row.dirty().unwrap_or(true)
 }
 
-/// A fingerprint of the state that decides which cells are highlighted.
-///
-/// Search repaints cells without touching the terminal, so a row's cached paint
-/// must be thrown away when any of it changes.
+/// A fingerprint of the state that decides which cells are highlighted: search
+/// repaints cells without touching the terminal, so a cached row must be thrown
+/// away when any of it changes.
 fn search_fingerprint(search: &ghostwave::search::SearchState) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -448,13 +445,9 @@ where
     )
 }
 
-/// Paints the pane, batching neighbouring cells into one `fill_text` per run
-/// when `batch` is set; `batch = false` is the old one-`fill_text`-per-cell
-/// painter, for the render test to diff the two arms. Production passes `true`.
-///
-/// `reuse` replays the previous frame's decoded rows for rows the terminal did
-/// not dirty; the render test runs the same paint both ways to prove the pixels
-/// are identical. Production passes `true`.
+/// Paints the pane, batching neighbouring cells into one `fill_text` per run;
+/// `batch = false` and `reuse = false` are the two older painters, for the render
+/// test to diff the arms pixel for pixel. Production passes both `true`.
 #[allow(clippy::too_many_arguments)]
 fn paint_pane_in<R>(
     frame: &mut Frame<R>,

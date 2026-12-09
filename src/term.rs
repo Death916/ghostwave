@@ -392,9 +392,8 @@ pub fn virtual_placement_boxes(
     place_virtuals(&virtuals, &runs, cell).0
 }
 
-/// One descriptor per virtual placement in the image storage.
-///
-/// This is the storage walk: the caller may keep the result until
+/// One descriptor per virtual placement in the image storage. This is the storage
+/// walk: the caller may keep the result until
 /// [`graphics::Graphics::generation`] changes.
 fn virtual_placements(term: &Terminal<'_, '_>) -> Vec<VirtualPlacement> {
     let Ok(graphics) = term.kitty_graphics() else {
@@ -544,10 +543,9 @@ pub struct VirtualPlacementCache {
 }
 
 impl VirtualPlacementCache {
-    /// The boxes to paint this frame, from the cache's own buffer.
-    ///
-    /// `rows` is the pane's reusable iterator: the dirty pass leaves it
-    /// re-pointable at the same snapshot.
+    /// The boxes to paint this frame, from the cache's own buffer. `rows` is the
+    /// pane's reusable iterator: the dirty pass leaves it re-pointable at the same
+    /// snapshot.
     pub fn update<'a>(
         &mut self,
         term: &Terminal<'a, '_>,
