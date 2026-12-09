@@ -103,7 +103,13 @@ pub fn cell_label(
     replace: bool,
 ) -> String {
     let guard = pane.lock().unwrap();
-    let label = format_pane_label(&guard.term.name, index, guard.cached_title(), stack, replace);
+    let label = format_pane_label(
+        &guard.term.name,
+        index,
+        guard.cached_title(),
+        stack,
+        replace,
+    );
     match remote_status(&guard) {
         Some(status) => format!("{label} — {status}"),
         None => label,
@@ -190,7 +196,8 @@ fn paint_placement_layer<R>(
     boxes: &[PlacementBox],
     body: PaneBody,
     layer: graphics::Layer,
-) where
+)
+where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     let clip = body.clip();
@@ -206,6 +213,27 @@ fn paint_placement_layer<R>(
     });
 }
 
+/// The rectangle a cursor of `style` covers in the cell at `origin`.
+///
+/// `origin` is the cell's top-left corner and `cell` its pitch, both in
+/// canvas-local px. A bar is an eighth of the cell wide (at least one pixel, so
+/// it survives a small font), an underline one pixel tall on the cell's last
+/// row, and every other style — block, hollow, … — the whole cell box.
+pub(crate) fn cursor_geometry(
+    origin: Point,
+    cell: Size,
+    style: CursorVisualStyle,
+) -> (Point, Size) {
+    match style {
+        CursorVisualStyle::Bar => (origin, Size::new((cell.width / 8.0).max(1.0), cell.height)),
+        CursorVisualStyle::Underline => (
+            Point::new(origin.x, origin.y + cell.height - 1.0),
+            Size::new(cell.width, 1.0),
+        ),
+        _ => (origin, cell),
+    }
+}
+
 /// What one paint emitted, so a test can count the work rather than eyeball it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaintStats {
@@ -217,6 +245,9 @@ pub(crate) struct PaintStats {
 }
 
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
+///
+/// `scale` is the canvas's device ratio; it decides which cells may join a text
+/// run (see [`near_subpixel_edge`]).
 pub(crate) fn paint_pane<R>(
     frame: &mut Frame<R>,
     pane: &mut Pane,
@@ -261,9 +292,8 @@ where
     let mut stats = PaintStats::default();
     let pane_id = pane.id;
     let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
-    let Pane {
-        term, scratch, ..
-    } = pane;
+    let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
+    let Pane { term, scratch, .. } = pane;
     let mut selected_cells = 0usize;
     let crate::pane::RenderScratch {
         render_state,
@@ -288,6 +318,15 @@ where
 
     let default_bg = rgb(theme.bg);
     let default_fg = to_color(colors.foreground);
+    let cursor_color = colors.cursor.map(to_color).unwrap_or(default_fg);
+    let cursor_style = snapshot
+        .cursor_visual_style()
+        .unwrap_or(CursorVisualStyle::Block);
+    // Read once, so the debug line, the cell loop and the rect drawn at the end
+    // all speak about the same cursor.
+    let cursor_visible = snapshot.cursor_visible().unwrap_or(false);
+    let cursor_viewport = snapshot.cursor_viewport().ok().flatten();
+    let mut cursor_cell_fill: Option<Color> = None;
     frame.fill_rectangle(
         Point::new(rect.x, rect.y),
         Size::new(rect.width, rect.height),
@@ -302,12 +341,13 @@ where
     let mut boxes = pane_placement_boxes(term, cell);
     if term.saw_kitty_graphics {
         boxes.extend(ghostwave::term::virtual_placement_boxes(
-            &term.term,
-            &snapshot,
-            cell,
+            &term.term, &snapshot, cell,
         ));
     }
-    let body = PaneBody { bounds: rect, padding };
+    let body = PaneBody {
+        bounds: rect,
+        padding,
+    };
     for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
         paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
     }
@@ -337,6 +377,9 @@ where
         // the row pitch — which includes `row_gap` — is covered too, so no
         // pane-background rule is left under a line of text.
         let mut fills: Vec<Option<Color>> = Vec::new();
+        // Underline/strikethrough for this row, flushed after the backgrounds:
+        // a rect painted earlier is covered by any later cell fill.
+        let mut rules: Vec<(Rectangle, Color)> = Vec::new();
         let sel_range = row
             .selection()
             .ok()
@@ -412,22 +455,32 @@ where
             };
             fills.push(fill);
 
+            if debug_cursor
+                && cursor_viewport.is_some_and(|vp| vp.y as u32 == row_idx && vp.x == col_idx)
+            {
+                cursor_cell_fill = Some(fill.unwrap_or(default_bg));
+            }
+
             if underline {
                 let thickness = 1.0;
-                frame.fill_rectangle(
-                    Point::new(x, (baseline_y + 1.0).min(y + ch - thickness)),
-                    Size::new(cw, thickness),
+                rules.push((
+                    Rectangle::new(
+                        Point::new(x, (baseline_y + 1.0).min(y + ch - thickness)),
+                        Size::new(cw, thickness),
+                    ),
                     fg,
-                );
+                ));
             }
             if strikethrough {
                 let thickness = 1.0;
                 let at = baseline_y - font_px * 0.3;
-                frame.fill_rectangle(
-                    Point::new(x, at.clamp(y, y + ch - thickness)),
-                    Size::new(cw, thickness),
+                rules.push((
+                    Rectangle::new(
+                        Point::new(x, at.clamp(y, y + ch - thickness)),
+                        Size::new(cw, thickness),
+                    ),
                     fg,
-                );
+                ));
             }
 
             if has_glyphs {
@@ -478,6 +531,8 @@ where
         runs.flush(frame, font, font_px, &mut stats);
         fill_row_runs(frame, y, ch, ox, cw, &fills);
         fills.clear();
+        paint_rules(frame, &rules);
+        rules.clear();
 
         if term.search.row_has_match(row_idx) {
             draw_glyph(
@@ -497,22 +552,30 @@ where
         row_idx += 1;
     }
 
-    if snapshot.cursor_visible().unwrap_or(false)
-        && let Ok(Some(vp)) = snapshot.cursor_viewport()
-    {
-        let cx = ox + vp.x as f32 * cw;
-        let cy = oy + vp.y as f32 * ch;
-        let cursor_color = colors.cursor.map(to_color).unwrap_or(default_fg);
-        let style = snapshot
-            .cursor_visual_style()
-            .unwrap_or(CursorVisualStyle::Block);
-
-        let (at, extent) = match style {
-            CursorVisualStyle::Bar => (Point::new(cx, cy), Size::new((cw / 8.0).max(1.0), ch)),
-            CursorVisualStyle::Underline => (Point::new(cx, cy + ch - 1.0), Size::new(cw, 1.0)),
-            _ => (Point::new(cx, cy), Size::new(cw, ch)),
-        };
+    if cursor_visible && let Some(vp) = cursor_viewport {
+        let cell_origin = Point::new(ox + vp.x as f32 * cw, oy + vp.y as f32 * ch);
+        let (at, extent) = cursor_geometry(cell_origin, Size::new(cw, ch), cursor_style);
         frame.fill_rectangle(at, extent, cursor_color);
+
+        if debug_cursor {
+            eprintln!(
+                "[cursor] pane={pane_id:?} visible={cursor_visible} blinking={:?} viewport=({},{} wide_tail={}) style={cursor_style:?} color={:?} cell_bg={:?} at=({:.2},{:.2}) extent=({:.2}x{:.2}) cell=({cw}x{ch})",
+                snapshot.cursor_blinking().ok(),
+                vp.x,
+                vp.y,
+                vp.at_wide_tail,
+                cursor_color,
+                cursor_cell_fill,
+                at.x,
+                at.y,
+                extent.width,
+                extent.height,
+            );
+        }
+    } else if debug_cursor {
+        eprintln!(
+            "[cursor] pane={pane_id:?} NOT DRAWN visible={cursor_visible} viewport={cursor_viewport:?} style={cursor_style:?} color={cursor_color:?}"
+        );
     }
 
     // Placements in the top layer belong over the cells; see the note on the
@@ -580,14 +643,20 @@ pub(crate) fn fill_row_runs<R>(
     }
 }
 
+/// Paints a row's underline/strikethrough rects. Must run after
+/// [`fill_row_runs`]: a rect painted first is covered by the cell fills.
+fn paint_rules<R>(frame: &mut Frame<R>, rules: &[(Rectangle, Color)])
+where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    for (rect, color) in rules {
+        frame.fill_rectangle(rect.position(), rect.size(), *color);
+    }
+}
+
 /// A pending `fill_text` run: neighbours in one row that share ink colour and
-/// baseline, drawn as one primitive when the run ends.
-///
-/// Only a single printable-ASCII character in the grid face joins a run, and
-/// only while the run's pen sits exactly on the next cell's x. A run's glyphs
-/// are laid out by the font, so a cell whose advance might not be the cell
-/// pitch (a wide glyph, a fallback face, a combining mark) keeps the one-cell
-/// path.
+/// baseline. Only a single printable-ASCII character in the grid face joins a
+/// run, and runs are shaped `Basic` so no pair kerning moves a glyph off pitch.
 struct TextRuns {
     buf: String,
     open: bool,
@@ -719,14 +788,9 @@ const MAX_RUN_CELLS: usize = 64;
 /// a device pixel at the wide end of a 2880 px canvas), smaller than a bin.
 const BIN_EDGE_PX: f32 = 0.02;
 
-/// Whether a glyph's device-space x sits on a subpixel-bin edge.
-///
-/// cosmic-text bins a glyph's x into one of four quarter-pixel offsets and
-/// rasterises it for that offset. Inside a run the pen is the font's accumulated
-/// advance; outside one it is the cell loop's own sum. The two differ by a
-/// rounding error, so a glyph placed exactly on a bin edge by one sum can be
-/// binned a quarter pixel off by the other — a different rasterisation of the
-/// same glyph. Cells on an edge therefore keep the one-cell path.
+/// Whether a glyph's device-space x sits on one of cosmic-text's quarter-pixel
+/// bin edges. A cell there keeps the one-cell path, whose position is the cell
+/// loop's own arithmetic rather than a run's accumulated pen.
 fn near_subpixel_edge(device_x: f32) -> bool {
     const EDGES: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
     let fract = device_x - device_x.floor();
@@ -941,10 +1005,8 @@ mod tests {
         let ink = Color::from_rgb(0.2, 0.6, 0.9);
 
         let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
-        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(
-            &renderer,
-            Size::new(pw as f32, ph as f32),
-        );
+        let mut frame =
+            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
         frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
         let fills: Vec<Option<Color>> = vec![Some(ink); cols];
         for row in 0..rows {
@@ -955,10 +1017,8 @@ mod tests {
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
             let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
-            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
-                Size::new(pw, ph),
-                1.0,
-            );
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), 1.0);
             renderer.draw(
                 &mut pixmap.as_mut(),
                 &mut mask,
@@ -990,6 +1050,387 @@ mod tests {
             bg_holes, 0,
             "{bg_holes} pixels of pane background were left between or inside the filled rows"
         );
+    }
+
+    /// A pane with no child process: an empty terminal a test can feed bytes to.
+    ///
+    /// The panes are built by hand rather than through `pane::into_pane`, which
+    /// forks a pty; a childless terminal needs none of that.
+    fn headless_pane(cols: u16, rows: u16, cell: CellDims) -> Pane {
+        let term =
+            ghostwave::term::TermPane::new(cols, rows, cell, None, &[], None, 1000, 0, false, None)
+                .expect("headless pane");
+        let mut pane = Pane {
+            id: crate::pane::PaneId(9001),
+            term,
+            scratch: crate::pane::RenderScratch::new().expect("render scratch"),
+            dirty: true,
+            last_bounds: None,
+            rx: crate::pty_bridge::idle(crate::pane::PaneId(9001)),
+            cached_title: String::new(),
+        };
+        pane.apply_theme(&ghostwave::theme::by_name("tokyonight"));
+        pane
+    }
+
+    /// The pane's rect inset by the padding the frame reserves, in canvas-local px.
+    const PADDING: f32 = 6.0;
+    const FONT_PX: f32 = 12.0;
+
+    /// A pane painted into an `iced_tiny_skia` frame and rasterised at `scale`.
+    struct Raster {
+        data: Vec<u8>,
+        w: u32,
+        h: u32,
+    }
+
+    impl Raster {
+        /// The pixel at (x, y) as RGB. `iced_tiny_skia` hands tiny-skia B, G, R
+        /// (softbuffer's byte order), so the first channel is blue.
+        fn at(&self, x: u32, y: u32) -> (u8, u8, u8) {
+            let i = ((y * self.w + x) * 4) as usize;
+            (self.data[i + 2], self.data[i + 1], self.data[i])
+        }
+
+        /// How much of `ink` covers the pixel at (x, y), `0.0..=1.0`.
+        ///
+        /// A pixel is a blend of the background and the ink, so the coverage is
+        /// the position along that segment; the mean over the channels the two
+        /// colours actually differ in is robust to antialiasing.
+        fn coverage(&self, x: u32, y: u32, bg: (u8, u8, u8), ink: (u8, u8, u8)) -> f32 {
+            let px = self.at(x, y);
+            let mut sum = 0.0;
+            let mut n = 0.0;
+            for (p, b, f) in [
+                (px.0, bg.0, ink.0),
+                (px.1, bg.1, ink.1),
+                (px.2, bg.2, ink.2),
+            ] {
+                let d = f as f32 - b as f32;
+                if d.abs() < 8.0 {
+                    continue;
+                }
+                sum += ((p as f32 - b as f32) / d).clamp(0.0, 1.0);
+                n += 1.0;
+            }
+            if n == 0.0 { 0.0 } else { sum / n }
+        }
+    }
+
+    fn rasterise(pane: &mut Pane, size: Size, cell: CellDims, scale: f32) -> Raster {
+        rasterise_with(pane, size, cell, scale, true).0
+    }
+
+    /// A pane painted with the text-run painter (`batch`) or the per-cell one,
+    /// rasterised at `scale`, with the primitives that paint emitted.
+    fn rasterise_with(
+        pane: &mut Pane,
+        size: Size,
+        cell: CellDims,
+        scale: f32,
+        batch: bool,
+    ) -> (Raster, PaintStats) {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let font = crate::ui_fonts::primary();
+        let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
+        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
+        let stats = paint_pane_in(
+            &mut frame,
+            pane,
+            Rectangle::with_size(size),
+            cell,
+            PADDING,
+            scale,
+            FONT_PX,
+            font,
+            &theme,
+            batch,
+        );
+        renderer.draw_geometry(frame.into_geometry());
+
+        let w = (size.width * scale).round() as u32;
+        let h = (size.height * scale).round() as u32;
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(w, h).expect("mask");
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), scale);
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(size)],
+                rgb(theme.bg),
+            );
+        }
+        let raster = Raster {
+            data: pixmap.data().to_vec(),
+            w,
+            h,
+        };
+        (raster, stats)
+    }
+
+    /// The cursor the render state reports, after an update.
+    fn reported_cursor(pane: &mut Pane) -> Option<(u16, u16)> {
+        let snapshot = pane
+            .scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update");
+        snapshot
+            .cursor_visual_style()
+            .expect("cursor style is readable");
+        snapshot
+            .cursor_viewport()
+            .expect("cursor viewport is readable")
+            .map(|vp| (vp.x, vp.y))
+    }
+
+    /// A cursor of `style` puts ink inside its own cell, at 1.0 and at the
+    /// laptop's 1.25 device ratio.
+    ///
+    /// Rasterised through `iced_tiny_skia`, i.e. the renderer the app draws
+    /// with. The cell under the cursor holds a space, so the only ink in it is
+    /// the cursor's: a shape that never reaches the pixmap leaves the cell at
+    /// exactly the pane background, which is the bug this pins.
+    #[test]
+    fn the_cursor_is_painted_inside_its_cell() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let size = Size::new(240.0, 120.0);
+        let bg = rgb(theme.bg);
+        let bg_rgb = (
+            (bg.r * 255.0).round() as u8,
+            (bg.g * 255.0).round() as u8,
+            (bg.b * 255.0).round() as u8,
+        );
+        // The pane's default foreground, which is what an unthemed cursor uses.
+        let ink = rgb(theme.fg);
+        let ink_rgb = (
+            (ink.r * 255.0).round() as u8,
+            (ink.g * 255.0).round() as u8,
+            (ink.b * 255.0).round() as u8,
+        );
+
+        for (set_style, style) in [
+            ("\x1b[2 q", CursorVisualStyle::Block),
+            ("\x1b[6 q", CursorVisualStyle::Bar),
+            ("\x1b[4 q", CursorVisualStyle::Underline),
+        ] {
+            for scale in [1.0f32, 1.25] {
+                let mut pane = headless_pane(24, 6, cell);
+                pane.ingest(set_style.as_bytes());
+                // Two glyphs, so the cursor sits at column 2 — an empty cell.
+                pane.ingest(b"> ");
+
+                let raster = rasterise(&mut pane, size, cell, scale);
+                let (col, row) = reported_cursor(&mut pane)
+                    .unwrap_or_else(|| panic!("{style:?} at {scale}x reports no cursor"));
+
+                let x0 = (PADDING + col as f32 * cell.w) * scale;
+                let y0 = (PADDING + row as f32 * cell.h) * scale;
+                let x1 = x0 + cell.w * scale;
+                let y1 = y0 + cell.h * scale;
+
+                let mut inked = Vec::new();
+                for y in (y0.floor() as u32)..(y1.ceil() as u32).min(raster.h) {
+                    for x in (x0.floor() as u32)..(x1.ceil() as u32).min(raster.w) {
+                        if raster.coverage(x, y, bg_rgb, ink_rgb) >= 0.5 {
+                            inked.push((x, y));
+                        }
+                    }
+                }
+                assert!(
+                    !inked.is_empty(),
+                    "{style:?} at {scale}x left no cursor pixel in its cell ({x0:.1},{y0:.1} {:.1}x{:.1}); the cell is still pane background",
+                    cell.w * scale,
+                    cell.h * scale
+                );
+
+                // The shape, not just the presence: a bar hugs the cell's left
+                // edge, an underline its last row, a block covers its middle.
+                match style {
+                    CursorVisualStyle::Bar => {
+                        let right = inked.iter().map(|(x, _)| *x).max().unwrap();
+                        assert!(
+                            right as f32 <= x0 + (cell.w / 8.0).max(1.0) * scale + 1.0,
+                            "{style:?} at {scale}x reaches x={right}, past its eighth-wide bar"
+                        );
+                    }
+                    CursorVisualStyle::Underline => {
+                        let top = inked.iter().map(|(_, y)| *y).min().unwrap();
+                        assert!(
+                            top as f32 >= y1 - 2.0 * scale - 1.0,
+                            "{style:?} at {scale}x starts at y={top}, above its bottom row ({y1:.1})"
+                        );
+                    }
+                    _ => {
+                        let cx = ((x0 + x1) / 2.0).floor() as u32;
+                        let cy = ((y0 + y1) / 2.0).floor() as u32;
+                        assert!(
+                            raster.coverage(cx, cy, bg_rgb, ink_rgb) >= 0.5,
+                            "{style:?} at {scale}x leaves its cell's centre ({cx},{cy}) unpainted"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The cursor survives a repaint that carries no new terminal output.
+    ///
+    /// `paint_pane` ends every frame with `set_dirty(Clean)`, and the app
+    /// repaints on ticks that produce no output — so the frame the owner sits
+    /// looking at is this one. If the render state dropped the cursor position
+    /// on a clean update, the second frame would lose the cursor's ink.
+    #[test]
+    fn the_cursor_survives_a_repaint_with_no_new_output() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let size = Size::new(240.0, 120.0);
+        let bg = rgb(theme.bg);
+        let ink = rgb(theme.fg);
+        let to_rgb = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        let (bg_rgb, ink_rgb) = (to_rgb(bg), to_rgb(ink));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"> ");
+
+        for frame_no in 1..=2 {
+            let raster = rasterise(&mut pane, size, cell, 1.0);
+            let (col, row) = reported_cursor(&mut pane).unwrap_or_else(|| {
+                panic!("frame {frame_no} reports no cursor after the previous frame ended clean")
+            });
+            let x0 = (PADDING + col as f32 * cell.w).floor() as u32;
+            let y0 = (PADDING + row as f32 * cell.h).floor() as u32;
+            let x1 = x0 + (cell.w) as u32;
+            let y1 = y0 + (cell.h) as u32;
+
+            let inked = (y0..y1)
+                .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                .filter(|(x, y)| raster.coverage(*x, *y, bg_rgb, ink_rgb) >= 0.5)
+                .count();
+            assert!(
+                inked > 0,
+                "frame {frame_no} painted no cursor pixel in cell ({col},{row}) at 1.0x"
+            );
+        }
+    }
+
+    /// The cursor's ink reaches the window at the position the pane actually
+    /// sits, at 1.0 and 1.25.
+    ///
+    /// The canvas draws the pane translated to the widget's position and the
+    /// frame is composited through the renderer's layer stack; a shape that
+    /// survives the paint can still be lost in the compositing, which is the
+    /// failure this app has hit before with canvas rectangles.
+    #[test]
+    fn the_cursor_reaches_the_window_at_the_panes_own_offset() {
+        use iced::advanced::Renderer as _;
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let pane_size = Size::new(320.0, 180.0);
+        // A pane of a split: not at the window's origin, like the owner's.
+        let origin = Point::new(613.0, 44.0);
+        let window = Size::new(1600.0, 900.0);
+        let to_rgb = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        let (bg_rgb, ink_rgb) = (to_rgb(rgb(theme.bg)), to_rgb(rgb(theme.fg)));
+
+        for scale in [1.0f32, 1.25] {
+            let mut pane = headless_pane(32, 9, cell);
+            pane.ingest(b"> ");
+
+            let font = crate::ui_fonts::primary();
+            let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
+            {
+                use iced::advanced::graphics::geometry::Renderer as _;
+                renderer.reset(Rectangle::with_size(window));
+            }
+
+            let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, pane_size);
+            paint_pane(
+                &mut frame,
+                &mut pane,
+                Rectangle::with_size(pane_size),
+                cell,
+                PADDING,
+                scale,
+                FONT_PX,
+                font,
+                &theme,
+            );
+            renderer.start_transformation(iced::Transformation::translate(origin.x, origin.y));
+            renderer.draw_geometry(frame.into_geometry());
+            renderer.end_transformation();
+
+            let (col, row) = reported_cursor(&mut pane)
+                .unwrap_or_else(|| panic!("at {scale}x the pane reports no cursor"));
+            let x0 = (origin.x + PADDING + col as f32 * cell.w) * scale;
+            let y0 = (origin.y + PADDING + row as f32 * cell.h) * scale;
+
+            let w = (window.width * scale).round() as u32;
+            let h = (window.height * scale).round() as u32;
+            let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+            {
+                let mut mask = tiny_skia::Mask::new(w, h).expect("mask");
+                let viewport =
+                    iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), scale);
+                renderer.draw(
+                    &mut pixmap.as_mut(),
+                    &mut mask,
+                    &viewport,
+                    &[Rectangle::with_size(window)],
+                    rgb(theme.bg),
+                );
+            }
+            let raster = Raster {
+                data: pixmap.data().to_vec(),
+                w,
+                h,
+            };
+
+            let mut found = false;
+            for y in (y0.floor() as u32)..(y0 + cell.h * scale).ceil() as u32 {
+                for x in (x0.floor() as u32)..(x0 + cell.w * scale).ceil() as u32 {
+                    if raster.coverage(x, y, bg_rgb, ink_rgb) >= 0.5 {
+                        found = true;
+                    }
+                }
+            }
+            assert!(
+                found,
+                "at {scale}x no cursor pixel reached the window in the cell at ({x0:.1},{y0:.1}) — the pane is at {origin:?}"
+            );
+        }
     }
 
     /// The marker's ink stays on the canvas, whatever the font makes a cell.
@@ -1037,6 +1478,72 @@ mod tests {
             cell_w += 0.125;
         }
     }
+    /// Rasterises the painter's order — row fills, then the row's rules — and
+    /// reads both pixels: the rule on the last row, the cell fill above it.
+    #[test]
+    fn underline_is_painted_above_the_cell_background() {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let pane_bg = rgb(theme.bg);
+        let (pw, ph) = (40u32, 20u32);
+        let (cell_w, cell_h) = (20.0f32, 20.0f32);
+        let cell_bg = Color::from_rgb(0.0, 0.0, 1.0);
+        let rule = Color::from_rgb(1.0, 1.0, 1.0);
+
+        let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
+        let mut frame =
+            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
+        frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
+        fill_row_runs(&mut frame, 0.0, cell_h, 0.0, cell_w, &[Some(cell_bg); 2]);
+        paint_rules(
+            &mut frame,
+            &[(
+                Rectangle::new(Point::new(0.0, cell_h - 1.0), Size::new(cell_w * 2.0, 1.0)),
+                rule,
+            )],
+        );
+        renderer.draw_geometry(frame.into_geometry());
+
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), 1.0);
+            renderer.draw(
+                &mut pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(Size::new(pw as f32, ph as f32))],
+                pane_bg,
+            );
+        }
+
+        // `iced_tiny_skia` writes B, G, R (softbuffer order), as the no-holes
+        // test above explains.
+        let data = pixmap.data();
+        let pixel = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            (data[i + 2], data[i + 1], data[i])
+        };
+        let bytes = |c: Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        assert_eq!(
+            pixel(5, 19),
+            bytes(rule),
+            "the underline was covered by the cell background"
+        );
+        assert_eq!(
+            pixel(5, 5),
+            bytes(cell_bg),
+            "the cell background itself did not paint"
+        );
+    }
 
     /// Registers the bundled face with iced's font system, which the app does
     /// with `iced::application(..).font(PRIMARY_BYTES)`.
@@ -1046,16 +1553,13 @@ mod tests {
             iced::advanced::graphics::text::font_system()
                 .write()
                 .expect("font system")
-                .load_font(std::borrow::Cow::Borrowed(
-                    crate::ui_fonts::PRIMARY_BYTES,
-                ));
+                .load_font(std::borrow::Cow::Borrowed(crate::ui_fonts::primary_bytes()));
         });
     }
 
-    /// 24 rows of the output the painter is slowest on: an `ls -la` listing
-    /// with colours, underline / strike / inverse, a box drawing, a wide glyph
-    /// and lines padded with spaces. No trailing newline: the screen is full,
-    /// so a 25th line would scroll it.
+    /// 24 rows of the output the painter is slowest on: an `ls -la` listing with
+    /// colours, underline / strike / inverse, a box drawing, a wide glyph and
+    /// lines padded with spaces. No trailing newline: the screen is full.
     fn ls_screen() -> Vec<u8> {
         let rows = [
             "\x1b[1;34mtotal 48\x1b[0m",
@@ -1083,40 +1587,26 @@ mod tests {
             "-rw-r--r--  1 death916 death916 1234 Dec  9 03:14 last.txt",
             "\x1b[2m$ git status --short\x1b[0m",
         ];
-        let mut screen = rows.join("\r\n").into_bytes();
-        // A search match on row 2's file name, so the match band and the row
-        // marker are part of both renders.
-        screen.extend_from_slice(b"\x1b[0m");
-        screen
+        rows.join("\r\n").into_bytes()
     }
 
-    /// A pane holding `screen`, with one search match marked on row 2.
+    /// An 80x24 pane holding `screen`, with one search match marked on row 2, so
+    /// the match band and the row marker are in both renders.
     fn pane_with(screen: &[u8], cell: CellDims) -> Pane {
-        let mut term = ghostwave::term::TermPane::new(80, 24, cell, None, &[], None, 0, 0, false, None)
-            .expect("TermPane::new");
-        term.term.vt_write(screen);
-        term.search.matches = vec![ghostwave::search::Match {
+        let mut pane = headless_pane(80, 24, cell);
+        pane.ingest(screen);
+        pane.term.search.matches = vec![ghostwave::search::Match {
             row: 2,
             col_start: 31,
             col_end: 36,
         }];
-        let id = crate::pane::PaneId(1);
-        Pane {
-            id,
-            term,
-            scratch: crate::pane::RenderScratch::new().expect("render scratch"),
-            dirty: true,
-            last_bounds: None,
-            rx: crate::pty_bridge::idle(id),
-            cached_title: String::new(),
-        }
+        pane
     }
 
-    /// Rasterises one pane through the real painter, headlessly.
+    /// Rasterises one pane through the real painter at a fractional origin.
     fn render_pane(
         pane: &mut Pane,
         cell: CellDims,
-        font_px: f32,
         padding: f32,
         rect: Rectangle,
         scale: f32,
@@ -1132,7 +1622,7 @@ mod tests {
         );
 
         let mut renderer =
-            iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(font_px));
+            iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(FONT_PX));
         let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
         let stats = paint_pane_in(
             &mut frame,
@@ -1141,7 +1631,7 @@ mod tests {
             cell,
             padding,
             scale,
-            font_px,
+            FONT_PX,
             crate::ui_fonts::primary(),
             &theme,
             batch,
@@ -1151,61 +1641,17 @@ mod tests {
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
             let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
-            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
-                Size::new(pw, ph),
-                scale,
-            );
+            let viewport =
+                iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), scale);
             renderer.draw(
                 &mut pixmap.as_mut(),
                 &mut mask,
                 &viewport,
                 &[Rectangle::with_size(size)],
-                Color::BLACK,
+                rgb(theme.bg),
             );
         }
         (pixmap.data().to_vec(), pw, stats)
-    }
-
-    /// Diagnostic: which cell columns of one long run land on a different
-    /// subpixel than the same glyph drawn on its own.
-    #[test]
-    #[ignore]
-    fn diag_run_glyph_positions() {
-        load_primary_face();
-        let font_px = 12.0;
-        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), font_px, 4.0);
-        let padding = 6.0;
-        let cols = 40usize;
-        let screen = "W".repeat(cols).into_bytes();
-        let (scale, ox, oy) = (1.25f32, 6.3f32, 4.7f32);
-        let rect = Rectangle::new(
-            Point::new(ox, oy),
-            Size::new(80.0 * cell.w + 2.0 * padding, 4.0 * cell.h + 2.0 * padding),
-        );
-        let mut per_cell = pane_with(&screen, cell);
-        let mut batched = pane_with(&screen, cell);
-        let (want, width, before) =
-            render_pane(&mut per_cell, cell, font_px, padding, rect, scale, false);
-        let (got, _, after) = render_pane(&mut batched, cell, font_px, padding, rect, scale, true);
-        println!("cw={} fill_text before={} after={}", cell.w, before.fill_text, after.fill_text);
-
-        let x0 = ((ox + padding) * scale).round() as u32;
-        let step = (cell.w * scale).round() as u32;
-        for c in 0..cols {
-            let (lo, hi) = (x0 + c as u32 * step, x0 + (c as u32 + 1) * step);
-            let mut n = 0;
-            for y in 0..(rect.height * scale) as u32 {
-                for x in lo..hi.min(width) {
-                    let i = ((y * width + x) * 4) as usize;
-                    if want[i..i + 4] != got[i..i + 4] {
-                        n += 1;
-                    }
-                }
-            }
-            if n > 0 {
-                println!("column {c} (x {lo}..{hi}): {n} differing bytes");
-            }
-        }
     }
 
     /// The proof this change is not a visual one: a full pane rasterised with
@@ -1213,16 +1659,12 @@ mod tests {
     /// batched arm emits an order of magnitude fewer primitives.
     ///
     /// Fractional pane origins and the laptop's 1.25 ratio are in the case list
-    /// because a run whose glyphs are laid out by the font can only match the
-    /// per-cell render if the font's advance is exactly the cell pitch: one
-    /// ulp of drift would move a glyph to the neighbouring subpixel bin and
-    /// show up here as a different pixel.
+    /// because a run's glyphs are laid out by the font; one ulp of drift from
+    /// the cell pitch would bin a glyph a quarter pixel off and show up here.
     #[test]
     fn batched_text_runs_paint_the_same_pixels_with_far_fewer_primitives() {
         load_primary_face();
-        let font_px = 12.0;
-        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), font_px, 4.0);
-        let padding = 6.0;
+        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), FONT_PX, 4.0);
         let screen = ls_screen();
 
         let cases = [
@@ -1236,22 +1678,16 @@ mod tests {
             let rect = Rectangle::new(
                 Point::new(ox, oy),
                 Size::new(
-                    80.0 * cell.w + 2.0 * padding,
-                    23.0 * cell.h + 2.0 * padding,
+                    80.0 * cell.w + 2.0 * PADDING,
+                    23.0 * cell.h + 2.0 * PADDING,
                 ),
             );
             let mut per_cell = pane_with(&screen, cell);
             let mut batched = pane_with(&screen, cell);
             let (want, width, before) =
-                render_pane(&mut per_cell, cell, font_px, padding, rect, scale, false);
-            let (got, _, after) =
-                render_pane(&mut batched, cell, font_px, padding, rect, scale, true);
+                render_pane(&mut per_cell, cell, PADDING, rect, scale, false);
+            let (got, _, after) = render_pane(&mut batched, cell, PADDING, rect, scale, true);
 
-            let diff = want
-                .iter()
-                .zip(&got)
-                .position(|(a, b)| a != b)
-                .filter(|_| want != got);
             let pixels: Vec<(u32, u32)> = want
                 .iter()
                 .zip(&got)
@@ -1260,12 +1696,11 @@ mod tests {
                 .map(|(i, _)| ((i as u32 / 4) % width, (i as u32 / 4) / width))
                 .collect();
             assert!(
-                diff.is_none(),
+                pixels.is_empty(),
                 "at {scale}x with the pane at ({ox},{oy}) the batched render differs from \
-                 the per-cell one at byte {diff:?} of {} ({} vs {}); {} pixels differ, first {:?}",
+                 the per-cell one over {} of {} bytes ({} pixels differ, first {:?})",
+                want.iter().zip(&got).filter(|(a, b)| a != b).count(),
                 want.len(),
-                diff.map(|i| want[i]).unwrap_or(0),
-                diff.map(|i| got[i]).unwrap_or(0),
                 pixels.len(),
                 &pixels[..pixels.len().min(12)]
             );
@@ -1294,31 +1729,30 @@ mod tests {
         }
     }
 
-    /// A pane whose text origin puts every glyph exactly on a subpixel-bin edge
-    /// still paints the same pixels: those cells keep the one-cell path, where
-    /// the position is the cell loop's own arithmetic.
+    /// A pane whose text origin puts every glyph on a subpixel-bin edge still
+    /// paints the same pixels: those cells keep the one-cell path, where the
+    /// position is the cell loop's own arithmetic.
     ///
-    /// `6.3` logical px is `15.375` device px at 1.25, and the cell pitch is
+    /// `6.3` logical px is `15.375` device px at 1.25 and the pitch is
     /// `9.0000004` device px, so every glyph sits on a bin edge — the case a run
     /// cannot reproduce without the guard.
     #[test]
     fn a_pane_on_a_subpixel_bin_edge_paints_the_same_pixels() {
         load_primary_face();
-        let font_px = 12.0;
-        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), font_px, 4.0);
-        let padding = 6.0;
+        let cell = crate::pane::cell_dims(crate::ui_fonts::primary_bytes(), FONT_PX, 4.0);
         let screen = ls_screen();
         for (scale, ox, oy) in [(1.25f32, 6.3f32, 4.7f32), (1.25, 0.25, 9.0)] {
             let rect = Rectangle::new(
                 Point::new(ox, oy),
-                Size::new(80.0 * cell.w + 2.0 * padding, 23.0 * cell.h + 2.0 * padding),
+                Size::new(
+                    80.0 * cell.w + 2.0 * PADDING,
+                    23.0 * cell.h + 2.0 * PADDING,
+                ),
             );
             let mut per_cell = pane_with(&screen, cell);
             let mut batched = pane_with(&screen, cell);
-            let (want, _, _) =
-                render_pane(&mut per_cell, cell, font_px, padding, rect, scale, false);
-            let (got, _, _) =
-                render_pane(&mut batched, cell, font_px, padding, rect, scale, true);
+            let (want, _, _) = render_pane(&mut per_cell, cell, PADDING, rect, scale, false);
+            let (got, _, _) = render_pane(&mut batched, cell, PADDING, rect, scale, true);
             assert!(
                 want == got,
                 "at {scale}x with the pane at ({ox},{oy}) the batched render differs from \
