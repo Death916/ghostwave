@@ -1638,10 +1638,9 @@ mod tests {
     }
 }
 
-/// Pixels of a pane drawn through the app's own widget path at `scale`.
-///
-/// Builds the canvas the grid builds, in the padded container the grid puts it
-/// in, and lets iced lay out, draw and clip it — no hand-made frame.
+/// Pixels of a pane drawn through the app's own widget path at `scale`: the
+/// canvas the grid builds, in the padded container the grid puts it in, laid
+/// out, drawn and clipped by iced — no hand-made frame.
 #[cfg(test)]
 mod pixel_probe {
     use super::*;
