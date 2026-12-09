@@ -19,7 +19,7 @@ use libghostty_vt::{
     kitty::graphics::{self, Layer, PlacementIterator},
     mouse,
     render::{CellIterator, RenderState, RowIterator},
-    style::RgbColor,
+    style::StyleColor,
     screen::Screen,
     selection::gesture::{DragEvent, Geometry, Gesture, PressEvent, ReleaseEvent},
     terminal::{
@@ -225,14 +225,9 @@ impl PlaceholderRun {
     }
 }
 
-/// Decodes one cell's placeholder information, or `None` when the cell is not
-/// a placeholder.
-///
-/// Missing diacritics inherit from the cell to the left exactly as the protocol
-/// prescribes: with no diacritics the row, the column and the high id byte
-/// continue from it; with only a row diacritic the column and high byte do.
-/// Anything unparseable is treated as absent — the same leniency kitty has —
-/// so a malformed sequence paints nothing instead of panicking.
+/// Decodes one placeholder cell, or `None` when the cell is not one. The id's
+/// low 24 bits are the *unresolved* fg colour — palette index for `38;5;N`,
+/// r/g/b for `38;2;r;g;b`; missing diacritics inherit from the left cell.
 fn placeholder_cell(
     cell: &libghostty_vt::render::CellIteration<'_, '_>,
     prev: Option<PlaceholderCell>,
@@ -241,10 +236,11 @@ fn placeholder_cell(
     if graphemes.first() != Some(&KITTY_PLACEHOLDER) {
         return None;
     }
-    let image_id_low = match cell.fg_color().ok().flatten() {
-        Some(rgb) => ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32,
-        None => 0,
-    };
+    let image_id_low = cell.style().ok().map_or(0, |style| match style.fg_color {
+        StyleColor::Palette(index) => index.0 as u32,
+        StyleColor::Rgb(rgb) => ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32,
+        StyleColor::None => 0,
+    });
     let mut values = [None; 3];
     for (slot, ch) in values.iter_mut().zip(graphemes.iter().skip(1)) {
         *slot = PLACEHOLDER_DIACRITICS.binary_search(ch).ok().map(|i| i as u32);
@@ -370,11 +366,9 @@ struct VirtualPlacement {
 /// names, and the placement's box is the cell grid it was declared over,
 /// positioned from the first cell's own row/column index inside the image.
 ///
-/// The image id comes from the cell's foreground colour (kitty's
-/// `38;5;N` and true-colour forms differ only in what the number means), which
-/// libghostty exposes resolved through the palette; a palette index that
-/// resolves to the same colour is therefore tried as well. A run that matches no
-/// stored placement paints nothing.
+/// The image id comes from the cell's foreground colour in either form, already
+/// decoded by [`placeholder_cell`]; a run that matches no stored placement
+/// paints nothing.
 pub fn virtual_placement_boxes(
     term: &Terminal<'_, '_>,
     snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
@@ -431,14 +425,13 @@ pub fn virtual_placement_boxes(
     if runs.is_empty() {
         return Vec::new();
     }
-    let palette = snapshot.colors().ok().map(|c| c.palette);
 
     // A placement's screen origin is its first placeholder cell's position
     // minus that cell's row/column index inside the image; when an image is
     // drawn in pieces the top-left is the minimum over all of them.
     let mut origins: Vec<Option<(i64, i64)>> = vec![None; virtuals.len()];
     for run in &runs {
-        let Some(i) = match_placement(run, &virtuals, palette.as_ref()) else {
+        let Some(i) = match_placement(run, &virtuals) else {
             continue;
         };
         let origin = (
@@ -495,38 +488,12 @@ pub fn virtual_placement_boxes(
 
 /// The virtual placement a placeholder run names, if any.
 ///
-/// The image id in a placeholder comes from the cell's foreground colour: a
-/// true-colour cell carries the id directly, a 256-colour one carries a palette
-/// index whose *resolved* colour is what the render state reports — so a
-/// palette entry with the same colour is tried against the stored ids too.
-fn match_placement(
-    run: &PlaceholderRun,
-    virtuals: &[VirtualPlacement],
-    palette: Option<&[RgbColor; 256]>,
-) -> Option<usize> {
-    let exact = run.image_id();
-    if let Some(i) = virtuals.iter().position(|v| v.image_id == exact) {
-        return Some(i);
-    }
-    if run.image_id_high.is_some() {
-        // A high byte was declared, so the id is the full 32 bits; a miss is
-        // another image, not a palette indirection.
-        return None;
-    }
-    if let Some(i) = virtuals.iter().position(|v| v.image_id == run.image_id_low) {
-        return Some(i);
-    }
-    let rgb = RgbColor {
-        r: (run.image_id_low >> 16) as u8,
-        g: (run.image_id_low >> 8) as u8,
-        b: run.image_id_low as u8,
-    };
-    let palette = palette?;
-    palette.iter().enumerate().find_map(|(index, entry)| {
-        (*entry == rgb)
-            .then(|| virtuals.iter().position(|v| v.image_id == index as u32))
-            .flatten()
-    })
+/// The run's id is already the protocol's, palette index or true-colour bytes
+/// decoded by [`placeholder_cell`], so this is an exact match — nothing to
+/// guess at.
+fn match_placement(run: &PlaceholderRun, virtuals: &[VirtualPlacement]) -> Option<usize> {
+    let id = run.image_id();
+    virtuals.iter().position(|v| v.image_id == id)
 }
 
 /// Whether a byte stream contains the kitty graphics APC introducer `ESC _ G`.
@@ -2378,6 +2345,81 @@ mod tests {
         assert_eq!(pane.font_family, family, "pane captured the active family");
     }
 
+    /// TideMail's graphics probe, byte for byte (`internal/termimage/probe.go`):
+    /// a kitty `a=q` carrying one 24-bit RGB pixel, then DA1. Pins the engine's
+    /// own answers in the handler set `TermPane::new` installs.
+    #[test]
+    fn engine_answers_the_tidemail_graphics_probe() {
+        let mut term =
+            Terminal::new(TerminalOptions { cols: 80, rows: 24, max_scrollback: 100 }).unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        let resp: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let r = resp.clone();
+        term.on_pty_write(move |_t, data| {
+            r.lock().unwrap().extend_from_slice(data);
+        })
+        .unwrap();
+        term.on_device_attributes(|_t| {
+            Some(DeviceAttributes {
+                primary: PrimaryDeviceAttributes::new(
+                    ConformanceLevel::VT220,
+                    &[
+                        DeviceAttributeFeature::COLUMNS_132,
+                        DeviceAttributeFeature::SELECTIVE_ERASE,
+                        DeviceAttributeFeature::ANSI_COLOR,
+                    ],
+                ),
+                secondary: SecondaryDeviceAttributes {
+                    device_type: DeviceType::VT220,
+                    firmware_version: 1,
+                    rom_cartridge: 0,
+                },
+                tertiary: Default::default(),
+            })
+        })
+        .unwrap();
+
+        term.vt_write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\\x1b[?62;1;6;22c",
+            "the probe must be answered, graphics reply first"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+        term.vt_write(b"\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\\x1b[?62;1;6;22c",
+            "a probe split across writes is answered once per half"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b[c");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b[?62;1;6;22c",
+            "DA1 alone is VT220 with 132 columns, selective erase and ANSI colour"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,a=t,f=24,s=1,v=1;AAAA\x1b\\");
+        assert_eq!(
+            String::from_utf8_lossy(&resp.lock().unwrap().clone()),
+            "\x1b_Gi=31;OK\x1b\\",
+            "a successful transmit is answered too"
+        );
+
+        resp.lock().unwrap().clear();
+        term.vt_write(b"\x1b_Gi=31,a=t,f=24,s=1,v=1,q=1;AAAA\x1b\\");
+        assert!(
+            resp.lock().unwrap().is_empty(),
+            "q=1 suppresses the success reply"
+        );
+    }
+
     #[test]
     fn page_keys_encode_to_the_bytes_a_program_reads() {
         let cell = CellDims { w: 10.0, h: 26.0, baseline: 20.0 };
@@ -2998,6 +3040,178 @@ mod tests {
             boxes.len(),
             1,
             "an unparseable trailing mark must not lose the placement: {boxes:?}"
+        );
+    }
+
+    /// The APC TideMail sends for one inline image: a PNG (`f=100`) transmitted
+    /// and placed as a unicode placeholder (`U=1`) over a 4×2 cell grid, quiet
+    /// (`q=2`). Byte-for-byte the sequence from `TideMail/termimage/kitty.go`.
+    fn tidemail_virtual_apc(image_id: u32) -> Vec<u8> {
+        format!(
+            "\x1b_Ga=T,f=100,i={image_id},U=1,c=4,r=2,q=2;{}\x1b\\",
+            two_pixel_png_b64()
+        )
+        .into_bytes()
+    }
+
+    /// TideMail's placeholder block: one SGR-prefixed row per image row, four
+    /// cells wide, row/column/high-id diacritics per cell, `SGR 39` closing the
+    /// row. `fg` is the whole SGR that carries the image id.
+    fn tidemail_placeholder_rows(fg: &str, rows: usize, cols: usize, high: usize) -> String {
+        (0..rows)
+            .map(|r| {
+                format!(
+                    "\x1b[{};1H{fg}{}\x1b[39m",
+                    r + 1,
+                    (0..cols)
+                        .map(|c| placeholder(r, c, Some(high)))
+                        .collect::<String>()
+                )
+            })
+            .collect()
+    }
+
+    /// RED-first: TideMail sends the id as SGR `38;5;7`, a palette *index*; the
+    /// resolved colour loses it and the band stays blank. A child process, since
+    /// the PNG decoder install is one-way and would poison the no-decoder test.
+    #[test]
+    fn tidemail_placeholder_cells_read_the_fg_index_as_the_image_id() {
+        const CHILD_ENV: &str = "GHOSTWAVE_TIDEMAIL_PLACEHOLDER_CHILD";
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "term::tests::tidemail_placeholder_cells_read_the_fg_index_as_the_image_id",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "TideMail's placeholder bytes produced no placement box\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("TIDEMAIL-BOXES=1"),
+                "the child did not report exactly one box\nstdout:\n{stdout}"
+            );
+            return;
+        }
+
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
+        install_png_decoder().unwrap();
+
+        term.vt_write(&tidemail_virtual_apc(7));
+        assert!(
+            term.kitty_graphics().unwrap().image(7).is_some(),
+            "the PNG must be stored before the placeholder decode can be judged"
+        );
+        term.vt_write(tidemail_placeholder_rows("\x1b[38;5;7m", 2, 4, 0).as_bytes());
+
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        let boxes = virtual_placement_boxes(&term, &snapshot, cell);
+        println!("TIDEMAIL-BOXES={}", boxes.len());
+        println!("TIDEMAIL-BOX={boxes:?}");
+        assert_eq!(
+            boxes.len(),
+            1,
+            "TideMail's 4×2 placeholder block is one placement: {boxes:?}"
+        );
+        let b = &boxes[0];
+        assert_eq!(b.image_id, 7, "the 256-colour index 7 is the image id");
+        assert_eq!(
+            (b.x, b.y),
+            (0.0, 6.0),
+            "the box starts on the first placeholder cell, the 2×2 image centred in the 4×2 grid"
+        );
+        assert_eq!(
+            (b.w, b.h),
+            (40.0, 40.0),
+            "four cells wide, and a square 2×2 image scaled to fill that width, centred in two rows"
+        );
+        assert_eq!(b.source, (0, 0, 2, 2), "the whole image is the source");
+    }
+
+    /// A terminal holding a `2×2` raw-RGB (`f=24`) virtual placement in a 4×2
+    /// cell grid. Raw pixels need no PNG decoder, so this runs on any thread.
+    fn term_with_rgb_virtual_placement(
+        image_id: u32,
+        cell: CellDims,
+    ) -> Terminal<'static, 'static> {
+        let rgb = base64(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+        let apc = format!("\x1b_Ga=T,f=24,s=2,v=2,i={image_id},U=1,c=4,r=2;{rgb}\x1b\\");
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback: 100,
+        })
+        .unwrap();
+        term.set_kitty_image_storage_limit(64 * 1024 * 1024)
+            .unwrap();
+        term.resize(80, 24, cell.w as u32, cell.h as u32).unwrap();
+        term.vt_write(apc.as_bytes());
+        term
+    }
+
+    /// The true-colour form still works: `38;2;r;g;b` carries the id as the
+    /// r/g/b triple.
+    #[test]
+    fn a_truecolour_placeholder_still_names_the_image_id() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+        let mut term = term_with_rgb_virtual_placement(7, cell);
+        term.vt_write(tidemail_placeholder_rows("\x1b[38;2;0;0;7m", 2, 4, 0).as_bytes());
+
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        let boxes = virtual_placement_boxes(&term, &snapshot, cell);
+        assert_eq!(
+            boxes.len(),
+            1,
+            "the true-colour id must still match: {boxes:?}"
+        );
+        assert_eq!(boxes[0].image_id, 7);
+    }
+
+    /// A placeholder whose colour names no stored image paints nothing, in
+    /// either colour form, and must not panic.
+    #[test]
+    fn a_placeholder_naming_no_image_paints_nothing() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+        let mut term = term_with_rgb_virtual_placement(7, cell);
+        term.vt_write(tidemail_placeholder_rows("\x1b[38;5;99m", 2, 4, 0).as_bytes());
+        term.vt_write(tidemail_placeholder_rows("\x1b[38;2;0;0;99m", 2, 4, 0).as_bytes());
+
+        let mut state = RenderState::new().unwrap();
+        let snapshot = state.update(&term).unwrap();
+        assert!(
+            virtual_placement_boxes(&term, &snapshot, cell).is_empty(),
+            "a placeholder for an unknown image must paint nothing"
         );
     }
 }
