@@ -674,6 +674,10 @@ fn grid_style(theme: &GhostTheme) -> pane_grid::Style {
 /// One pane's terminal, painted at the canvas's own bounds: the pane-grid layer's
 /// equivalent of the canvas layer's per-pane region.
 ///
+/// The program is generic over the geometry renderer so a headless test can draw
+/// it through the real widget path — with iced's own layout, translation and
+/// clip — and not only through a frame it built itself.
+///
 /// Mouse events are forwarded into the pane in its own coordinates, exactly as
 /// the canvas layer forwards them. `bounds` is the canvas's own rect in window
 /// coordinates, so the pane-local position is the cursor offset into it.
@@ -702,7 +706,10 @@ pub struct PaneCanvas {
     pub theme: GhostTheme,
 }
 
-impl canvas::Program<Message> for PaneCanvas {
+impl<Renderer> canvas::Program<Message, Theme, Renderer> for PaneCanvas
+where
+    Renderer: iced::advanced::graphics::geometry::Renderer,
+{
     type State = CanvasState;
 
     fn update(
@@ -808,7 +815,7 @@ impl canvas::Program<Message> for PaneCanvas {
         _theme: &Theme,
         bounds: Rectangle,
         _cursor: mouse::Cursor,
-    ) -> Vec<Geometry> {
+    ) -> Vec<<Renderer as iced::advanced::graphics::geometry::Renderer>::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
         let mut guard = self.handle.lock().unwrap();
 
@@ -1633,3 +1640,402 @@ mod tests {
         );
     }
 }
+
+/// Renders a pane through the app's own widget path and reads the pixels back.
+///
+/// The seam test and the row-fill test both paint into a frame they created
+/// themselves and clip it with a rectangle they chose, at scale 1.0 — which is
+/// why they cannot see a fill that the widget's own bounds, translation or
+/// fractional scale drops. This probe builds the canvas the grid builds, puts it
+/// in the padded container the grid puts it in, and lets iced lay it out, draw
+/// it and clip it at a chosen window scale.
+#[cfg(test)]
+mod pixel_probe {
+    use super::*;
+    use crate::pane::{Pane, PaneId, RenderScratch, SharedPane};
+    use ghostwave::term::TermPane;
+    use iced::advanced::graphics::geometry::Renderer as _;
+    use iced::advanced::widget::Tree;
+    use iced::advanced::{Layout, Widget, renderer};
+    use iced::widget::Canvas;
+    use std::sync::{Arc, Mutex};
+
+    /// The cell geometry the probe paints at: whole numbers, so one cell's
+    /// centre and its corner are unambiguous at any ratio.
+    fn cell() -> CellDims {
+        CellDims {
+            w: 10.0,
+            h: 20.0,
+            baseline: 15.0,
+        }
+    }
+
+    /// Inset of the pane's text origin inside its canvas, in px — the app's
+    /// `config.padding`.
+    const PAD: f32 = 6.0;
+
+    /// Inset the grid's cell container puts around the canvas, in px.
+    const CELL_PAD: f32 = 4.0;
+
+    /// A live pane with no child process: a real terminal, so the painter reads
+    /// real cells, but nothing to talk to.
+    fn probe_pane(cols: u16, rows: u16) -> SharedPane {
+        let term = TermPane::new(
+            cols,
+            rows,
+            cell(),
+            None,
+            &[],
+            None,
+            1000,
+            1 << 20,
+            false,
+            None,
+        )
+        .expect("a terminal");
+        let id = PaneId(0x9701);
+        Arc::new(Mutex::new(Pane {
+            id,
+            term,
+            scratch: RenderScratch::new().expect("render scratch"),
+            dirty: true,
+            last_bounds: None,
+            rx: crate::pty_bridge::idle(id),
+            cached_title: String::new(),
+        }))
+    }
+
+    fn theme() -> GhostTheme {
+        ghostwave::theme::by_name("tokyonight")
+    }
+
+    /// The pane's canvas inside the cell container, as [`grid`] builds it.
+    fn probe_element<'a>(
+        pane: &SharedPane,
+        font_px: f32,
+        scale: f32,
+    ) -> Element<'a, Message, Theme, iced_tiny_skia::Renderer> {
+        let pane_id = pane.lock().unwrap().id;
+        let canvas = Canvas::new(PaneCanvas {
+            tab: 0,
+            pane: 0,
+            pane_id,
+            handle: pane.clone(),
+            cell: cell(),
+            font_px,
+            padding: PAD,
+            scale,
+            tracking: false,
+            theme: theme(),
+        })
+        .width(Fill)
+        .height(Fill);
+        container(canvas)
+            .padding(CELL_PAD)
+            .width(Fill)
+            .height(Fill)
+            .into()
+    }
+
+    /// Lays the element out at `size` logical px and draws it at `scale`.
+    fn render(
+        element: &mut Element<'_, Message, Theme, iced_tiny_skia::Renderer>,
+        size: Size,
+        scale: f32,
+    ) -> tiny_skia::Pixmap {
+        let font_px = 14.0;
+        let mut renderer =
+            iced_tiny_skia::Renderer::new(ui_fonts::primary(), iced::Pixels(font_px));
+        let mut tree = Tree::new(&*element);
+        let limits = iced::advanced::layout::Limits::new(Size::ZERO, size);
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &Theme::Dark,
+            &renderer::Style::default(),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &Rectangle::with_size(size),
+        );
+
+        let physical = Size::new(
+            (size.width * scale).round().max(1.0),
+            (size.height * scale).round().max(1.0),
+        );
+        let (pw, ph) = (physical.width as u32, physical.height as u32);
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(physical, scale);
+        renderer.draw(
+            pixmap.as_mut(),
+            &mut mask,
+            &viewport,
+            &[Rectangle::with_size(size)],
+            pane_canvas::rgb(theme().bg),
+        );
+        pixmap
+    }
+
+    /// One pixel, in RGB, out of the software surface iced just drew.
+    ///
+    /// `iced_tiny_skia` writes B, G, R, A (it targets softbuffer's byte order),
+    /// so the channels come back reversed from tiny-skia's own naming.
+    fn rgb_at(pixmap: &tiny_skia::Pixmap, x: u32, y: u32) -> (u8, u8, u8) {
+        let i = ((y * pixmap.width() + x) * 4) as usize;
+        let data = pixmap.data();
+        (data[i + 2], data[i + 1], data[i])
+    }
+
+    /// Every pixel of the surface that is exactly `want`.
+    fn pixels_of(pixmap: &tiny_skia::Pixmap, want: (u8, u8, u8)) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        for y in 0..pixmap.height() {
+            for x in 0..pixmap.width() {
+                if rgb_at(pixmap, x, y) == want {
+                    out.push((x, y));
+                }
+            }
+        }
+        out
+    }
+
+    /// The device-pixel rect cell `(row, col)` occupies on the surface.
+    fn cell_rect(row: u32, col: u32, scale: f32) -> Rectangle {
+        let dev = |v: f32| v * scale;
+        let origin = (CELL_PAD + PAD) * scale;
+        Rectangle {
+            x: origin + col as f32 * dev(cell().w),
+            y: origin + row as f32 * dev(cell().h),
+            width: dev(cell().w),
+            height: dev(cell().h),
+        }
+    }
+
+    /// How much of `area` is painted with anything but `bg`, as a fraction.
+    ///
+    /// Glyph ink covers well under half of a cell, so a cell above half is a
+    /// cell something *filled* — a background, a band or a cursor.
+    fn filled_fraction(pixmap: &tiny_skia::Pixmap, bg: (u8, u8, u8), area: Rectangle) -> f32 {
+        let (mut filled, mut total) = (0usize, 0usize);
+        let x0 = area.x.round().max(0.0) as u32;
+        let y0 = area.y.round().max(0.0) as u32;
+        let x1 = ((area.x + area.width).round() as u32).min(pixmap.width());
+        let y1 = ((area.y + area.height).round() as u32).min(pixmap.height());
+        for y in y0..y1 {
+            for x in x0..x1 {
+                total += 1;
+                if rgb_at(pixmap, x, y) != bg {
+                    filled += 1;
+                }
+            }
+        }
+        if total == 0 {
+            return 0.0;
+        }
+        filled as f32 / total as f32
+    }
+
+    /// What the painter actually put on the surface, for a test that fails:
+    /// the colours present, most common first.
+    fn census(pixmap: &tiny_skia::Pixmap) -> Vec<((u8, u8, u8), usize)> {
+        let mut counts: std::collections::HashMap<(u8, u8, u8), usize> = Default::default();
+        for y in 0..pixmap.height() {
+            for x in 0..pixmap.width() {
+                *counts.entry(rgb_at(pixmap, x, y)).or_default() += 1;
+            }
+        }
+        let mut out: Vec<((u8, u8, u8), usize)> = counts.into_iter().collect();
+        out.sort_by(|a, b| b.1.cmp(&a.1));
+        out.truncate(6);
+        out
+    }
+
+    /// One colour from the theme, as the bytes the surface carries.
+    fn rgb8(c: Color) -> (u8, u8, u8) {
+        (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    }
+
+    /// The cursor is a filled cell too, so at the window's real ratio it has to
+    /// land like any other fill.
+    ///
+    /// A block cursor fills its whole cell; glyph ink does not come close. So a
+    /// cursor cell above half painted is a cursor cell, and one at background is
+    /// the cursor that vanished.
+    #[test]
+    fn the_cursor_is_painted_at_any_ratio() {
+        use libghostty_vt::render::RenderState;
+
+        for scale in [1.0f32, 1.25] {
+            let pane = probe_pane(20, 4);
+            pane.lock().unwrap().term.vt_write(b"hi");
+
+            // What the terminal itself says about the cursor, so a failure here
+            // can be told apart from a paint that was never asked for.
+            let mut state = RenderState::new().expect("render state");
+            {
+                let guard = pane.lock().unwrap();
+                let snapshot = state.update(&guard.term.term).expect("snapshot");
+                eprintln!(
+                    "scale {scale}: cursor_visible={:?} viewport={:?}",
+                    snapshot.cursor_visible(),
+                    snapshot.cursor_viewport().map(|v| v.map(|v| (v.x, v.y)))
+                );
+            }
+
+            let size = Size::new(160.0, 80.0);
+            let mut element = probe_element(&pane, 14.0, scale);
+            let pixmap = render(&mut element, size, scale);
+            let bg = rgb8(pane_canvas::rgb(theme().bg));
+            let filled = filled_fraction(&pixmap, bg, cell_rect(0, 2, scale));
+            eprintln!("scale {scale}: cursor cell filled {filled:.2}, {:?}", census(&pixmap));
+            assert!(
+                filled > 0.5,
+                "at {scale}x the cursor cell is only {filled:.2} painted: the cursor is a \
+                 filled rectangle and it did not land. Surface: {:?}",
+                census(&pixmap)
+            );
+        }
+    }
+
+    /// A selection band is a filled rectangle over the selected cells; through
+    /// the app's own mouse path it has to reach the surface at the real ratio.
+    #[test]
+    fn a_selection_band_is_painted_at_any_ratio() {
+        use libghostty_vt::key::Mods;
+        use libghostty_vt::mouse::Button;
+
+        for scale in [1.0f32, 1.25] {
+            let pane = probe_pane(20, 4);
+            let rect = ghostwave::layout::Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 160.0,
+                h: 80.0,
+            };
+            {
+                let mut guard = pane.lock().unwrap();
+                guard.term.vt_write(b"abcdefghij\r\n");
+                let mid_y = PAD + cell().h / 2.0;
+                let at = |col: u16| PAD + col as f32 * cell().w + cell().w / 2.0;
+                guard.mouse_event(
+                    rect,
+                    cell(),
+                    PAD,
+                    MouseEv {
+                        kind: MouseEvKind::Press(Button::Left),
+                        x: at(0),
+                        y: mid_y,
+                        any_pressed: true,
+                        button_down: Some(Button::Left),
+                    },
+                    Mods::empty(),
+                );
+                guard.mouse_event(
+                    rect,
+                    cell(),
+                    PAD,
+                    MouseEv {
+                        kind: MouseEvKind::Motion,
+                        x: at(4),
+                        y: mid_y,
+                        any_pressed: true,
+                        button_down: Some(Button::Left),
+                    },
+                    Mods::empty(),
+                );
+                guard.mouse_event(
+                    rect,
+                    cell(),
+                    PAD,
+                    MouseEv {
+                        kind: MouseEvKind::Release(Button::Left),
+                        x: at(4),
+                        y: mid_y,
+                        any_pressed: false,
+                        button_down: None,
+                    },
+                    Mods::empty(),
+                );
+            }
+
+            let size = Size::new(160.0, 80.0);
+            let mut element = probe_element(&pane, 14.0, scale);
+            let pixmap = render(&mut element, size, scale);
+            let bg = rgb8(pane_canvas::rgb(theme().bg));
+            for col in 0..5u32 {
+                let filled = filled_fraction(&pixmap, bg, cell_rect(0, col, scale));
+                eprintln!("scale {scale}: selected cell {col} filled {filled:.2}");
+                assert!(
+                    filled > 0.5,
+                    "at {scale}x selected cell {col} is only {filled:.2} painted: the \
+                     selection band is a filled rectangle and it did not land. Surface: {:?}",
+                    census(&pixmap)
+                );
+            }
+        }
+    }
+
+    /// A cell with an explicit background must be that colour on screen.
+    ///
+    /// This is the cell-background half of the "nothing painted with
+    /// `fill_rectangle` reaches the screen" regression: the painter fills the
+    /// cell, and at the window's real ratio the fill has to land where the cell
+    /// is. The colour is asked for with an SGR truecolour sequence, so it is the
+    /// terminal's background for those cells and not the theme's.
+    #[test]
+    fn a_cell_background_reaches_the_window_at_any_ratio() {
+        let want = (255u8, 0x40, 0x00);
+        for scale in [1.0f32, 1.25, 1.5] {
+            let pane = probe_pane(20, 4);
+            pane.lock().unwrap().term.vt_write(
+                format!(
+                    "\x1b[48;2;{};{};{}m     \x1b[0m",
+                    want.0, want.1, want.2
+                )
+                .as_bytes(),
+            );
+            let size = Size::new(160.0, 80.0);
+            let mut element = probe_element(&pane, 14.0, scale);
+            let pixmap = render(&mut element, size, scale);
+
+            let hits = pixels_of(&pixmap, want);
+            eprintln!(
+                "scale {scale}: {} px of {want:?} out of {}x{}",
+                hits.len(),
+                pixmap.width(),
+                pixmap.height()
+            );
+            assert!(
+                !hits.is_empty(),
+                "at {scale}x not one pixel of the cell background {want:?} reached the \
+                 surface: the painter filled the cell but nothing landed"
+            );
+
+            // The ink has to sit inside cells 0..5 of the first row: the text
+            // origin is the canvas bounds inset by PAD, one cell is 10x20 px.
+            let dev = |v: f32| v * scale;
+            let (ox, oy) = (dev(CELL_PAD + PAD), dev(CELL_PAD + PAD));
+            let (x0, x1) = (ox - 2.0, ox + 5.0 * dev(cell().w) + 2.0);
+            let (y0, y1) = (oy - 2.0, oy + dev(cell().h) + 2.0);
+            let (min_x, max_x, min_y, max_y) = hits.iter().fold(
+                (u32::MAX, 0u32, u32::MAX, 0u32),
+                |(a, b, c, d), (x, y)| (a.min(*x), b.max(*x), c.min(*y), d.max(*y)),
+            );
+            assert!(
+                min_x as f32 >= x0
+                    && max_x as f32 <= x1
+                    && min_y as f32 >= y0
+                    && max_y as f32 <= y1,
+                "at {scale}x the cell background landed at x {min_x}..{max_x}, y \
+                 {min_y}..{max_y}, outside the cells that asked for it: x {x0}..{x1}, \
+                 y {y0}..{y1}"
+            );
+        }
+    }
+}
+
