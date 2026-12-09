@@ -403,6 +403,13 @@ pub struct AppState {
     pub ssh: std::sync::Arc<dyn crate::remote::SshRunner>,
     last_tick: std::time::Instant,
     window: Size,
+    /// The window's device-pixel ratio (1.25 on a fractionally scaled display).
+    ///
+    /// The painters draw in logical pixels, so a stroke that has to be exactly
+    /// one device pixel wide — and land on a device pixel, not across two — is
+    /// sized and snapped with this. It starts at 1.0 and is replaced by the
+    /// window's real factor as soon as the front-end learns it.
+    pub scale: f32,
 }
 
 /// How often the front-end needs to be ticked: iced redraws on state change, so a
@@ -489,6 +496,7 @@ impl AppState {
             ssh: std::sync::Arc::new(crate::remote::SystemSsh),
             last_tick: std::time::Instant::now(),
             window,
+            scale: 1.0,
         };
         let (_, pane) = state.spawn_pane()?;
         state.tabs.push(Tab::new("Tab 1".to_string(), PaneEntry::Term(pane)));
@@ -591,6 +599,17 @@ impl AppState {
     pub fn set_window(&mut self, size: Size) {
         self.window = size;
         self.relayout();
+    }
+
+    /// Records the window's device-pixel ratio.
+    ///
+    /// Nothing is relaid out: the layout is in logical pixels and unchanged by
+    /// the ratio; only the strokes' device-pixel snapping depends on it, and
+    /// that is recomputed on the next paint.
+    pub fn set_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.scale = scale;
+        }
     }
 
     /// Advances the wave animation by the real elapsed time since the last tick,

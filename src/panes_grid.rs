@@ -29,10 +29,10 @@ use ghostwave::term::{CellDims, MouseEv, MouseEvKind};
 use ghostwave::theme::Theme as GhostTheme;
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry};
 use iced::widget::pane_grid::{self, Axis, Content, PaneGrid, TitleBar};
-use iced::widget::{Canvas, container, text};
+use iced::widget::{Canvas, Stack, container, text};
 use iced::{
-    Background, Border, Element, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Theme,
-    alignment, mouse,
+    Background, Border, Element, Fill, Font, Length, Padding, Point, Rectangle, Renderer, Size,
+    Theme, alignment, mouse,
 };
 
 use crate::Message;
@@ -146,22 +146,302 @@ pub fn cell_metrics(frames: bool, focused: bool) -> CellMetrics {
     }
 }
 
-/// The rect a pane paints into: the canvas' bounds snapped to whole pixels,
-/// without growing past them.
+/// Which side of a cell an edge is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// The cell that shares `side` of `r`, if there is one.
 ///
-/// iced hands the canvas fractional bounds and the painter draws in the canvas'
-/// own coordinates, so the origin moves to the nearest pixel and the size gives
-/// back whatever it moved. The fill covers the same pixels as before, but its
-/// far edge can no longer sit up to half a pixel past the canvas edge — which is
-/// the canvas' `theme.bg` band in front of the pane's frame stroke.
-fn paint_rect(bounds: Rectangle) -> Rectangle {
-    let fx = bounds.x.round() - bounds.x;
-    let fy = bounds.y.round() - bounds.y;
+/// Two cells share an edge when their edges coincide to within a hundredth of a
+/// pixel and they overlap on the other axis — a T layout has neighbours that
+/// only meet over part of an edge.
+fn neighbour(
+    regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
+    pane: pane_grid::Pane,
+    r: Rectangle,
+    side: Side,
+) -> Option<pane_grid::Pane> {
+    const EPS: f32 = 0.01;
+    regions.iter().find_map(|(other, o)| {
+        if *other == pane {
+            return None;
+        }
+        let (meets, overlaps) = match side {
+            Side::Right => (
+                (o.x - (r.x + r.width)).abs() < EPS,
+                o.y < r.y + r.height - EPS && o.y + o.height > r.y + EPS,
+            ),
+            Side::Left => (
+                ((o.x + o.width) - r.x).abs() < EPS,
+                o.y < r.y + r.height - EPS && o.y + o.height > r.y + EPS,
+            ),
+            Side::Bottom => (
+                (o.y - (r.y + r.height)).abs() < EPS,
+                o.x < r.x + r.width - EPS && o.x + o.width > r.x + EPS,
+            ),
+            Side::Top => (
+                ((o.y + o.height) - r.y).abs() < EPS,
+                o.x < r.x + r.width - EPS && o.x + o.width > r.x + EPS,
+            ),
+        };
+        (meets && overlaps).then_some(*other)
+    })
+}
+
+/// One frame stroke, in device pixels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stroke {
+    /// A vertical stroke covers a column; a horizontal one covers a row.
+    vertical: bool,
+    /// First device column (vertical) or row (horizontal) covered.
+    at: i32,
+    /// First device row (vertical) or column (horizontal) covered.
+    from: i32,
+    /// One past the last device row (vertical) / column (horizontal) covered.
+    to: i32,
+    /// Width in device pixels, extending away from `at` toward the cell body.
+    width: i32,
+    /// Whether the edge is painted in the focused frame colour.
+    active: bool,
+}
+
+impl Stroke {
+    /// Whether two strokes cover the same pixels on the same axis.
+    fn same_geometry(&self, other: &Stroke) -> bool {
+        self.vertical == other.vertical
+            && self.at == other.at
+            && self.from == other.from
+            && self.to == other.to
+            && self.width == other.width
+    }
+}
+
+/// The width of a frame stroke in device pixels.
+///
+/// The stroke is specified in device pixels, not logical ones: at a 1.25 ratio a
+/// one-logical-pixel stroke is 1.25 device pixels and lands, half-lit, across
+/// two columns — which is the washed-out seam this replaces.
+fn stroke_width(active: bool, scale: f32) -> i32 {
+    if active {
+        (pane_canvas::FRAME_ACTIVE_W * scale).round().max(1.0) as i32
+    } else {
+        (pane_canvas::FRAME_INACTIVE_W * scale).round().max(1.0) as i32
+    }
+}
+
+/// Every frame stroke the grid needs, one per edge, in device pixels.
+///
+/// A cell owns its left and top edges; it owns its right and bottom edge only
+/// where it has no neighbour, because that edge belongs to the neighbour's left
+/// or top. So a shared edge is emitted once, and both sides' focus state decide
+/// its colour.
+pub(crate) fn frame_strokes(
+    regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
+    focused: Option<pane_grid::Pane>,
+    scale: f32,
+    size: Size,
+) -> Vec<Stroke> {
+    let dev = |v: f32| (v * scale).round() as i32;
+    let dev_w = dev(size.width).max(1);
+    let dev_h = dev(size.height).max(1);
+    let mut out: Vec<Stroke> = Vec::new();
+
+    for (pane, r) in regions {
+        let active_here = focused == Some(*pane);
+        let right = neighbour(regions, *pane, *r, Side::Right);
+        let bottom = neighbour(regions, *pane, *r, Side::Bottom);
+        let left = neighbour(regions, *pane, *r, Side::Left);
+        let top = neighbour(regions, *pane, *r, Side::Top);
+
+        let x0 = dev(r.x).clamp(0, dev_w - 1);
+        let x1 = dev(r.x + r.width).clamp(0, dev_w);
+        let y0 = dev(r.y).clamp(0, dev_h - 1);
+        let y1 = dev(r.y + r.height).clamp(0, dev_h);
+
+        // Left and top: this cell's own stroke, over the shared boundary. The
+        // neighbour on that side shares it, so either pane being focused lights
+        // it — the same colour two adjacent strokes would have shown, drawn once.
+        let active = active_here || left.is_some_and(|p| focused == Some(p));
+        let w = stroke_width(active, scale);
+        out.push(Stroke {
+            vertical: true,
+            at: x0.clamp(0, dev_w - w),
+            from: y0,
+            to: y1,
+            width: w,
+            active,
+        });
+        let active = active_here || top.is_some_and(|p| focused == Some(p));
+        let w = stroke_width(active, scale);
+        out.push(Stroke {
+            vertical: false,
+            at: y0.clamp(0, dev_h - w),
+            from: x0,
+            to: x1,
+            width: w,
+            active,
+        });
+
+        // Right and bottom: only where nothing shares them, and inside the
+        // canvas so the outermost line is not clipped away.
+        if right.is_none() {
+            let active = active_here;
+            let w = stroke_width(active, scale);
+            out.push(Stroke {
+                vertical: true,
+                at: (x1 - w).clamp(0, dev_w - w),
+                from: y0,
+                to: y1,
+                width: w,
+                active,
+            });
+        }
+        if bottom.is_none() {
+            let active = active_here;
+            let w = stroke_width(active, scale);
+            out.push(Stroke {
+                vertical: false,
+                at: (y1 - w).clamp(0, dev_h - w),
+                from: x0,
+                to: x1,
+                width: w,
+                active,
+            });
+        }
+    }
+
+    // Two cells that round onto the same boundary emit the same pixels; keep
+    // one stroke, focused if either owner was.
+    let mut merged: Vec<Stroke> = Vec::with_capacity(out.len());
+    for s in out {
+        match merged.iter_mut().find(|m| m.same_geometry(&s)) {
+            Some(m) => m.active |= s.active,
+            None => merged.push(s),
+        }
+    }
+    merged
+}
+
+/// Paints every frame stroke into `frame`, in canvas-local coordinates.
+///
+/// Generic over the renderer so a headless test can rasterise the same strokes
+/// through `iced_tiny_skia` and assert the pixels the seam actually gets.
+pub(crate) fn paint_frames<R>(
+    frame: &mut Frame<R>,
+    regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
+    focused: Option<pane_grid::Pane>,
+    theme: &GhostTheme,
+    scale: f32,
+    size: Size,
+) where
+    R: iced::advanced::graphics::geometry::Renderer,
+{
+    let inv = 1.0 / scale;
+    for stroke in frame_strokes(regions, focused, scale, size) {
+        let color = if stroke.active {
+            theme.frame_active
+        } else {
+            theme.frame
+        };
+        let (x, y, w, h) = if stroke.vertical {
+            (
+                stroke.at as f32 * inv,
+                stroke.from as f32 * inv,
+                stroke.width as f32 * inv,
+                (stroke.to - stroke.from) as f32 * inv,
+            )
+        } else {
+            (
+                stroke.from as f32 * inv,
+                stroke.at as f32 * inv,
+                (stroke.to - stroke.from) as f32 * inv,
+                stroke.width as f32 * inv,
+            )
+        };
+        if w > 0.0 && h > 0.0 {
+            frame.fill_rectangle(Point::new(x, y), Size::new(w, h), pane_canvas::rgb(color));
+        }
+    }
+}
+
+/// The frame layer: one canvas over the whole grid, painting the strokes after
+/// every cell has drawn its background.
+struct FrameOverlay<'a> {
+    grid: &'a pane_grid::State<GridPane>,
+    /// The tab's focused pane, whose edges take the active frame colour.
+    focused: Option<PaneId>,
+    theme: GhostTheme,
+    scale: f32,
+}
+
+impl canvas::Program<Message> for FrameOverlay<'_> {
+    type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        _event: &Event,
+        _bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Option<Action<Message>> {
+        // The frames are paint only: a click belongs to the grid below.
+        None
+    }
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let regions = self
+            .grid
+            .layout()
+            .pane_regions(SPACING, MIN_SIZE, bounds.size());
+        let focused = regions.iter().find_map(|(pane, _)| {
+            let id = self.grid.get(*pane)?.active_id()?;
+            (Some(id) == self.focused).then_some(*pane)
+        });
+        paint_frames(
+            &mut frame,
+            &regions,
+            focused,
+            &self.theme,
+            self.scale,
+            bounds.size(),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+/// The rect a pane paints into: the canvas' bounds snapped inward to whole
+/// device pixels.
+///
+/// iced hands the canvas fractional bounds, and at a fractional scale one
+/// logical pixel is not a whole number of device pixels. The fill starts on the
+/// first device pixel boundary at or inside the origin and stops on the last
+/// one at or inside the far edge, so it covers only pixels the canvas owns — a
+/// neighbour's stroke can never be half-covered by it, and its own edges are
+/// crisp instead of smeared across two columns.
+fn snap_to_device(bounds: Rectangle, scale: f32) -> Rectangle {
+    let inv = 1.0 / scale;
+    let x0 = ((bounds.x * scale).ceil() * inv) - bounds.x;
+    let y0 = ((bounds.y * scale).ceil() * inv) - bounds.y;
+    let x1 = ((bounds.x + bounds.width) * scale).floor() * inv - bounds.x;
+    let y1 = ((bounds.y + bounds.height) * scale).floor() * inv - bounds.y;
     Rectangle {
-        x: fx,
-        y: fy,
-        width: bounds.width - fx,
-        height: bounds.height - fy,
+        x: x0,
+        y: y0,
+        width: (x1 - x0).max(0.0),
+        height: (y1 - y0).max(0.0),
     }
 }
 
@@ -183,17 +463,37 @@ pub fn dir_of(axis: Axis) -> SplitDir {
 }
 
 /// The pane-grid band of the window: the grid, filling whatever the chrome bands
-/// do not take. It is laid out in a column with the bars (see `main.rs`), so
-/// nothing here reserves space for them and nothing here draws chrome.
+/// do not take, with the pane frames painted over it in one pass.
+///
+/// The frames are a separate canvas above the grid, not part of each cell: a
+/// cell can only paint inside itself, and a stroke that belongs to the edge two
+/// cells share has to be drawn once, after every cell has painted its own
+/// background — otherwise the neighbour's opaque quad lands on the device pixel
+/// the stroke holds, and at a fractional scale the seam loses both strokes.
 pub fn view<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> Element<'a, Message> {
-    container(grid(state, mouse_tracking))
-        .style(move |_theme| container::Style {
-            background: Some(pane_canvas::rgb(state.theme.bg).into()),
-            ..container::Style::default()
-        })
-        .width(Fill)
-        .height(Fill)
-        .into()
+    let tab = state.current();
+    let focused = tab.entry(tab.active).map(|entry| entry.id());
+    let frames = Canvas::new(FrameOverlay {
+        grid: &tab.grid,
+        focused,
+        theme: state.theme,
+        scale: state.scale,
+    })
+    .width(Fill)
+    .height(Fill);
+
+    container(
+        Stack::with_children(vec![grid(state, mouse_tracking).into(), frames.into()])
+            .width(Fill)
+            .height(Fill),
+    )
+    .style(move |_theme| container::Style {
+        background: Some(pane_canvas::rgb(state.theme.bg).into()),
+        ..container::Style::default()
+    })
+    .width(Fill)
+    .height(Fill)
+    .into()
 }
 
 /// Builds the pane grid from the tab's own state: one pane per cell, each the
@@ -207,6 +507,7 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
     let theme = state.theme;
     let (cell, font_px, padding) = (state.cell, state.config.font_size, state.config.padding);
     let font = ui_fonts::primary();
+    let scale = state.scale;
     let replace_title = state.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off;
 
     PaneGrid::new(&tab.grid, move |_cell, payload: &GridPane, _maximized| {
@@ -214,7 +515,6 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
         let entry = index.and_then(|index| tab.entry(index));
         let focused = index == Some(active);
         let metrics = cell_metrics(frames, focused);
-        let frame_w = metrics.frame;
         let frame_color = if focused {
             theme.frame_active
         } else {
@@ -230,6 +530,7 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
                     cell,
                     font_px,
                     padding,
+                    scale,
                     tracking: index.is_some_and(|index| mouse_tracking.contains(&index)),
                     theme,
                 })
@@ -261,11 +562,6 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
         }
         content.style(move |_theme| container::Style {
             background: Some(pane_canvas::rgb(theme.bg).into()),
-            border: Border {
-                color: pane_canvas::rgb(frame_color),
-                width: frame_w,
-                radius: 0.0.into(),
-            },
             ..container::Style::default()
         })
     })
@@ -397,6 +693,9 @@ pub struct PaneCanvas {
     pub cell: CellDims,
     pub font_px: f32,
     pub padding: f32,
+    /// The window's device-pixel ratio, for snapping the pane's fill to whole
+    /// device pixels.
+    pub scale: f32,
     /// The pane's application currently tracks the mouse; cursor motion is
     /// delivered to it continuously and only to it.
     pub tracking: bool,
@@ -518,7 +817,7 @@ impl canvas::Program<Message> for PaneCanvas {
             bounds_to_cols_rows(bounds.width, bounds.height, self.cell, self.padding);
         guard.resize(cols, rows, self.cell);
 
-        let pane_rect = paint_rect(bounds);
+        let pane_rect = snap_to_device(bounds, self.scale);
 
         pane_canvas::paint_pane(
             &mut frame,
@@ -698,15 +997,6 @@ mod tests {
     const W: f32 = 1200.0;
     /// See [`W`].
     const H: f32 = 800.0;
-
-    /// A side of a cell.
-    #[derive(Clone, Copy, Debug)]
-    enum Side {
-        Left,
-        Right,
-        Top,
-        Bottom,
-    }
 
     /// The cell rects iced lays out for `grid` — the same call `PaneGrid::layout`
     /// makes, so the numbers are the engine's, not this test's.
@@ -1010,17 +1300,15 @@ mod tests {
         }
     }
 
-    /// The painted rect never grows past its canvas, on any layout phase.
+    /// A cell's fill is snapped inward to whole device pixels, at any layout
+    /// phase and any scale.
     ///
-    /// [`paint_rect`] answers in the canvas' own coordinates, so its result is
-    /// put back into window coordinates here before it is compared with the
-    /// bounds — the space the canvas' edge and the pane's frame stroke live in.
-    /// Snapping the origin to the nearest pixel can move it up to half a pixel
-    /// *before* the bounds' origin; what must never happen is the far edge
-    /// passing the canvas' far edge, which is what used to let the fill reach
-    /// the stroke's side of the canvas.
+    /// The result is canvas-local, so it is put back into window coordinates
+    /// before it is compared with the bounds: the snapped rect must never leave
+    /// the canvas (that is what used to let a fill cover a stroke), and its
+    /// edges must sit on device-pixel boundaries at the window's ratio.
     #[test]
-    fn paint_rect_stays_inside_the_canvas() {
+    fn snapped_fill_stays_inside_the_canvas_and_on_device_pixels() {
         let cases: [(&str, Rectangle); 4] = [
             (
                 "integer",
@@ -1060,47 +1348,54 @@ mod tests {
             ),
         ];
 
-        for (name, b) in cases {
-            let local = paint_rect(b);
-            let rect = Rectangle {
-                x: b.x + local.x,
-                y: b.y + local.y,
-                width: local.width,
-                height: local.height,
-            };
-            assert_eq!(
-                rect.x.fract(),
-                0.0,
-                "{name}: x is not on a pixel: {}",
-                rect.x
-            );
-            assert_eq!(
-                rect.y.fract(),
-                0.0,
-                "{name}: y is not on a pixel: {}",
-                rect.y
-            );
-            assert!(
-                (rect.x - b.x).abs() <= 0.5 && (rect.y - b.y).abs() <= 0.5,
-                "{name}: the origin moved more than half a pixel: {rect:?} vs {b:?}",
-            );
-            assert!(
-                rect.x + rect.width <= b.x + b.width + 1e-3,
-                "{name}: the rect ends at {} past the canvas edge {}: {rect:?}",
-                rect.x + rect.width,
-                b.x + b.width,
-            );
-            assert!(
-                rect.y + rect.height <= b.y + b.height + 1e-3,
-                "{name}: the rect ends at {} past the canvas edge {}: {rect:?}",
-                rect.y + rect.height,
-                b.y + b.height,
-            );
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (name, b) in cases {
+                let local = snap_to_device(b, scale);
+                let rect = Rectangle {
+                    x: b.x + local.x,
+                    y: b.y + local.y,
+                    width: local.width,
+                    height: local.height,
+                };
+                let dev = |v: f32| v * scale;
+                assert_eq!(
+                    dev(rect.x).fract(),
+                    0.0,
+                    "{name} at {scale}x: x is not on a device pixel: {}",
+                    rect.x
+                );
+                assert_eq!(
+                    dev(rect.y).fract(),
+                    0.0,
+                    "{name} at {scale}x: y is not on a device pixel: {}",
+                    rect.y
+                );
+                assert!(
+                    rect.x >= b.x - 1e-3,
+                    "{name} at {scale}x: the fill starts before its canvas: {rect:?} vs {b:?}"
+                );
+                assert!(
+                    rect.y >= b.y - 1e-3,
+                    "{name} at {scale}x: the fill starts above its canvas: {rect:?} vs {b:?}"
+                );
+                assert!(
+                    rect.x + rect.width <= b.x + b.width + 1e-3,
+                    "{name} at {scale}x: the fill ends at {} past the canvas edge {}: {rect:?}",
+                    rect.x + rect.width,
+                    b.x + b.width,
+                );
+                assert!(
+                    rect.y + rect.height <= b.y + b.height + 1e-3,
+                    "{name} at {scale}x: the fill ends at {} past the canvas edge {}: {rect:?}",
+                    rect.y + rect.height,
+                    b.y + b.height,
+                );
+            }
         }
 
-        // Whole-pixel bounds map to themselves.
+        // At an integer scale, whole-pixel bounds map to themselves.
         let b = cases[0].1;
-        let local = paint_rect(b);
+        let local = snap_to_device(b, 1.0);
         let rect = Rectangle {
             x: b.x + local.x,
             y: b.y + local.y,
@@ -1108,5 +1403,229 @@ mod tests {
             height: local.height,
         };
         assert_eq!(rect, b, "integer bounds must map to themselves");
+    }
+
+    /// A 2×1 grid's shared edge is owned by exactly one cell and is one device
+    /// pixel wide, however the cells land on the pixel grid.
+    ///
+    /// The cells are laid out by the engine; the seam boundary is taken from
+    /// the engine's two rects. What must hold is that exactly one vertical
+    /// stroke covers the boundary column, that it spans the cells' full height,
+    /// and that only the one cell inside it emits the edge.
+    #[test]
+    fn a_shared_edge_has_exactly_one_owner_and_one_stroke() {
+        let (mut grid, root) = pane_grid::State::new(GridPane::single(PaneId(1)));
+        let (right, _split) = grid
+            .split(
+                axis(SplitDir::Horizontal),
+                root,
+                GridPane::single(PaneId(2)),
+            )
+            .expect("split succeeds");
+        let cells = regions(&grid);
+        let (a, b) = (cells[&root], cells[&right]);
+        let boundary = b.x;
+        assert!(
+            (boundary - (a.x + a.width)).abs() <= 0.01,
+            "the cells must touch: {a:?} | {b:?}"
+        );
+
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let strokes = frame_strokes(&cells, None, scale, iced::Size::new(W, H));
+            let dev = |v: f32| (v * scale).round() as i32;
+            let seam = dev(boundary);
+
+            let at_seam: Vec<&Stroke> = strokes
+                .iter()
+                .filter(|s| s.vertical && s.at <= seam && seam < s.at + s.width)
+                .collect();
+            assert_eq!(
+                at_seam.len(),
+                1,
+                "at {scale}x the seam column {seam} is covered by {} strokes: {at_seam:?}",
+                at_seam.len()
+            );
+            let stroke = at_seam[0];
+            assert_eq!(
+                stroke.width,
+                stroke_width(false, scale),
+                "at {scale}x the seam stroke is {} device px, want {}",
+                stroke.width,
+                stroke_width(false, scale)
+            );
+            assert!(
+                stroke.from <= dev(a.y) && stroke.to >= dev(a.y + a.height),
+                "at {scale}x the seam stroke does not span the cells: {stroke:?}"
+            );
+
+            // No other stroke may touch the same column, which is what would
+            // make the seam two pixels wide.
+            let neighbours = strokes
+                .iter()
+                .filter(|s| s.vertical && s.at == seam && !std::ptr::eq(*s, stroke))
+                .count();
+            assert_eq!(neighbours, 0, "at {scale}x the seam is drawn twice");
+        }
+    }
+
+    /// The focused pane's edge lights up whatever side of it the focus is on.
+    #[test]
+    fn a_focused_neighbour_lights_the_shared_edge() {
+        let (mut grid, root) = pane_grid::State::new(GridPane::single(PaneId(1)));
+        let (right, _split) = grid
+            .split(
+                axis(SplitDir::Horizontal),
+                root,
+                GridPane::single(PaneId(2)),
+            )
+            .expect("split succeeds");
+        let cells = regions(&grid);
+        let seam = (cells[&right].x * 1.25).round() as i32;
+
+        for focused in [Some(root), Some(right), None] {
+            let strokes = frame_strokes(&cells, focused, 1.25, iced::Size::new(W, H));
+            let at_seam: Vec<&Stroke> = strokes
+                .iter()
+                .filter(|s| s.vertical && s.at <= seam && seam < s.at + s.width)
+                .collect();
+            assert_eq!(at_seam.len(), 1, "one owner for the seam");
+            assert_eq!(
+                at_seam[0].active,
+                focused.is_some(),
+                "the seam follows either side's focus: focused={focused:?}"
+            );
+        }
+    }
+
+    /// The proof the owner asked for: a 2×1 grid rasterised headlessly at the
+    /// laptop's 1.25 ratio.
+    ///
+    /// What he sees is that a vertical seam loses both strokes — the
+    /// neighbour's opaque fill lands on the device pixel the stroke holds. Here
+    /// every cell paints its background first and the strokes go over the top in
+    /// one pass, so at 1.25x the seam column must be frame colour from the top
+    /// of the grid to the bottom, the pixels either side of it must be pane
+    /// background rather than frame, and no pixel may be left in the window
+    /// background colour.
+    #[test]
+    fn a_two_by_one_grid_renders_one_device_pixel_of_frame_on_the_seam() {
+        use iced::advanced::graphics::geometry::Renderer as _;
+
+        let (mut grid, root) = pane_grid::State::new(GridPane::single(PaneId(1)));
+        let (right, _split) = grid
+            .split(
+                axis(SplitDir::Horizontal),
+                root,
+                GridPane::single(PaneId(2)),
+            )
+            .expect("split succeeds");
+
+        // 1201 logical px is 1501.25 device px at 1.25x, so the seam does not
+        // land on a device pixel: exactly the case that used to lose it.
+        let size = iced::Size::new(1201.0, 400.0);
+        let scale = 1.25f32;
+        let pw = (size.width * scale).round() as u32;
+        let ph = (size.height * scale).round() as u32;
+        let regions = grid.layout().pane_regions(SPACING, MIN_SIZE, size);
+        let theme = ghostwave::theme::by_name("tokyonight");
+
+        // A colour no theme uses: any pixel left in it is a hole in the paint.
+        let window = iced::Color::from_rgb(1.0, 0.0, 1.0);
+
+        let mut renderer = iced_tiny_skia::Renderer::new(ui_fonts::primary(), iced::Pixels(12.0));
+        let mut frame =
+            iced::widget::canvas::Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
+        frame.fill_rectangle(Point::ORIGIN, size, window);
+        for r in regions.values() {
+            let snapped = snap_to_device(*r, scale);
+            frame.fill_rectangle(
+                Point::new(r.x + snapped.x, r.y + snapped.y),
+                Size::new(snapped.width, snapped.height),
+                pane_canvas::rgb(theme.bg),
+            );
+        }
+        paint_frames(&mut frame, &regions, None, &theme, scale, size);
+        renderer.draw_geometry(frame.into_geometry());
+
+        let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
+        {
+            let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
+            let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(
+                iced::Size::new(pw, ph),
+                scale,
+            );
+            renderer.draw(
+                pixmap.as_mut(),
+                &mut mask,
+                &viewport,
+                &[Rectangle::with_size(size)],
+                window,
+            );
+        }
+
+        let data = pixmap.data();
+        let at = |x: u32, y: u32| {
+            let i = ((y * pw + x) * 4) as usize;
+            (data[i], data[i + 1], data[i + 2], data[i + 3])
+        };
+        let to_rgb = |c: iced::Color| {
+            (
+                (c.r * 255.0).round() as u8,
+                (c.g * 255.0).round() as u8,
+                (c.b * 255.0).round() as u8,
+            )
+        };
+        let near = |px: (u8, u8, u8, u8), want: (u8, u8, u8)| {
+            px.0.abs_diff(want.0) <= 2 && px.1.abs_diff(want.1) <= 2 && px.2.abs_diff(want.2) <= 2
+        };
+        let frame_rgb = to_rgb(pane_canvas::rgb(theme.frame));
+        let bg_rgb = to_rgb(pane_canvas::rgb(theme.bg));
+        let window_rgb = to_rgb(window);
+
+        // The seam column, from the engine's own cell rects.
+        let boundary = regions[&right].x;
+        let seam = (boundary * scale).round() as u32;
+        let stroke_h = stroke_width(false, scale) as u32;
+
+        // (a) The whole seam column is frame colour, top to bottom.
+        for y in 0..ph {
+            assert!(
+                near(at(seam, y), frame_rgb),
+                "at {scale}x the seam column {seam} is not frame colour at row {y}: {:?}",
+                at(seam, y)
+            );
+        }
+
+        // (c) Exactly one device pixel: the columns either side of the seam are
+        // pane background, not frame — away from the top and bottom strokes.
+        for y in stroke_h..ph - stroke_h {
+            for x in [seam - 1, seam + 1] {
+                let px = at(x, y);
+                assert!(
+                    !near(px, frame_rgb),
+                    "at {scale}x the stroke is wider than one device pixel: \
+                     column {x} (row {y}) is frame colour {px:?}"
+                );
+                assert!(
+                    near(px, bg_rgb),
+                    "at {scale}x column {x} (row {y}) is {px:?}, want pane background"
+                );
+            }
+        }
+
+        // (b) Nothing is left in the window background colour: the fills and the
+        // strokes cover the grid completely.
+        let mut holes = 0usize;
+        for y in 0..ph {
+            for x in 0..pw {
+                if at(x, y) == (window_rgb.0, window_rgb.1, window_rgb.2, 255) {
+                    holes += 1;
+                }
+            }
+        }
+        assert_eq!(
+            holes, 0,
+            "at {scale}x {holes} pixels are still the window background"
+        );
     }
 }
