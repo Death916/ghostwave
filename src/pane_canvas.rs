@@ -196,8 +196,7 @@ fn paint_placement_layer<R>(
     boxes: &[PlacementBox],
     body: PaneBody,
     layer: graphics::Layer,
-)
-where
+) where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     let clip = body.clip();
@@ -2087,6 +2086,112 @@ mod tests {
         }
     }
 
+    /// `pane` filled to the bottom, so the next line printed scrolls the whole
+    /// pane up one row.
+    fn ten_rows(pane: &mut Pane) {
+        for line in 0..10 {
+            pane.ingest(format!("row {line} of a ten-line pane\r\n").as_bytes());
+        }
+    }
+
+    /// One more line into [`ten_rows`]: the cursor is on the last row, so every
+    /// row moves up and the top row is pruned.
+    fn one_more_line(pane: &mut Pane) {
+        pane.ingest(b"another line\r\n");
+    }
+
+    /// Rows 1-8 as a scroll region with a footer in rows 9-10 that never moves,
+    /// and the cursor parked on the region's bottom margin.
+    fn region_with_a_footer(pane: &mut Pane) {
+        pane.ingest(b"\x1b[9;1Hfooter nine\x1b[10;1Hfooter ten");
+        pane.ingest(b"\x1b[1;8r\x1b[8;1H");
+        for line in 0..4 {
+            pane.ingest(format!("region row {line}\r\n").as_bytes());
+        }
+    }
+
+    /// One more line into [`region_with_a_footer`]: rows 1-8 scroll, rows 9-10
+    /// do not move.
+    fn region_scrolls(pane: &mut Pane) {
+        pane.ingest(b"region scrolls\r\n");
+    }
+
+    /// One scroll frame painted from identical pane state with the row cache on
+    /// and off. Both panes take a warm-up frame first, the way a running app
+    /// fills its cache. Returns the two rasters and their stats.
+    fn scroll_frame(
+        scale: f32,
+        setup: fn(&mut Pane),
+        scroll: fn(&mut Pane),
+    ) -> (Raster, Raster, PaintStats, PaintStats) {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(400.0, 200.0);
+        let mut cached = headless_pane(40, 10, cell);
+        let mut fresh = headless_pane(40, 10, cell);
+        setup(&mut cached);
+        setup(&mut fresh);
+        let _ = rasterise_arm(&mut cached, size, cell, scale, true, true);
+        let _ = rasterise_arm(&mut fresh, size, cell, scale, true, false);
+        scroll(&mut cached);
+        scroll(&mut fresh);
+        let (a, cached_stats) = rasterise_arm(&mut cached, size, cell, scale, true, true);
+        let (b, fresh_stats) = rasterise_arm(&mut fresh, size, cell, scale, true, false);
+        (a, b, cached_stats, fresh_stats)
+    }
+
+    /// Asserts the two arms of a [`scroll_frame`] agree, naming the difference.
+    fn assert_same_pixels(scale: f32, case: &str, a: &Raster, b: &Raster) {
+        assert!(
+            a.data == b.data,
+            "{case} at {scale}x: a reused row paints different pixels than a decoded one \
+             ({} of {} bytes differ)",
+            a.data.iter().zip(&b.data).filter(|(x, y)| x != y).count(),
+            a.data.len()
+        );
+    }
+
+    /// One scroll frame of a pane filled to the bottom paints the same pixels
+    /// with the row cache on as off. A scroll re-decodes every row (no reuse),
+    /// so this is the guard against a moved row ever being reported clean.
+    #[test]
+    fn a_full_pane_scroll_paints_the_same_pixels() {
+        for scale in [1.0f32, 1.25] {
+            let (a, b, cached_stats, fresh_stats) = scroll_frame(scale, ten_rows, one_more_line);
+            println!("full-pane scroll at {scale}x: {cached_stats:?}");
+            assert_same_pixels(scale, "full-pane scroll", &a, &b);
+            assert_eq!(cached_stats.fill_text, fresh_stats.fill_text);
+            assert_eq!(
+                (cached_stats.rows_decoded, cached_stats.rows_reused),
+                (10, 0),
+                "at {scale}x a scroll frame no longer re-decodes every row — re-check that \
+                 the pixels above still match, then relax this assert: {cached_stats:?}"
+            );
+        }
+    }
+
+    /// Same, for a DECSTBM scroll region with a footer that does not move — the
+    /// shape a full-screen TUI produces. Nothing is reused here either today;
+    /// it is the guard for an engine that starts reporting untouched rows clean.
+    #[test]
+    fn a_scroll_region_paints_the_same_pixels() {
+        for scale in [1.0f32, 1.25] {
+            let (a, b, cached_stats, fresh_stats) =
+                scroll_frame(scale, region_with_a_footer, region_scrolls);
+            println!("region scroll at {scale}x: {cached_stats:?}");
+            assert_eq!(
+                cached_stats.rows_decoded + cached_stats.rows_reused,
+                10,
+                "at {scale}x the frame did not paint every row: {cached_stats:?}"
+            );
+            assert_same_pixels(scale, "region scroll", &a, &b);
+            assert_eq!(cached_stats.fill_text, fresh_stats.fill_text);
+        }
+    }
+
     /// Placement geometry is not rebuilt for a frame in which only text moved.
     #[test]
     fn a_pane_with_an_image_reuses_its_placement_geometry() {
@@ -2223,9 +2328,9 @@ mod tests {
         }
     }
 
-    /// The repaint-heavy case the audit names — a pane holding an image under
-    /// text — measured for both painters. Run with `--nocapture` for the numbers
-    /// the PR quotes.
+    /// The repaint-heavy case the audit names — an image under text — for both
+    /// painters; `--nocapture` prints the numbers the PR quotes. Its `scroll`
+    /// arm writes from row 1, so it never scrolls: the pixel tests above do.
     #[test]
     fn repaint_work_with_an_image_and_scrolling_text() {
         const FRAMES: usize = 20;
