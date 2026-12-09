@@ -1647,7 +1647,7 @@ mod pixel_probe {
     use crate::pane::{Pane, PaneId, RenderScratch, SharedPane};
     use ghostwave::term::TermPane;
     use iced::advanced::widget::Tree;
-    use iced::advanced::{Layout, renderer};
+    use iced::advanced::{renderer, Layout};
     use iced::widget::Canvas;
     use std::sync::{Arc, Mutex};
 
@@ -1739,7 +1739,9 @@ mod pixel_probe {
             iced_tiny_skia::Renderer::new(ui_fonts::primary(), iced::Pixels(font_px));
         let mut tree = Tree::new(&*element);
         let limits = iced::advanced::layout::Limits::new(Size::ZERO, size);
-        let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
         element.as_widget().draw(
             &tree,
             &mut renderer,
@@ -1878,7 +1880,10 @@ mod pixel_probe {
             let pixmap = render(&mut element, size, scale);
             let bg = rgb8(pane_canvas::rgb(theme().bg));
             let filled = filled_fraction(&pixmap, bg, cell_rect(0, 2, scale));
-            eprintln!("scale {scale}: cursor cell filled {filled:.2}, {:?}", census(&pixmap));
+            eprintln!(
+                "scale {scale}: cursor cell filled {filled:.2}, {:?}",
+                census(&pixmap)
+            );
             assert!(
                 filled > 0.5,
                 "at {scale}x the cursor cell is only {filled:.2} painted: the cursor is a \
@@ -2003,11 +2008,7 @@ mod pixel_probe {
         for scale in [1.0f32, 1.25, 1.5] {
             let pane = probe_pane(20, 4);
             pane.lock().unwrap().term.term.vt_write(
-                format!(
-                    "\x1b[48;2;{};{};{}m     \x1b[0m",
-                    want.0, want.1, want.2
-                )
-                .as_bytes(),
+                format!("\x1b[48;2;{};{};{}m     \x1b[0m", want.0, want.1, want.2).as_bytes(),
             );
             let size = Size::new(160.0, 80.0);
             let mut element = probe_element(&pane, 14.0, scale);
@@ -2032,10 +2033,11 @@ mod pixel_probe {
             let (ox, oy) = (dev(CELL_PAD + PAD), dev(CELL_PAD + PAD));
             let (x0, x1) = (ox - 2.0, ox + 5.0 * dev(cell().w) + 2.0);
             let (y0, y1) = (oy - 2.0, oy + dev(cell().h) + 2.0);
-            let (min_x, max_x, min_y, max_y) = hits.iter().fold(
-                (u32::MAX, 0u32, u32::MAX, 0u32),
-                |(a, b, c, d), (x, y)| (a.min(*x), b.max(*x), c.min(*y), d.max(*y)),
-            );
+            let (min_x, max_x, min_y, max_y) = hits
+                .iter()
+                .fold((u32::MAX, 0u32, u32::MAX, 0u32), |(a, b, c, d), (x, y)| {
+                    (a.min(*x), b.max(*x), c.min(*y), d.max(*y))
+                });
             assert!(
                 min_x as f32 >= x0
                     && max_x as f32 <= x1
@@ -2048,4 +2050,3 @@ mod pixel_probe {
         }
     }
 }
-
