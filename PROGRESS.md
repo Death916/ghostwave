@@ -166,9 +166,16 @@ knobs + runtime theme switch), M6 (selection/copy, search, palette, preview/visu
 kitty graphics last), M7 (side-by-side parity + idle-perf numbers before any
 default-binary flip). Rationale and the module map: `ghost-iced/PORT-PLAN.md` §13 and §15.
 
-**Convention, applies to the whole port**: Rust sources carry only rustdoc (`//!`, `///`)
-written for a caller; everything that explains a decision, cites another file, records
-history or addresses a future maintainer goes in these markdown files instead.
+**Convention, applies to the whole tree — stated on content, not marker** (the old wording
+was satisfied by putting an essay inside `///`, so it now says what a doc comment may carry):
+a doc comment states what a caller can rely on — the contract, units, invariants,
+`None`/`Err` semantics, panic and safety preconditions, and non-obvious protocol notes.
+It does not carry: why a decision was made, what a test proves, what the code used to do,
+a reference to a card/screenshot/person, or a line-by-line narration of the code below.
+Cap a block at 3 lines unless it is a real public contract, and keep `//` prose out of
+function bodies. Decisions, proofs, history and the rest go in these markdown files — the
+milestone entry for the work, tracked in git, not a scratch doc. Measure with
+`python3 ~/.hermes/scripts/comment_audit.py . origin/master...HEAD`.
 
 The user's read on the two builds: iced's text looks sharper and is preferred, and the port
 stays reversible — a wipe and continue with macroquad remains a live option until iced
@@ -1768,3 +1775,105 @@ Program Status Protocol, consumer side") records **240 tests green** through the
 re-run** for this entry, and on master there is no such module to leave alone. No `src/` change:
 this section is the whole diff.
 
+## 2026-12-09 — comment hygiene: reasoning out of the source, the rule restated on content
+
+Card `t_cd134019`, cut from `c3c137a` (PR #44 in master). The owner's complaint was too many
+code comments explaining reasoning; the old convention was satisfied by marker and violated
+by content, so the restated rule is at `PROGRESS.md:169` and this section is where the
+argument that came out of the trimmed comments now lives. The trim is comment-only — no code
+line changed — and covers the blocks the render-gaps merge (PR #34, `3d036a7`) added plus the
+ten longest blocks repo-wide.
+
+**Render-gaps reasoning (the part a caller never needs):**
+
+- **Frames are a separate canvas over the grid, not part of each cell.** A cell can only
+  paint inside itself, and the stroke on an edge two cells share has to be drawn once, after
+  every cell has painted its background; otherwise the neighbour's opaque quad lands on the
+  device pixel the stroke holds and at a fractional scale the seam loses both strokes. Stroke
+  width is in *device* pixels because at 1.25 a one-logical-pixel stroke is 1.25 device pixels
+  and lands half-lit across two columns — the washed-out seam the owner reported. A cell owns
+  its left and top edges, and its right/bottom only where it has no neighbour, so each shared
+  edge is emitted once and coloured by both sides' focus state.
+- **Cell fills are snapped inward** because iced hands the canvas fractional bounds: the fill
+  starts on the first device-pixel boundary at or inside the origin and stops on the last one
+  at or inside the far edge, so it never half-covers a neighbour's stroke. Before the snap a
+  fill could leave the canvas and cover a stroke; the snap test pins that regression.
+- **Backgrounds cover the full row pitch.** The pitch includes `row_gap` and a block glyph's
+  ink does not, so filling each cell exactly left a stripe of pane background under every line
+  of text — the owner's "lined paper". The proof rasters a row fill through `iced_tiny_skia`
+  and counts it.
+- **The face is chosen per run.** `Frame::fill_text` takes one family per run, so a registered
+  fallback is consulted only when the painter picks the face for that run (the primary if it
+  has the codepoint, else the first fallback that does). Without it a nerd/PUA glyph the
+  primary lacks is tofu however many fallbacks are registered.
+- **The 2×1 seam test is the proof the owner asked for.** A cell whose ink is not on the device
+  grid is drawn alone (see `near_subpixel_edge`); the test rasterises the grid at 1.25 and
+  asserts the seam column is frame colour top to bottom, the pixels either side are pane
+  background, and nothing is left in the window background colour.
+- **Font fallback scoring**: colour bitmap fonts (CBDT/CBLC) score -1000 because the renderer
+  cannot rasterise them; an unrecognised outline face scores `UNKNOWN_FACE_SCORE` rather than
+  zero because it may be the only face that has the codepoint (an icon font whose family
+  nobody taught the table), and dropping it guarantees tofu. The primary `Font` and its leaked
+  family name are built once because a canvas calls `primary()` once per pane per frame, and
+  pointer equality is the observable that says so.
+- **The device-pixel ratio** starts at 1.0 and is replaced when the front-end learns the real
+  factor; nothing is relaid out, because the layout is in logical pixels and only stroke
+  snapping changes.
+
+**Reasoning out of the ten longest blocks (older modules):**
+
+- `font_query.rs`: xterm's OSC 50 — a program asks `ESC ] 50 ; ?` and expects the family back.
+  The pinned VT engine parses no OSC 50, so this scanner cannot collide with it. A query split
+  across pty chunks must still get exactly one reply (scanner state survives `feed`); a body
+  longer than `MAX_BODY` abandons the sequence so an OSC 8 link or a clipboard payload is
+  never buffered; the answer is sanitised (control characters dropped, capped at `MAX_FAMILY`)
+  because the family is Fontconfig metadata being written into the child pty. A family
+  containing `;` would make the reply ambiguous for a strict parser — a known limit.
+- `remote.rs`: port of the reference's `remote_attach_cmd` / `ensure_remote_binary` /
+  `connect_remote_pane` / `kill_remote_pane` / `live_remote_specs`. Invariants from the
+  reference: every remote command is wrapped in `sh -c '…'` so a fish login shell still parses
+  it; a remote pane is never auto-connected on restore; a durable pane's session is named
+  after its host. Attach statuses: 1 is "no session" *and* "busy elsewhere" — both are
+  followed by `new`, whose own probe refuses a session merely in use, so busy needs no branch;
+  3 is a wedged daemon; 4 "ended" and 5 "killed" are a clean exit to the pane, and the
+  reconnect pass only retries non-zero, so a killed session is not recreated. `exec` is
+  deliberately absent from the second attach, or a session that ends just after creation still
+  reports 4 and the pane loops. Kill runs on its own ssh connection so it works when the pane
+  or daemon is dead; a daemon whose pidfile is gone is caught by the anchored `pkill`; status
+  6 (`KILL_SUPERSEDED`) is skipped because `daemonize` is fork+setsid+fork with no exec, so
+  the successor still matches the pattern and sweeping it would SIGKILL the session the user
+  just started.
+- `session.rs` / `ui_session.rs`: sessions are not parked — a switch saves the outgoing session
+  and drops its panes (closing their ptys) instead of keeping them alive; a pane saved with a
+  durable remote binding is restored DISCONNECTED (history replays, no ssh until Enter); the
+  two-second autosave is a background subscription (`crate::autosave`). Logs are raw pty bytes
+  replayed with `vt_write` for exact restoration; the log cap truncates at the front, so a
+  restored terminal may start mid-state (checkpointing the screen would need `Format::Full`,
+  which libghostty-vt 0.2.1 does not expose); logs for panes that no longer exist in any
+  session are pruned at save.
+- `panes_grid.rs`: the tab's own `pane_grid::State` is the layout authority, so the module
+  reads it rather than reconstructing it; iced owns split/pane drags and focus placement.
+  Neighbouring cells touch and each paints its outermost pixels, so a shared edge carries one
+  line instead of a band of window background. A cell's terminal area sits `inset` px inside
+  the frame and below a `TITLE_H` px label band; frames off drops stroke, inset and band, so
+  panes touch. Non-terminal content panes paint their own widget clipped to the cell and get
+  no canvas and no mouse reporting; a cell holds `GridPane`'s list (a zellij stack) of which
+  the active member is drawn and typed into.
+- `term.rs`: `prime_pty` exists because fish 4+ probes the terminal at startup (kitty keyboard,
+  DA, XTVERSION, OSC 11) and reads the replies with a short timeout; if the app does not drain
+  promptly (session-log replay, slow first frames) the replies land after the read window and
+  the line editor echoes caret-escaped garbage. The idle clock only starts once the child has
+  written something, so a child slow to emit its first byte is not mistaken for an idle one.
+  `compress_idle_step` is offered only while the activity token is unchanged for
+  `COMPRESSION_IDLE_DELAY`, and once per token after `Complete`; `Unsupported` is remembered
+  so the pane is not asked again; compression rewrites storage only, so no repaint is needed,
+  and the library requires it serialized with every other terminal operation — the pane's own
+  lock provides that.
+
+**Not done here (its own card):** the remaining doc blocks over 3 lines outside this pass —
+most of the ~240 are older module and method docs that predate the render-gaps merge. The
+follow-up card trims those in the same way.
+
+Numbers, whole tree (`src/**/*.rs`, same scanner before and after): rustdoc 3187 → 2888,
+plain `//` 360 → 352, blocks over 3 lines 240 → 194, over 30378 `src` lines. `comment_audit`
+over the branch diff: 229 added lines, 119 rustdoc, 0 plain, 0 blocks over 3 — WITHIN BUDGET.

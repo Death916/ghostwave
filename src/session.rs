@@ -1,20 +1,6 @@
-//! Durable sessions (waveterm/zellij-style): every pane's pty output is
-//! tee'd to a log file; sessions are NAMED and saved as JSON under
-//! ~/.local/share/ghostwave/sessions/<name>.json. The app runs inside one
-//! session (default: "default"); Ctrl+o → session mode → `w` opens the
-//! session manager (switch/new/rename/delete). Switching sessions replaces
-//! the current tabs and replays the saved pane logs, restoring screen AND
-//! scrollback.
-//!
-//! Design decisions:
-//! - ALL panes log (cheap; the whole session is saved, no per-tab opt-in).
-//! - Logs are raw pty bytes, replayed with vt_write. Exact restoration.
-//! - Log cap: config max_log_mb per pane; when exceeded the log is truncated
-//!   at the front — the restored terminal then shows the tail, and the screen
-//!   may start mid-state. (Checkpointing the screen state would require
-//!   Format::Full which libghostty-vt 0.2.1 does not expose.)
-//! - Old logs (panes that no longer exist in ANY session) are pruned at save.
-//! - Legacy single session.json is migrated to sessions/default.json.
+//! Durable sessions: every pane's pty output is tee'd to a log, sessions are
+//! named and saved as JSON under `~/.local/share/ghostwave/sessions/<name>.json`,
+//! and switching replays the saved logs to restore screen and scrollback.
 
 use std::path::PathBuf;
 

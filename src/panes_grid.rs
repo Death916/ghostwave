@@ -1,28 +1,6 @@
-//! iced `pane_grid` pane layer: the pane layer that hands the panes to iced.
-//!
-//! The tab's own [`pane_grid::State`] is the layout authority ([`crate::app`]),
-//! so this module reads it rather than reconstructing it: one [`PaneCanvas`] per
-//! cell, painted at the bounds iced gives it, with iced owning the split drags,
-//! the pane drags and the focus placement that follow from them.
-//!
-//! Geometry: neighbouring cells touch, and each paints a frame stroke on its own
-//! outermost pixels, so the frames of two neighbours meet on the edge they share
-//! and that edge carries one line instead of a band of window background
-//! between two frames. A cell's terminal area sits [`inset`] px inside its frame
-//! and below a [`TITLE_H`] px label band. Frames off drops the stroke, the inset
-//! and the band, so panes touch.
-//!
-//! Terminal content stays the canvas layer's: one [`PaneCanvas`] per pane paints
-//! that pane at its own bounds with the shared painter.
-//!
-//! A cell whose pane is not a terminal ([`ContentPane`]) paints that pane's own
-//! widget in place of the canvas, clipped to the cell: a preview, an AI chat or
-//! the visualizer. Such a cell gets no [`PaneCanvas`] and no mouse reporting, and
-//! its label band names its kind.
-//!
-//! A cell holds a list of panes ([`GridPane`]): several of them are a
-//! zellij-style stack, of which the active member is drawn and typed into.
-//! Floating panes are out of scope.
+//! iced `pane_grid` pane layer: one canvas per terminal cell, painted at the
+//! bounds iced gives it; the tab's own `pane_grid::State` is the layout
+//! authority and a cell may hold a stack. Floating panes are out of scope.
 
 use ghostwave::layout::SplitDir;
 use ghostwave::term::{CellDims, MouseEv, MouseEvKind};
@@ -155,11 +133,9 @@ enum Side {
     Bottom,
 }
 
-/// The cell that shares `side` of `r`, if there is one.
-///
-/// Two cells share an edge when their edges coincide to within a hundredth of a
-/// pixel and they overlap on the other axis — a T layout has neighbours that
-/// only meet over part of an edge.
+/// The cell that shares `side` of `r`, if there is one: their edges coincide
+/// to within a hundredth of a pixel and they overlap on the other axis (a T
+/// layout's neighbours only meet over part of an edge).
 fn neighbour(
     regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
     pane: pane_grid::Pane,
@@ -221,11 +197,9 @@ impl Stroke {
     }
 }
 
-/// The width of a frame stroke in device pixels.
-///
-/// The stroke is specified in device pixels, not logical ones: at a 1.25 ratio a
-/// one-logical-pixel stroke is 1.25 device pixels and lands, half-lit, across
-/// two columns — which is the washed-out seam this replaces.
+/// The width of a frame stroke in device pixels — not logical ones, so at a
+/// fractional ratio a one-pixel stroke still lands on one device pixel
+/// instead of half-lit across two.
 fn stroke_width(active: bool, scale: f32) -> i32 {
     if active {
         (pane_canvas::FRAME_ACTIVE_W * scale).round().max(1.0) as i32
@@ -234,12 +208,9 @@ fn stroke_width(active: bool, scale: f32) -> i32 {
     }
 }
 
-/// Every frame stroke the grid needs, one per edge, in device pixels.
-///
-/// A cell owns its left and top edges; it owns its right and bottom edge only
-/// where it has no neighbour, because that edge belongs to the neighbour's left
-/// or top. So a shared edge is emitted once, and both sides' focus state decide
-/// its colour.
+/// Every frame stroke the grid needs, one per edge, in device pixels. A cell
+/// owns its left and top edges; a shared edge is emitted once, by the cell
+/// that owns it, and coloured by both sides' focus state.
 pub(crate) fn frame_strokes(
     regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
     focused: Option<pane_grid::Pane>,
@@ -328,9 +299,8 @@ pub(crate) fn frame_strokes(
 }
 
 /// Paints every frame stroke into `frame`, in canvas-local coordinates.
-///
-/// Generic over the renderer so a headless test can rasterise the same strokes
-/// through `iced_tiny_skia` and assert the pixels the seam actually gets.
+/// Generic over the renderer so a headless test can rasterise the same
+/// strokes through `iced_tiny_skia`.
 pub(crate) fn paint_frames<R>(
     frame: &mut Frame<R>,
     regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
@@ -423,14 +393,8 @@ impl canvas::Program<Message> for FrameOverlay<'_> {
 }
 
 /// The rect a pane paints into: the canvas' bounds snapped inward to whole
-/// device pixels.
-///
-/// iced hands the canvas fractional bounds, and at a fractional scale one
-/// logical pixel is not a whole number of device pixels. The fill starts on the
-/// first device pixel boundary at or inside the origin and stops on the last
-/// one at or inside the far edge, so it covers only pixels the canvas owns — a
-/// neighbour's stroke can never be half-covered by it, and its own edges are
-/// crisp instead of smeared across two columns.
+/// device pixels, so it covers only pixels the canvas owns and its edges stay
+/// crisp at a fractional scale.
 fn snap_to_device(bounds: Rectangle, scale: f32) -> Rectangle {
     let inv = 1.0 / scale;
     let x0 = ((bounds.x * scale).ceil() * inv) - bounds.x;
@@ -462,14 +426,9 @@ pub fn dir_of(axis: Axis) -> SplitDir {
     }
 }
 
-/// The pane-grid band of the window: the grid, filling whatever the chrome bands
-/// do not take, with the pane frames painted over it in one pass.
-///
-/// The frames are a separate canvas above the grid, not part of each cell: a
-/// cell can only paint inside itself, and a stroke that belongs to the edge two
-/// cells share has to be drawn once, after every cell has painted its own
-/// background — otherwise the neighbour's opaque quad lands on the device pixel
-/// the stroke holds, and at a fractional scale the seam loses both strokes.
+/// The pane-grid band of the window: the grid, with the pane frames painted
+/// over it in one pass — a separate canvas, so a shared edge's stroke is drawn
+/// once after every cell's background.
 pub fn view<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> Element<'a, Message> {
     let tab = state.current();
     let focused = tab.entry(tab.active).map(|entry| entry.id());
@@ -1307,13 +1266,9 @@ mod tests {
         }
     }
 
-    /// A cell's fill is snapped inward to whole device pixels, at any layout
-    /// phase and any scale.
-    ///
-    /// The result is canvas-local, so it is put back into window coordinates
-    /// before it is compared with the bounds: the snapped rect must never leave
-    /// the canvas (that is what used to let a fill cover a stroke), and its
-    /// edges must sit on device-pixel boundaries at the window's ratio.
+    /// A cell's fill is snapped inward to whole device pixels at any layout phase
+    /// and any scale: it stays inside the canvas and its edges sit on device-pixel
+    /// boundaries at the window's ratio.
     #[test]
     fn snapped_fill_stays_inside_the_canvas_and_on_device_pixels() {
         let cases: [(&str, Rectangle); 4] = [
@@ -1415,12 +1370,8 @@ mod tests {
     }
 
     /// A 2×1 grid's shared edge is owned by exactly one cell and is one device
-    /// pixel wide, however the cells land on the pixel grid.
-    ///
-    /// The cells are laid out by the engine; the seam boundary is taken from
-    /// the engine's two rects. What must hold is that exactly one vertical
-    /// stroke covers the boundary column, that it spans the cells' full height,
-    /// and that only the one cell inside it emits the edge.
+    /// pixel wide: exactly one vertical stroke covers the boundary column, spans
+    /// the cells' full height, and only that cell emits it.
     #[test]
     fn a_shared_edge_has_exactly_one_owner_and_one_stroke() {
         let (mut grid, root) = pane_grid::State::new(GridPane::single(PaneId(1)));
@@ -1506,16 +1457,9 @@ mod tests {
         }
     }
 
-    /// The proof the owner asked for: a 2×1 grid rasterised headlessly at the
-    /// laptop's 1.25 ratio.
-    ///
-    /// What he sees is that a vertical seam loses both strokes — the
-    /// neighbour's opaque fill lands on the device pixel the stroke holds. Here
-    /// every cell paints its background first and the strokes go over the top in
-    /// one pass, so at 1.25x the seam column must be frame colour from the top
-    /// of the grid to the bottom, the pixels either side of it must be pane
-    /// background rather than frame, and no pixel may be left in the window
-    /// background colour.
+    /// A 2×1 grid rasterised headlessly at 1.25: the seam column is frame colour
+    /// top to bottom, the pixels either side are pane background, and nothing is
+    /// left in the window background colour.
     #[test]
     fn a_two_by_one_grid_renders_one_device_pixel_of_frame_on_the_seam() {
         use iced::advanced::graphics::geometry::Renderer as _;

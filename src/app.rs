@@ -403,12 +403,9 @@ pub struct AppState {
     pub ssh: std::sync::Arc<dyn crate::remote::SshRunner>,
     last_tick: std::time::Instant,
     window: Size,
-    /// The window's device-pixel ratio (1.25 on a fractionally scaled display).
-    ///
-    /// The painters draw in logical pixels, so a stroke that has to be exactly
-    /// one device pixel wide — and land on a device pixel, not across two — is
-    /// sized and snapped with this. It starts at 1.0 and is replaced by the
-    /// window's real factor as soon as the front-end learns it.
+    /// The window's device-pixel ratio (1.25 on a fractionally scaled display);
+    /// starts at 1.0 and is replaced once the front-end learns the real factor.
+    /// Painters work in logical pixels and snap device-pixel strokes with this.
     pub scale: f32,
 }
 
@@ -603,11 +600,9 @@ impl AppState {
         self.relayout();
     }
 
-    /// Records the window's device-pixel ratio.
-    ///
-    /// Nothing is relaid out: the layout is in logical pixels and unchanged by
-    /// the ratio; only the strokes' device-pixel snapping depends on it, and
-    /// that is recomputed on the next paint.
+    /// Records the window's device-pixel ratio. Nothing is relaid out: the layout
+    /// is in logical pixels, only device-pixel stroke snapping changes, and that
+    /// is recomputed on the next paint.
     pub fn set_scale(&mut self, scale: f32) {
         if scale.is_finite() && scale > 0.0 {
             self.scale = scale;

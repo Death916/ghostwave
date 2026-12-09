@@ -81,14 +81,9 @@ pub struct PlacementBox {
     pub layer: Layer,
 }
 
-/// Every placement the terminal is currently showing, in storage order.
-///
-/// Placements scrolled out of the viewport are skipped, and so are virtual
-/// (unicode-placeholder) ones: their screen position is not a property of the
-/// placement, so [`virtual_placement_boxes`] reconstructs it from the
-/// placeholder cells instead. Any error yields an empty list rather than
-/// propagating: a pane must not lose its text because one placement could not
-/// be read.
+/// Every placement the terminal is currently showing, in storage order,
+/// skipping scrolled-out and virtual ones; any error yields an empty list so a
+/// pane never loses its text over one unreadable placement.
 pub fn placement_boxes(term: &Terminal<'_, '_>, cell: CellDims) -> Vec<PlacementBox> {
     let Ok(graphics) = term.kitty_graphics() else {
         return Vec::new();
@@ -129,11 +124,8 @@ pub fn placement_boxes(term: &Terminal<'_, '_>, cell: CellDims) -> Vec<Placement
 }
 
 /// Every placement a pane is currently showing, without touching the image
-/// storage when the pane has never received a kitty graphics APC.
-///
-/// Placement geometry costs a storage iterator and a `Vec` per paint; a
-/// terminal that has only ever printed text has nothing to iterate. See
-/// [`TermPane::saw_kitty_graphics`].
+/// storage when the pane has never received a kitty graphics APC (see
+/// [`TermPane::saw_kitty_graphics`]).
 pub fn pane_placement_boxes(term: &TermPane, cell: CellDims) -> Vec<PlacementBox> {
     if !term.saw_kitty_graphics {
         return Vec::new();
@@ -141,19 +133,14 @@ pub fn pane_placement_boxes(term: &TermPane, cell: CellDims) -> Vec<PlacementBox
     placement_boxes(&term.term, cell)
 }
 
-/// The kitty graphics protocol's unicode placeholder cell.
-///
-/// Clients that place images through text (the TUI path) print this codepoint
-/// and encode the image id in the cell's foreground colour plus the cell's
-/// position in the image grid in combining diacritics. The cell itself carries
-/// no ink: drawing it as text is the tofu block the image replaces.
+/// The kitty graphics protocol's unicode placeholder: the cell's foreground
+/// colour carries the image id and combining diacritics carry its row and
+/// column. Drawn as text it is the tofu block the image replaces.
 pub const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
 
-/// The diacritics that carry a placeholder's row, column and high image-id byte:
-/// the index into this table is the value.
-///
-/// Kitty's `rowcolumn-diacritics.txt` list (the same one ghostty compiles in),
-/// in its file order, which is sorted — so the lookup is a binary search.
+/// The diacritics that carry a placeholder's row, column and high image-id
+/// byte; the index into this table is the value (kitty's sorted
+/// `rowcolumn-diacritics.txt`, so the lookup is a binary search).
 const PLACEHOLDER_DIACRITICS: [char; 297] = [
     '\u{0305}', '\u{030d}', '\u{030e}', '\u{0310}', '\u{0312}', '\u{033d}', '\u{033e}', '\u{033f}',
     '\u{0346}', '\u{034a}', '\u{034b}', '\u{034c}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}',
@@ -273,10 +260,9 @@ fn placeholder_cell(
     })
 }
 
-/// Every run of placeholder cells on the visible screen, row by row.
-///
-/// Rows without the placeholder flag are skipped without touching their cells,
-/// so text-only screens pay one flag read per row.
+/// Every run of placeholder cells on the visible screen, row by row; rows
+/// without the placeholder flag are skipped so text-only screens pay one flag
+/// read per row.
 pub fn placeholder_runs(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> Vec<PlaceholderRun> {
     let mut out: Vec<PlaceholderRun> = Vec::new();
     let (Ok(mut rows), Ok(mut cells)) = (RowIterator::new(), CellIterator::new()) else {
@@ -361,21 +347,8 @@ struct VirtualPlacement {
 }
 
 /// The boxes a pane must paint for its unicode-placeholder (virtual) kitty
-/// placements.
-///
-/// libghostty reports such a placement as not viewport-visible and its
-/// col/row as meaningless: the placement has no screen position of its own, the
-/// placeholder *cells* do. So the cells are decoded here (see
-/// [`placeholder_runs`]), each run is matched to the invisible placement it
-/// names, and the placement's box is the cell grid it was declared over,
-/// positioned from the first cell's own row/column index inside the image.
-///
-/// The image id comes from the cell's foreground colour in either form, already
-/// decoded by [`placeholder_cell`]; a run that matches no stored placement
-/// paints nothing.
-///
-/// Everything is recomputed per call; a pane that repaints every tick wants
-/// [`VirtualPlacementCache`] instead.
+/// placements, rebuilt from the placeholder cells because libghostty gives
+/// them no usable position. A run with no stored placement paints nothing.
 pub fn virtual_placement_boxes(
     term: &Terminal<'_, '_>,
     snapshot: &libghostty_vt::render::Snapshot<'_, '_>,
@@ -634,20 +607,16 @@ impl VirtualPlacementCache {
     }
 }
 
-/// The virtual placement a placeholder run names, if any.
-///
-/// The run's id is already the protocol's, palette index or true-colour bytes
-/// decoded by [`placeholder_cell`], so this is an exact match — nothing to
-/// guess at.
+/// The virtual placement a placeholder run names, if any: an exact match on
+/// the id [`placeholder_cell`] decoded from the run's first cell.
 fn match_placement(run: &PlaceholderRun, virtuals: &[VirtualPlacement]) -> Option<usize> {
     let id = run.image_id();
     virtuals.iter().position(|v| v.image_id == id)
 }
 
-/// Whether a byte stream contains the kitty graphics APC introducer `ESC _ G`.
-///
-/// The introducer can be split across two chunks of pty output, so the scanner
-/// carries the last two bytes of the previous chunk into the next one.
+/// Whether a byte stream contains the kitty graphics APC introducer `ESC _ G`;
+/// the scanner carries the last two bytes across chunks, since a pty boundary
+/// can split it.
 #[derive(Default)]
 struct ApcScanner {
     tail: [u8; 3],
@@ -801,20 +770,9 @@ pub const REMOTE_SESSION_PREFIX: &str = "ghostwave-";
 /// token into a command line.
 pub const HOST_MAX_LEN: usize = 255;
 
-/// Whether `host` is a usable ssh destination.
-///
-/// The accepted characters are exactly what the supported forms need — an alias,
-/// `user@host`, `host:port`, `[v6]:port`, `user@[v6]:port` and
-/// `ssh://user@host:port` — so a destination can be handed to `ssh` as an argv
-/// element and would still be plain data if it ever reached a shell. Whitespace,
-/// control characters, quotes and shell metacharacters are all refused at this
-/// boundary; the port (`%` for a zone id) is the only punctuation beyond the URI
-/// set.
-///
-/// A destination beginning with `-` is refused even though `-` is a legal host
-/// character: ssh reads an argv element that starts with a dash as an option, so
-/// `-F/etc/hosts` or `-oProxyCommand=...` would be interpreted as flags rather
-/// than as a host to connect to.
+/// Whether `host` is a usable ssh destination: an alias, `user@host`,
+/// `host:port`, `[v6]:port` or `ssh://…`, within [`HOST_MAX_LEN`], with no
+/// whitespace, quotes or shell metacharacters, and no leading `-` (an ssh option).
 pub fn host_is_valid(host: &str) -> bool {
     !host.is_empty()
         && !host.starts_with('-')
@@ -957,13 +915,9 @@ pub struct TermPane {
     pub cursor_style: Option<libghostty_vt::render::CursorVisualStyle>,
     /// Idle scrollback-compression bookkeeping; see [`TermPane::compress_idle_step`].
     compression: IdleCompression,
-    /// Whether any inbound chunk has carried a kitty graphics APC (`ESC _ G`).
-    ///
-    /// Placement geometry costs an iterator over the terminal's image storage
-    /// per paint, and a terminal that has never used graphics has nothing to
-    /// iterate; this gates that work off. It never clears: an image that is
-    /// deleted leaves the flag set, so the cost falls back to the pre-gate one,
-    /// never to a missed placement.
+    /// Whether any inbound chunk has carried a kitty graphics APC (`ESC _ G`),
+    /// which gates the per-paint image-storage walk. It never clears, so a deleted
+    /// image falls back to the slower path, never to a missed placement.
     pub saw_kitty_graphics: bool,
     /// Carries the bytes between chunks for [`Self::saw_kitty_graphics`].
     apc_scan: ApcScanner,
@@ -1202,20 +1156,9 @@ impl TermPane {
         })
     }
 
-    /// Offer the library one bounded scrollback-compression step.
-    ///
-    /// Returns whether a step ran. A step is offered only while the terminal's
-    /// activity token is unchanged (i.e. nothing was written) for
-    /// [`COMPRESSION_IDLE_DELAY`], and only once per token after a pass reports
-    /// [`CompressionResult::Complete`]. `CompressionResult::Unsupported` — the
-    /// target cannot reclaim retained mappings — is remembered, so the pane
-    /// stops being asked.
-    ///
-    /// Compression rewrites storage only: it never changes the logical
-    /// contents or the scrollback limit, so the caller needs no repaint. The
-    /// library requires it to be serialized with every other operation on the
-    /// terminal, which the pane's own lock provides — call this with that lock
-    /// held, never per frame.
+    /// Offers the library one bounded scrollback-compression step and reports
+    /// whether one ran: once per activity token, after `COMPRESSION_IDLE_DELAY` of
+    /// no output. Storage only; call under the pane's lock, never per frame.
     pub fn compress_idle_step(&mut self) -> bool {
         if self.compression.unsupported {
             return false;
@@ -1261,22 +1204,9 @@ impl TermPane {
         }
     }
 
-    /// Drain the child's initial output burst right away. Shells (fish 4+)
-    /// probe the terminal at startup — kitty keyboard protocol, DA,
-    /// XTVERSION, OSC 11 — and read the responses with a short timeout. If
-    /// the app doesn't drain promptly (session-log replay at restore, slow
-    /// first frames), the responses land AFTER the shell's read window and
-    /// the line editor echoes them as caret-escaped garbage
-    /// (`^[[?0u^[P>|ghostwave^[\…`). Draining synchronously right after
-    /// spawn keeps the queries' responses inside the shell's timeout.
-    ///
-    /// Blocks for at most `PRIME_DEADLINE`. The burst is treated as over
-    /// after `PRIME_IDLE` of silence, but that clock only starts once the
-    /// child has actually written something: a child slow to emit its first
-    /// byte (fork/exec of a shell on a loaded box) must not be mistaken for
-    /// an idle one, or the drain returns before the output it exists to
-    /// catch has even been written. Also returns early once the child is
-    /// known to have exited.
+    /// Drains the child's first output burst — at most `PRIME_DEADLINE`, ending
+    /// after `PRIME_IDLE` of silence once output has started — so a shell's
+    /// startup queries are answered inside its read window.
     fn prime_pty(&mut self) {
         // 1s bound on blocking the caller (pane creation / session restore);
         // 60ms of silence with nothing more coming ends the burst.
@@ -3012,11 +2942,8 @@ mod tests {
         assert_eq!((start, end), (4, 29));
     }
 
-    /// A pane that never used kitty graphics must not walk the image storage.
-    ///
-    /// The gate is the `ESC _ G` introducer, and it has to survive the sequence
-    /// arriving split across two pty chunks — the pty reader hands over
-    /// arbitrary boundaries.
+    /// A pane that never used kitty graphics must not walk the image storage; the
+    /// gate has to survive `ESC _ G` split across two pty chunks.
     #[test]
     fn a_pane_without_graphics_does_no_placement_work() {
         let cell = CellDims {
