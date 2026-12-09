@@ -1656,7 +1656,7 @@ mod pixel_probe {
     use ghostwave::term::TermPane;
     use iced::advanced::graphics::geometry::Renderer as _;
     use iced::advanced::widget::Tree;
-    use iced::advanced::{Layout, Widget, renderer};
+    use iced::advanced::{Layout, renderer};
     use iced::widget::Canvas;
     use std::sync::{Arc, Mutex};
 
@@ -1766,9 +1766,11 @@ mod pixel_probe {
         let (pw, ph) = (physical.width as u32, physical.height as u32);
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         let mut mask = tiny_skia::Mask::new(pw, ph).expect("mask");
-        let viewport = iced_tiny_skia::graphics::Viewport::with_physical_size(physical, scale);
+        let viewport =
+            iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(pw, ph), scale);
+        let mut surface = pixmap.as_mut();
         renderer.draw(
-            pixmap.as_mut(),
+            &mut surface,
             &mut mask,
             &viewport,
             &[Rectangle::with_size(size)],
@@ -1852,7 +1854,7 @@ mod pixel_probe {
     }
 
     /// One colour from the theme, as the bytes the surface carries.
-    fn rgb8(c: Color) -> (u8, u8, u8) {
+    fn rgb8(c: iced::Color) -> (u8, u8, u8) {
         (
             (c.r * 255.0).round() as u8,
             (c.g * 255.0).round() as u8,
@@ -1872,7 +1874,7 @@ mod pixel_probe {
 
         for scale in [1.0f32, 1.25] {
             let pane = probe_pane(20, 4);
-            pane.lock().unwrap().term.vt_write(b"hi");
+            pane.lock().unwrap().term.term.vt_write(b"hi");
 
             // What the terminal itself says about the cursor, so a failure here
             // can be told apart from a paint that was never asked for.
@@ -1919,7 +1921,7 @@ mod pixel_probe {
             };
             {
                 let mut guard = pane.lock().unwrap();
-                guard.term.vt_write(b"abcdefghij\r\n");
+                guard.term.term.vt_write(b"abcdefghij\r\n");
                 let mid_y = PAD + cell().h / 2.0;
                 let at = |col: u16| PAD + col as f32 * cell().w + cell().w / 2.0;
                 guard.mouse_event(
@@ -1992,7 +1994,7 @@ mod pixel_probe {
         let want = (255u8, 0x40, 0x00);
         for scale in [1.0f32, 1.25, 1.5] {
             let pane = probe_pane(20, 4);
-            pane.lock().unwrap().term.vt_write(
+            pane.lock().unwrap().term.term.vt_write(
                 format!(
                     "\x1b[48;2;{};{};{}m     \x1b[0m",
                     want.0, want.1, want.2
