@@ -913,26 +913,46 @@ pub fn shorten_home(path: &str) -> String {
     path.to_string()
 }
 
-/// Cell metrics from the embedded font: `cell_w = 'M' advance`,
+/// Cell metrics from `font_bytes`: `cell_w = 'M' advance`,
 /// `cell_h = ceil(ascent + descent + row_gap)`, `baseline = ascent + row_gap / 2`.
+/// Bytes the face cannot supply fall back to the bundled face, never a panic.
 pub fn cell_dims(font_bytes: &[u8], font_px: f32, row_gap: f32) -> CellDims {
-    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default())
-        .expect("fontdue: parse embedded font");
-    let m = font
-        .horizontal_line_metrics(font_px)
-        .expect("fontdue: horizontal_line_metrics");
+    dims_from(font_bytes, font_px, row_gap)
+        .or_else(|| dims_from(crate::FONT_BYTES, font_px, row_gap))
+        .unwrap_or(CellDims {
+            w: (font_px * 0.6).max(1.0),
+            h: (font_px * 1.2 + row_gap).max(8.0).ceil(),
+            baseline: font_px * 0.8 + row_gap / 2.0,
+        })
+}
+
+/// Metrics of one face, or `None` when it does not parse or lacks horizontal
+/// line metrics.
+fn dims_from(font_bytes: &[u8], font_px: f32, row_gap: f32) -> Option<CellDims> {
+    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default()).ok()?;
+    let m = font.horizontal_line_metrics(font_px)?;
     let ascent = m.ascent;
     let descent = -m.descent;
-    CellDims {
+    Some(CellDims {
         w: (font.metrics('M', font_px).advance_width).max(1.0),
         h: (ascent + descent + row_gap).max(8.0).ceil(),
         baseline: ascent + row_gap / 2.0,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A font signature is only a claim. Cell metrics must survive bytes that
+    /// pass the magic check and cannot be parsed — they come from Fontconfig.
+    #[test]
+    fn cell_dims_fall_back_on_malformed_primary_bytes() {
+        let mut malformed = vec![0x00, 0x01, 0x00, 0x00];
+        malformed.extend_from_slice(&[0u8; 60]);
+        let dims = cell_dims(&malformed, 14.0, 2.0);
+        assert_eq!(dims, cell_dims(crate::FONT_BYTES, 14.0, 2.0));
+    }
 
     #[test]
     fn test_shorten_home() {

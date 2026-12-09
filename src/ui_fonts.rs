@@ -46,7 +46,7 @@ pub fn init(preferred_family: Option<&str>) {
                 return;
             }
             eprintln!(
-                "[ghostwave] font '{}' not found on system; using the system monospace or bundled JetBrains Mono",
+                "[ghostwave] font '{}' not found or unusable on system; using the system monospace or bundled JetBrains Mono",
                 loggable(target_clean)
             );
         }
@@ -111,8 +111,7 @@ pub fn register_fallbacks(faces: Vec<(String, Vec<u8>)>) {
     let parsed: Vec<FallbackFace> = faces
         .into_iter()
         .filter_map(|(family, bytes)| {
-            let font = fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default())
-                .ok()?;
+            let font = parse_face(&bytes)?;
             Some(FallbackFace {
                 iced: font_for(&family),
                 font,
@@ -172,13 +171,15 @@ pub fn custom_bytes() -> Option<&'static [u8]> {
 }
 
 /// Resolves a font family name against `fc-list` output, matching case-insensitively.
+/// A match that fontdue cannot parse is skipped, so it can never become the
+/// primary face or the cell metrics.
 pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
     let target_lower = target.to_lowercase();
     let fonts = discover_fonts();
     // Try exact case-insensitive match first
     for (path, family) in &fonts {
         if family.to_lowercase() == target_lower {
-            if let Some(bytes) = load_font_bytes(path) {
+            if let Some(bytes) = usable_font_bytes(path) {
                 return Some((family.clone(), bytes));
             }
         }
@@ -187,7 +188,7 @@ pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
     for (path, family) in &fonts {
         let fam_lower = family.to_lowercase();
         if fam_lower.starts_with(&target_lower) || fam_lower.contains(&target_lower) {
-            if let Some(bytes) = load_font_bytes(path) {
+            if let Some(bytes) = usable_font_bytes(path) {
                 return Some((family.clone(), bytes));
             }
         }
@@ -373,12 +374,24 @@ pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
 }
 
 /// The primary face, parsed once, for codepoint coverage questions.
-fn primary_face() -> &'static fontdue::Font {
-    static FACE: OnceLock<fontdue::Font> = OnceLock::new();
-    FACE.get_or_init(|| {
-        fontdue::Font::from_bytes(primary_bytes(), fontdue::FontSettings::default())
-            .expect("fontdue: parse primary font")
-    })
+///
+/// `None` only when neither the active primary bytes nor the bundled face
+/// parse; [`face_for`] then draws with the primary family unchanged.
+fn primary_face() -> Option<&'static fontdue::Font> {
+    static FACE: OnceLock<Option<fontdue::Font>> = OnceLock::new();
+    FACE.get_or_init(|| parse_primary(primary_bytes())).as_ref()
+}
+
+/// Parses the primary face from `bytes`, falling back to the bundled face.
+/// The bytes can be a Fontconfig file that only claims a font signature, so a
+/// parse failure must fall back rather than panic.
+fn parse_primary(bytes: &[u8]) -> Option<fontdue::Font> {
+    parse_face(bytes).or_else(|| parse_face(PRIMARY_BYTES))
+}
+
+/// Parses `bytes` as a face, or `None` when fontdue cannot read them.
+fn parse_face(bytes: &[u8]) -> Option<fontdue::Font> {
+    fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
 }
 
 /// The font a cell's text must be drawn with: the primary when it has the
@@ -387,10 +400,10 @@ fn primary_face() -> &'static fontdue::Font {
 /// Call it with the cell's base codepoint. Drawing the cell with this face is
 /// what makes a nerd/PUA glyph render instead of a tofu box.
 pub fn face_for(ch: char) -> iced::Font {
-    let Some(faces) = FALLBACK_FACES.get() else {
+    let (Some(faces), Some(primary_face)) = (FALLBACK_FACES.get(), primary_face()) else {
         return primary();
     };
-    match pick_fallback(ch, primary_face(), faces.iter().map(|f| &f.font)) {
+    match pick_fallback(ch, primary_face, faces.iter().map(|f| &f.font)) {
         Some(i) => faces[i].iced,
         None => primary(),
     }
@@ -486,6 +499,13 @@ fn load_font_bytes(path: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(bytes)
+}
+
+/// [`load_font_bytes`] for a file that may become the primary face: the bytes
+/// must also be a face fontdue can read, since the primary is parsed again for
+/// coverage and cell metrics.
+fn usable_font_bytes(path: &str) -> Option<Vec<u8>> {
+    load_font_bytes(path).filter(|bytes| parse_face(bytes).is_some())
 }
 
 /// TrueType/OpenType outline magic, CFF outlines (`OTTO`), or a TrueType
@@ -659,6 +679,52 @@ mod tests {
         assert!(!is_font_bytes(b"wOFF____"));
         assert!(!is_font_bytes(b"ttf"));
         assert!(!is_font_bytes(&[]));
+    }
+
+    /// Bytes that claim TTF magic but carry no table directory — the shape of a
+    /// malformed file Fontconfig can list.
+    fn signature_valid_garbage() -> Vec<u8> {
+        let mut bytes = vec![0x00, 0x01, 0x00, 0x00];
+        bytes.extend_from_slice(&[0u8; 60]);
+        assert!(
+            is_font_bytes(&bytes),
+            "the fixture must pass the magic check"
+        );
+        assert!(
+            parse_face(&bytes).is_none(),
+            "the fixture must fail fontdue"
+        );
+        bytes
+    }
+
+    /// The signature check alone lets such a file through; the primary path
+    /// must reject it before it is activated.
+    #[test]
+    fn a_signature_valid_file_that_does_not_parse_is_not_activatable() {
+        let dir = std::env::temp_dir().join(format!("ghostwave-font-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("broken.ttf");
+        std::fs::write(&path, signature_valid_garbage()).unwrap();
+        let path = path.to_str().unwrap();
+
+        assert!(
+            load_font_bytes(path).is_some(),
+            "the fixture must pass the size and magic checks"
+        );
+        assert!(
+            usable_font_bytes(path).is_none(),
+            "a file fontdue cannot parse must never become the primary"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Codepoint coverage parses the primary bytes too, so malformed ones must
+    /// fall back to the bundled face rather than abort the frame.
+    #[test]
+    fn malformed_primary_bytes_fall_back_to_the_bundled_face() {
+        let face = parse_primary(&signature_valid_garbage())
+            .expect("malformed primary bytes must fall back to the bundled face");
+        assert!(face.covers('M'), "the fallback must be the bundled face");
     }
 
     /// ESC, BEL, DEL and C1 must not survive into a log line; plain text must.
