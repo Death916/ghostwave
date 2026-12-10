@@ -272,10 +272,9 @@ impl Default for Config {
 }
 
 impl Config {
-    /// Loads `config.toml`, writing a commented default file the first time.
-    ///
-    /// A file that will not parse costs the user their settings, not the start:
-    /// the defaults are used and the error is reported on stderr.
+    /// Loads `config.toml`, writing a commented default file the first time; a file
+    /// that will not parse costs the user their settings, not the start — the
+    /// defaults are used and the error goes to stderr.
     pub fn load() -> Self {
         let path = Self::path();
         match std::fs::read_to_string(&path) {

@@ -51,10 +51,8 @@ pub(crate) fn debug_cursor() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some())
 }
 
-/// The link under a Ctrl+left-press, if the press landed on one.
-///
-/// Returns `None` for every other event, so the caller forwards it to the pane
-/// unchanged; a hit means the press is spent opening the target.
+/// The link under a Ctrl+left-press, if the press landed on one; `None` for every
+/// other event, so the caller forwards it to the pane unchanged.
 fn ctrl_clicked_link(
     pane: &mut pane::Pane,
     rect: ghostwave::layout::Rect,

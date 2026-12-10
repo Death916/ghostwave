@@ -656,11 +656,8 @@ fn osc7_path(report: &str) -> String {
     }
 }
 
-/// Whether a bare cell-run names a file rather than a number.
-///
-/// A decimal like `3.14` or a version like `v1.2` looks like a path to a naive
-/// "has a dot" test, so the name only counts when it exists on disk: relative to
-/// the process's own directory or to the pane's.
+/// Whether a bare cell-run names a file rather than a number; the name must exist
+/// on disk, relative to the process's own directory or to the pane's.
 fn names_a_file(token: &str, pane_dir: &str) -> bool {
     let path = std::path::Path::new(token);
     if path.exists() {
@@ -1262,11 +1259,9 @@ impl TermPane {
         self.shared.title.lock().unwrap().clone()
     }
 
-    /// The pane's working directory: the shell's own OSC 7 report when it has
-    /// made one, else `/proc/{pid}/cwd`, else the directory it was spawned in.
-    ///
-    /// OSC 7 wins because it is the only source that survives ssh and container
-    /// hops: `/proc` names this machine's view of the child, not the remote path.
+    /// The pane's working directory: the shell's own OSC 7 report when it has made
+    /// one, else `/proc/{pid}/cwd`, else the spawn directory. OSC 7 wins because it
+    /// is the only source that survives ssh and container hops.
     pub fn pwd(&self) -> String {
         let shared = self.shared.pwd.lock().unwrap().clone();
         if !shared.is_empty() {

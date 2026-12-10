@@ -700,10 +700,7 @@ impl AppState {
 
     /// `Fast` while an energized wave or a live visualizer is on screen, `Slow` for
     /// an idle wave, a toast, dynamic title polling, an AI reply in flight or a
-    /// remote pane with something to do, otherwise `Off`.
-    ///
-    /// A toast alone asks for `Slow`: the tick only has to expire it, and 125 ms
-    /// is far finer than its 2.5 s life.
+    /// remote pane with work, otherwise `Off`; a lone toast only needs `Slow`.
     pub fn tick_rate(&self) -> TickRate {
         if (self.config.visual_wave && self.wave_energy > 0.15) || self.has_visualizer() {
             TickRate::Fast
