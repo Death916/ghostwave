@@ -1227,6 +1227,7 @@ mod tests {
         press(&mut s, Key::F12, Mods::empty());
         assert!(!s.scratchpad.is_open(), "F12 hides it again");
 
+        execute(&mut s, Action::NewPaneDown);
         ctrl(&mut s, Key::P);
         typed(&mut s, Key::F, 'f');
         assert!(
@@ -1467,6 +1468,7 @@ mod tests {
     #[test]
     fn repro_float_bind_does_not_swallow_the_scratchpad() {
         let mut s = state();
+        execute(&mut s, Action::NewPaneDown);
         execute(&mut s, Action::ToggleScratchpad);
         execute(&mut s, Action::ToggleFloating);
         assert_eq!(
@@ -1537,6 +1539,7 @@ mod tests {
             "the reopened scratchpad holds the keys again"
         );
 
+        execute(&mut s, Action::NewPaneDown);
         execute(&mut s, Action::BreakPane);
         assert_eq!(s.tabs.len(), 2, "breaking the pane out opens a tab");
         let layout = s.active_pane().expect("a layout pane").lock().unwrap().id;
@@ -2167,12 +2170,9 @@ mod tests {
 
         ctrl(&mut s, Key::T);
         typed(&mut s, Key::B, 'b');
-        assert_eq!(s.tabs.len(), 3);
-        s.goto_tab(1);
-        assert_eq!(live_panes(&s), 0);
-        ctrl(&mut s, Key::P);
-        typed(&mut s, Key::D, 'd');
-        assert_eq!(live_panes(&s), 1, "a split repopulates the emptied tab");
+        assert_eq!(s.tabs.len(), 2, "a tab with one pane cannot be broken");
+        assert_eq!(toast(&s), "cannot break the only pane");
+        assert_eq!(live_panes(&s), 1, "the only pane stays in its tab");
     }
 
     #[test]
