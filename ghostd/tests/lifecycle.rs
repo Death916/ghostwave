@@ -297,10 +297,12 @@ struct Attach {
 
 impl Attach {
     fn write(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("the client's stdin is open");
-        stdin
-            .write_all(text.as_bytes())
-            .expect("the client accepts input");
+        stdin.write_all(bytes).expect("the client accepts input");
         stdin.flush().expect("the client's stdin flushes");
     }
 
@@ -345,10 +347,12 @@ struct RawAttach {
 
 impl RawAttach {
     fn write(&mut self, text: &str) {
+        self.write_bytes(text.as_bytes());
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
         let stdin = self.stdin.as_mut().expect("the client's stdin is open");
-        stdin
-            .write_all(text.as_bytes())
-            .expect("the client accepts input");
+        stdin.write_all(bytes).expect("the client accepts input");
         stdin.flush().expect("the client's stdin flushes");
     }
 
@@ -1076,4 +1080,182 @@ fn an_attach_replays_only_a_bounded_tail() {
         seen.len()
     );
     second.kill();
+}
+
+/// A mid-session `\x1bPgw-size <cols> <rows>\x1b\\` must resize the session's pty
+/// on raw bytes before any decode; `stty size` inside the shell is the proof.
+#[test]
+fn dcs_gw_size_resizes_remote_pty() {
+    let mut sandbox = Sandbox::new("gw-size");
+    let out = sandbox.new_session("s");
+    assert!(out.status.success(), "the session is created: {out:?}");
+
+    let mut client = sandbox.attach("s");
+    client.write("\x1bPgw-size 120 40\x1b\\stty size\n");
+    let seen = client.expect_output("40 120", Duration::from_secs(15));
+    assert!(
+        seen.contains("40 120"),
+        "the pty reports the size the DCS asked for (rows first): {seen:?}"
+    );
+}
+
+/// A single `0x1b` (Vim's `Esc`) must reach the session's program by itself,
+/// without a following byte to complete some buffered sequence.
+#[test]
+fn lone_escape_is_not_swallowed() {
+    let mut sandbox = Sandbox::new("lone-esc");
+    let out = sandbox.new_session("s");
+    assert!(out.status.success(), "the session is created: {out:?}");
+    let path = sandbox.path("esc.bin");
+
+    let mut client = sandbox.attach_raw("s");
+    // Every marker is printf-assembled: the tty echoes a typed line before it
+    // runs, so a literal marker in the command text would match its own echo.
+    client.write("stty -echo; stty raw; printf 'RAW%s\\n' -ON\n");
+    client.wait_for(b"RAW-ON", Duration::from_secs(10));
+    client.write(&format!(
+        "printf 'READ%s\\n' -Y; timeout 5 dd bs=1 count=1 of={} 2>/dev/null; stty sane; printf 'ESC%s\\n' -DONE\n",
+        path.display()
+    ));
+    client.wait_for(b"READ-Y", Duration::from_secs(10));
+    client.write_bytes(&[0x1b]);
+    client.wait_for(b"ESC-DONE", Duration::from_secs(20));
+
+    let got = fs::read(&path).unwrap_or_default();
+    assert_eq!(
+        got,
+        vec![0x1b],
+        "the lone Esc reached the child as exactly one 0x1b byte"
+    );
+}
+
+/// A paste larger than the relay's 32 KiB read buffer arrives as several reads:
+/// not one byte may be dropped between them.
+#[test]
+fn large_paste_over_32k_loses_zero_bytes() {
+    let mut sandbox = Sandbox::new("paste");
+    let out = sandbox.new_session("s");
+    assert!(out.status.success(), "the session is created: {out:?}");
+    let path = sandbox.path("paste.bin");
+    let payload: Vec<u8> = (0..40 * 1024).map(|i| b'a' + (i % 26) as u8).collect();
+
+    let mut client = sandbox.attach_raw("s");
+    client.write("stty -echo; stty raw; printf 'RAW%s\\n' -ON\n");
+    client.wait_for(b"RAW-ON", Duration::from_secs(10));
+    client.write(&format!(
+        "printf 'READ%s\\n' -Y; timeout 15 dd bs=1 count={} of={} 2>/dev/null; stty sane; printf 'PASTE%s\\n' -DONE\n",
+        payload.len(),
+        path.display()
+    ));
+    client.wait_for(b"READ-Y", Duration::from_secs(10));
+    client.write_bytes(&payload);
+    client.wait_for(b"PASTE-DONE", Duration::from_secs(40));
+
+    let got = fs::read(&path).expect("the session's child wrote what it read");
+    assert_eq!(
+        got.len(),
+        payload.len(),
+        "the paste lost {} byte(s)",
+        payload.len().saturating_sub(got.len())
+    );
+    assert_eq!(got, payload, "the child received the paste byte for byte");
+}
+
+/// Past the log cap, a small write must grow the ring log rather than trigger a
+/// rewrite: only `cap + 2 MiB` may truncate, and truncation may not run per read.
+#[test]
+fn log_truncation_uses_hysteresis() {
+    let mut sandbox = Sandbox::new("log-hysteresis");
+    let out = sandbox.run_new(&["new", "--log-cap-mb", "1", "h"], "h");
+    assert!(out.status.success(), "the session is created: {out:?}");
+
+    let mut client = sandbox.attach_raw("h");
+    // ~1.3 MiB of output: past the 1 MiB cap, far short of the 2 MiB slack.
+    client.write(
+        "stty -echo; printf 'MARK%s\\n' ER-AT-START; seq 1 200000; printf 'FILL%s\\n' -DONE\n",
+    );
+    client.wait_for(b"FILL-DONE", Duration::from_secs(60));
+    let filled = sandbox.settled_log("h", Duration::from_millis(500), Duration::from_secs(60));
+    assert!(
+        filled.len() as u64 > 1024 * 1024,
+        "the log is past its 1 MiB cap: {} bytes",
+        filled.len()
+    );
+    assert!(
+        filled
+            .windows(b"MARKER-AT-START".len())
+            .any(|w| w == b"MARKER-AT-START"),
+        "the log still holds its first line after passing the cap: {} bytes",
+        filled.len()
+    );
+
+    // Ten small writes: a rewrite per read cuts the log back to the cap and
+    // takes MARKER-AT-START with it.
+    for i in 0..10 {
+        client.write(&format!("printf 'SMALL-%s\\n' {i}\n"));
+    }
+    client.wait_for(b"SMALL-9", Duration::from_secs(20));
+    let after = sandbox.settled_log("h", Duration::from_millis(500), Duration::from_secs(20));
+    assert!(
+        after.len() > filled.len(),
+        "ten small writes grew the log instead of truncating it: {} -> {} bytes",
+        filled.len(),
+        after.len()
+    );
+    assert!(
+        after
+            .windows(b"MARKER-AT-START".len())
+            .any(|w| w == b"MARKER-AT-START"),
+        "and the log was never rewritten by a small write: {} bytes",
+        after.len()
+    );
+}
+
+/// `probe_session` asks whether a daemon is alive; it must not count as the
+/// client that attaches, or a `new`/`attach` that probes keeps a session alive
+/// and resizes its pty to the probe's made-up size.
+#[test]
+fn a_probe_does_not_count_as_an_attach() {
+    let mut sandbox = Sandbox::new("probe-noattach");
+    let out = sandbox.run_new(&["new", "--first-attach-secs", "3", "p"], "p");
+    assert!(out.status.success(), "the session is created: {out:?}");
+    sandbox
+        .wait_for_daemon_pid("p", Duration::from_secs(5))
+        .expect("the daemon records its pid");
+
+    // A second `new` probes the live daemon, finds it healthy and refuses — the
+    // probe is the only connection this session ever sees.
+    let refused = sandbox.run(&["new", "p"]);
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("already exists"),
+        "the probe found the daemon healthy: {refused:?}"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while sandbox.daemon_pid("p").is_some() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        sandbox.daemon_pid("p").is_none(),
+        "a session nobody attached to still times out after being probed"
+    );
+}
+
+/// `attach` derives a socket path from the name like every other verb; a name
+/// that is `.`, `..` or empty is refused before anything connects.
+#[test]
+fn an_attach_of_an_unusable_name_is_refused() {
+    let sandbox = Sandbox::new("attach-bad-name");
+    for name in [".", "..", ""] {
+        let out = sandbox.run(&["attach", name]);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "attach '{name}' is refused with exit 1: {out:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("bad session name"),
+            "and says why: {out:?}"
+        );
+    }
 }
