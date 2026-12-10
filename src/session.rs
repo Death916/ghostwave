@@ -2,7 +2,7 @@
 //! named and saved as JSON under `~/.local/share/ghostwave/sessions/<name>.json`,
 //! and switching replays the saved logs to restore screen and scrollback.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -68,13 +68,39 @@ pub fn sessions_dir() -> PathBuf {
     dir().join("sessions")
 }
 
-pub fn session_path(name: &str) -> PathBuf {
-    // Names come from user input; sanitize to a safe filename.
-    let safe: String = name
-        .chars()
+/// A session name as a safe filename stem: every character outside
+/// `[A-Za-z0-9_-]` becomes `_`, so a name can never escape the sessions dir.
+pub fn sanitize_name(name: &str) -> String {
+    name.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
-        .collect();
-    sessions_dir().join(format!("{safe}.json"))
+        .collect()
+}
+
+pub fn session_path(name: &str) -> PathBuf {
+    sessions_dir().join(format!("{}.json", sanitize_name(name)))
+}
+
+/// Write `bytes` to `path` atomically: a sibling `<name>.tmp.<pid>` is synced
+/// and renamed over the target, so a crash leaves the old file or the new one.
+/// The temp file is removed when the write fails.
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 /// Last-used session name marker.
@@ -92,7 +118,7 @@ pub fn last_session() -> String {
 
 pub fn set_last_session(name: &str) {
     let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(last_session_path(), name);
+    let _ = write_atomic(&last_session_path(), name.as_bytes());
 }
 
 /// Sorted names of saved sessions (excluding empty).
@@ -115,14 +141,18 @@ pub fn pane_log_path(name: &str) -> PathBuf {
 }
 
 /// Migrate the legacy single session.json → sessions/default.json.
+///
+/// The legacy file is removed only once the new one is durably in place, so a
+/// failed migration never loses the only copy of a session.
 fn migrate_legacy() {
     let legacy = dir().join("session.json");
     if legacy.exists() && !session_path("default").exists() {
         let _ = std::fs::create_dir_all(sessions_dir());
-        if let Ok(bytes) = std::fs::read(&legacy) {
-            let _ = std::fs::write(session_path("default"), bytes);
+        if let Ok(bytes) = std::fs::read(&legacy)
+            && write_atomic(&session_path("default"), &bytes).is_ok()
+        {
+            let _ = std::fs::remove_file(&legacy);
         }
-        let _ = std::fs::remove_file(&legacy);
     }
 }
 
@@ -228,12 +258,13 @@ pub fn is_pure_remote(name: &str) -> bool {
     })
 }
 
+/// Writes the session under `name`. Pane logs are pruned only when a session is
+/// deleted ([`delete`]): this runs every couple of seconds from the UI thread.
 pub fn save(name: &str, state: &SessionState) {
     let _ = std::fs::create_dir_all(sessions_dir());
     match serde_json::to_string_pretty(state) {
         Ok(json) => {
-            let _ = std::fs::write(session_path(name), json);
-            prune_logs();
+            let _ = write_atomic(&session_path(name), json.as_bytes());
         }
         Err(e) => eprintln!("ghostwave: session save failed: {e}"),
     }
@@ -247,21 +278,34 @@ pub fn delete(name: &str) {
     prune_logs();
 }
 
-/// Rename a saved session (preserving its pane log references).
-pub fn rename(old: &str, new: &str) {
-    if old == new {
-        return;
+/// Rename the saved session `old` to `new`, preserving its pane log references.
+/// Returns `false` and touches nothing for an empty stem, an existing target, or
+/// the same file; renaming a session that was never saved reserves the new name.
+pub fn rename(old: &str, new: &str) -> bool {
+    let new_safe = sanitize_name(new);
+    let old_path = session_path(old);
+    let new_path = session_path(&new_safe);
+    if new_safe.is_empty() || old_path == new_path {
+        return false;
     }
-    if let Some(state) = load(old) {
-        save(new, &state);
+    if new_path.exists() {
+        return false;
     }
-    let _ = std::fs::remove_file(session_path(old));
+    match load(old) {
+        Some(state) => save(&new_safe, &state),
+        None if old_path.exists() => return false,
+        None => {}
+    }
+    let _ = std::fs::remove_file(&old_path);
     if last_session() == old {
-        set_last_session(new);
+        set_last_session(&new_safe);
     }
+    true
 }
 
-/// Delete pane logs not referenced by ANY saved session.
+/// Delete pane logs not referenced by ANY saved session. Aborts without deleting
+/// anything when a saved session fails to parse: an unreadable session file
+/// cannot be told apart from one that owns the log.
 fn prune_logs() {
     migrate_legacy();
     let panes_dir = dir().join("panes");
@@ -270,11 +314,12 @@ fn prune_logs() {
     };
     let mut live: std::collections::HashSet<String> = std::collections::HashSet::new();
     for name in list_sessions() {
-        if let Some(state) = load(&name) {
-            for tab in &state.tabs {
-                for p in &tab.panes {
-                    live.insert(p.log.clone());
-                }
+        let Some(state) = load(&name) else {
+            return;
+        };
+        for tab in &state.tabs {
+            for p in &tab.panes {
+                live.insert(p.log.clone());
             }
         }
     }
@@ -316,87 +361,140 @@ pub fn open_pane_log() -> std::io::Result<(String, std::fs::File)> {
 enum LogMsg {
     Write(Vec<u8>),
     Seed(Vec<u8>),
-    Truncate(u64),
     Flush,
+    /// The worker flushes everything queued so far and then reports back on the
+    /// enclosed channel, so the UI thread can wait for the bytes to reach the
+    /// file without ever being asked to write them.
+    FlushSync(std::sync::mpsc::SyncSender<()>),
 }
 
 /// Asynchronous background worker for durable session logging.
 /// Eliminates all disk write and truncation latency from the terminal UI thread.
+///
+/// [`write`](Self::write) only enqueues: the worker owns the byte count and the
+/// size cap, and truncates the log itself once the file grows past the cap.
 pub struct AsyncPaneLog {
     pub name: String,
-    tx: std::sync::mpsc::SyncSender<LogMsg>,
-    cap: u64,
-    written_bytes: u64,
+    tx: Option<std::sync::mpsc::Sender<LogMsg>>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AsyncPaneLog {
     pub fn open(log_cap_bytes: u64) -> Option<Self> {
         let (name, file) = open_pane_log().ok()?;
-        let (tx, rx) = std::sync::mpsc::sync_channel(512);
+        let (tx, rx) = std::sync::mpsc::channel();
         let path = pane_log_path(&name);
+        let cap = log_cap_bytes.max(1024);
 
-        std::thread::Builder::new()
-            .name(format!("pane-log-{}", name))
-            .spawn(move || {
-                use std::io::Write;
-                let mut writer = std::io::BufWriter::with_capacity(65536, file);
-
-                while let Ok(msg) = rx.recv() {
-                    match msg {
-                        LogMsg::Write(data) => {
-                            let _ = writer.write_all(&data);
-                        }
-                        LogMsg::Seed(data) => {
-                            let _ = writer.write_all(&data);
-                            let _ = writer.flush();
-                        }
-                        LogMsg::Truncate(cap) => {
-                            let _ = writer.flush();
-                            truncate_log_front(&path, cap);
-                            if let Ok(f) = std::fs::OpenOptions::new().append(true).open(&path) {
-                                writer = std::io::BufWriter::with_capacity(65536, f);
-                            }
-                        }
-                        LogMsg::Flush => {
-                            let _ = writer.flush();
-                        }
-                    }
-                }
-                let _ = writer.flush();
-            })
+        let handle = std::thread::Builder::new()
+            .name(format!("pane-log-{name}"))
+            .spawn(move || write_worker(path, file, cap, rx))
             .ok()?;
 
         Some(Self {
             name,
-            tx,
-            cap: log_cap_bytes.max(1024),
-            written_bytes: 0,
+            tx: Some(tx),
+            handle: Some(handle),
         })
     }
 
     #[inline]
     pub fn write(&mut self, data: &[u8]) {
-        self.written_bytes += data.len() as u64;
-        let _ = self.tx.try_send(LogMsg::Write(data.to_vec()));
-        const HYSTERESIS_BYTES: u64 = 2 * 1024 * 1024;
-        if self.written_bytes > self.cap.saturating_add(HYSTERESIS_BYTES) {
-            let _ = self.tx.send(LogMsg::Truncate(self.cap));
-            self.written_bytes = self.cap;
-        }
+        self.send(LogMsg::Write(data.to_vec()));
     }
 
     pub fn seed(&mut self, data: &[u8]) {
-        self.written_bytes += data.len() as u64;
-        let _ = self.tx.send(LogMsg::Seed(data.to_vec()));
+        self.send(LogMsg::Seed(data.to_vec()));
     }
 
+    /// Asks the worker to flush what it has queued; returns without waiting.
     pub fn flush(&self) {
-        let _ = self.tx.send(LogMsg::Flush);
+        self.send(LogMsg::Flush);
+    }
+
+    /// Flushes everything queued so far and waits up to `timeout` for the worker
+    /// to confirm the bytes reached the file.
+    pub fn flush_sync(&self, timeout: std::time::Duration) {
+        let Some(tx) = &self.tx else {
+            return;
+        };
+        let (done, wait) = std::sync::mpsc::sync_channel(1);
+        if tx.send(LogMsg::FlushSync(done)).is_ok() {
+            let _ = wait.recv_timeout(timeout);
+        }
+    }
+
+    /// The channel is unbounded, so this never blocks the UI thread and never
+    /// drops a chunk mid-escape-sequence.
+    fn send(&self, msg: LogMsg) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(msg);
+        }
     }
 }
 
-/// Truncate a log from the front (keeps only the last `keep` bytes).
-/// Returns the bytes to replay (the retained tail).
+impl Drop for AsyncPaneLog {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// How far past the cap the log may grow before the worker truncates it back, so
+/// a busy pane pays for a rewrite once per this much output rather than per read.
+const HYSTERESIS_BYTES: u64 = 2 * 1024 * 1024;
+
+/// The log worker: appends every chunk, tracks the file's size, and truncates the
+/// front of the log back to `cap` once it has grown past cap + hysteresis.
+fn write_worker(
+    path: PathBuf,
+    file: std::fs::File,
+    cap: u64,
+    rx: std::sync::mpsc::Receiver<LogMsg>,
+) {
+    use std::io::Write as _;
+
+    let mut writer = std::io::BufWriter::with_capacity(65536, file);
+    let mut written: u64 = 0;
+
+    while let Ok(msg) = rx.recv() {
+        match msg {
+            LogMsg::Write(data) => {
+                if writer.write_all(&data).is_ok() {
+                    written += data.len() as u64;
+                }
+            }
+            LogMsg::Seed(data) => {
+                if writer.write_all(&data).is_ok() {
+                    written += data.len() as u64;
+                }
+                let _ = writer.flush();
+            }
+            LogMsg::Flush => {
+                let _ = writer.flush();
+            }
+            LogMsg::FlushSync(done) => {
+                let _ = writer.flush();
+                let _ = done.try_send(());
+            }
+        }
+        if written > cap.saturating_add(HYSTERESIS_BYTES) {
+            let _ = writer.flush();
+            truncate_log_front(&path, cap);
+            if let Ok(file) = std::fs::OpenOptions::new().append(true).open(&path) {
+                writer = std::io::BufWriter::with_capacity(65536, file);
+            }
+            written = cap;
+        }
+    }
+    let _ = writer.flush();
+}
+
+/// Keep only the last `keep` bytes of a log, starting at the first newline at or
+/// after that cut, and rewrite the file atomically. Returns the retained tail, or
+/// empty when nothing was cut or the file could not be rewritten.
 pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
     let Ok(meta) = std::fs::metadata(path) else {
         return Vec::new();
@@ -405,33 +503,43 @@ pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
     if len <= keep {
         return Vec::new();
     }
-    // Read the tail, rewrite the file with just the tail.
-    let mut f = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) => return Vec::new(),
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return Vec::new();
     };
     use std::io::{Read, Seek, SeekFrom};
-    let _ = f.seek(SeekFrom::Start(len - keep));
+    if f.seek(SeekFrom::Start(len - keep)).is_err() {
+        return Vec::new();
+    }
     let mut tail = Vec::with_capacity(keep as usize);
-    let _ = f.read_to_end(&mut tail);
-    let _ = std::fs::write(path, &tail);
+    if f.read_to_end(&mut tail).is_err() {
+        return Vec::new();
+    }
+    let tail = match tail.iter().position(|&b| b == b'\n') {
+        Some(cut) => tail.split_off(cut + 1),
+        None => tail,
+    };
+    if write_atomic(path, &tail).is_err() {
+        return Vec::new();
+    }
     tail
 }
 
 /// Replay a pane's logged pty output into a fresh terminal (restores the
-/// screen AND scrollback). Oversized logs are truncated at the front first
-/// (cap in bytes). Returns the replayed bytes (caller seeds the new pane's
-/// log with them so history survives further restarts).
+/// screen AND scrollback). A log over `cap_bytes` is truncated at the front
+/// BEFORE it is read, so a capped log is never pulled into memory whole.
+/// Returns the replayed bytes (caller seeds the new pane's log with them).
 pub fn replay_pane_log(
     name: &str,
     term: &mut libghostty_vt::Terminal<'_, '_>,
     cap_bytes: u64,
 ) -> Vec<u8> {
     let path = pane_log_path(name);
-    let data = match std::fs::read(&path) {
-        Ok(d) if d.len() as u64 > cap_bytes => truncate_log_front(&path, cap_bytes),
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
+    let oversized = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > cap_bytes);
+    if oversized {
+        truncate_log_front(&path, cap_bytes);
+    }
+    let Ok(data) = std::fs::read(&path) else {
+        return Vec::new();
     };
     for chunk in data.chunks(16384) {
         let _ = term.vt_write(chunk);
@@ -451,8 +559,34 @@ mod tests {
         format!("{prefix}-{}-{}", std::process::id(), n)
     }
 
+    /// Serialises the tests that touch the shared data dir, and points the dir at
+    /// a temp tree so a test run never reads or prunes the user's own sessions.
+    fn test_env() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        isolate_data_dir();
+        guard
+    }
+
+    /// Points `XDG_DATA_HOME` at a per-process temp dir, once, before any test
+    /// reads a session.
+    fn isolate_data_dir() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = std::env::temp_dir().join(format!("ghostwave-test-{}", std::process::id()));
+            if std::fs::create_dir_all(&dir).is_err() {
+                eprintln!("ghostwave: tests could not create {}", dir.display());
+                return;
+            }
+            // SAFETY: set once, before this process reads a session; every test
+            // that touches the data dir holds the `test_env` guard first.
+            unsafe { std::env::set_var("XDG_DATA_HOME", &dir) };
+        });
+    }
+
     #[test]
     fn save_load_roundtrip() {
+        let _guard = test_env();
         let name = unique_sess("test-sess-rt");
         let state = SessionState {
             tabs: vec![TabState {
@@ -496,6 +630,7 @@ mod tests {
 
     #[test]
     fn truncate_keeps_tail() {
+        let _guard = test_env();
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("trunc-test-{}-{}.log", std::process::id(), SESS_COUNTER.fetch_add(1, Ordering::SeqCst)));
@@ -511,6 +646,7 @@ mod tests {
 
     #[test]
     fn truncate_under_cap_is_noop() {
+        let _guard = test_env();
         let dir = dir();
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("trunc-noop-{}-{}.log", std::process::id(), SESS_COUNTER.fetch_add(1, Ordering::SeqCst)));
@@ -538,8 +674,100 @@ mod tests {
 
     #[test]
     fn load_missing_returns_none() {
+        let _guard = test_env();
         let name = unique_sess("does-not-exist-zzz");
         assert!(load(&name).is_none(), "missing session should be None");
+    }
+
+    #[test]
+    fn rename_same_sanitized_stem_does_not_delete_session() {
+        let _guard = test_env();
+        let name = format!("a b {}", std::process::id());
+        save_one_pane(&name, None, None);
+        let sanitized = sanitize_name(&name);
+
+        rename(&name, &sanitized);
+
+        assert!(
+            load(&sanitized).is_some(),
+            "renaming onto the session's own sanitized stem keeps it, got {sanitized}"
+        );
+        delete(&sanitized);
+    }
+
+    #[test]
+    fn prune_logs_aborts_when_any_session_json_is_corrupt() {
+        let _guard = test_env();
+        let name = unique_sess("prune-abort");
+        save_one_pane(&name, None, None);
+        let orphan = pane_log_path(&format!("{name}-orphan.log"));
+        std::fs::create_dir_all(dir().join("panes")).unwrap();
+        std::fs::write(&orphan, b"orphaned log").unwrap();
+        let broken = sessions_dir().join(format!("broken-{}.json", std::process::id()));
+        std::fs::write(&broken, b"{ not json").unwrap();
+
+        prune_logs();
+
+        assert!(
+            orphan.exists(),
+            "pruning aborts while any session file cannot be parsed"
+        );
+        let _ = std::fs::remove_file(&broken);
+        delete(&name);
+    }
+
+    #[test]
+    fn save_does_not_unlink_unreferenced_pane_log() {
+        let _guard = test_env();
+        let name = unique_sess("save-prune");
+        save_one_pane(&name, None, None);
+        let orphan = pane_log_path(&format!("{name}-unreferenced.log"));
+        std::fs::create_dir_all(dir().join("panes")).unwrap();
+        std::fs::write(&orphan, b"still here").unwrap();
+
+        save_one_pane(&name, None, None);
+
+        assert!(orphan.exists(), "a session save must not prune pane logs");
+        let _ = std::fs::remove_file(&orphan);
+        delete(&name);
+    }
+
+    #[test]
+    fn truncate_log_front_aligns_to_newline_boundary() {
+        let _guard = test_env();
+        let dir = dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!(
+            "trunc-nl-{}-{}.log",
+            std::process::id(),
+            SESS_COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        let mut written = Vec::new();
+        for line in 0..2000 {
+            written.extend_from_slice(format!("héllo-{line}-日本語\n").as_bytes());
+        }
+        std::fs::write(&path, &written).unwrap();
+
+        let tail = truncate_log_front(&path, 4096);
+
+        assert!(!tail.is_empty(), "an oversized log is truncated");
+        assert!(
+            written.ends_with(&tail),
+            "the kept bytes are a suffix of the log"
+        );
+        let cut = written.len() - tail.len();
+        assert_eq!(
+            written[cut - 1],
+            b'\n',
+            "the log starts again after a newline"
+        );
+        assert!(std::str::from_utf8(&tail).is_ok(), "no UTF-8 char is split");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            tail,
+            "the file holds exactly the kept tail"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Saves a one-pane session under `name`; the caller deletes it.
@@ -570,6 +798,7 @@ mod tests {
 
     #[test]
     fn a_durable_pane_makes_the_session_durable() {
+        let _guard = test_env();
         let name = unique_sess("test-kind-durable");
         save_one_pane(&name, Some("ssh"), Some(durable_spec("prod")));
         assert_eq!(remote_kind(&name), Some(RemoteKind::Durable));
@@ -579,6 +808,7 @@ mod tests {
 
     #[test]
     fn a_plain_ssh_pane_is_ssh_and_not_durable() {
+        let _guard = test_env();
         let name = unique_sess("test-kind-plain");
         save_one_pane(&name, Some("ssh"), None);
         assert_eq!(remote_kind(&name), Some(RemoteKind::PlainSsh));
@@ -588,6 +818,7 @@ mod tests {
 
     #[test]
     fn neither_pane_kind_is_neither() {
+        let _guard = test_env();
         let name = unique_sess("test-kind-none");
         save_one_pane(&name, None, None);
         assert_eq!(remote_kind(&name), None, "a local shell is neither kind");
@@ -599,8 +830,9 @@ mod tests {
 
     #[test]
     fn all_remote_specs_lists_a_durable_binding() {
-        // The real data dir may hold the owner's sessions, so this asserts
-        // membership, never list equality.
+        let _guard = test_env();
+        // Other tests share this temp data dir, so this asserts membership, never
+        // list equality.
         let name = unique_sess("test-all-specs");
         save_one_pane(&name, Some("ssh"), Some(durable_spec("all-specs-host")));
         assert!(
@@ -616,6 +848,7 @@ mod tests {
 
     #[test]
     fn a_saved_session_is_found_by_the_host_it_binds() {
+        let _guard = test_env();
         let host = unique_sess("bound-host");
         let name = unique_sess("test-session-of-host");
         let unbound = unique_sess("test-unbound-host");
@@ -640,6 +873,7 @@ mod tests {
 
     #[test]
     fn a_mixed_session_is_not_pure_remote() {
+        let _guard = test_env();
         let name = unique_sess("test-mixed-purity");
         let host = unique_sess("mixed-host");
         let pane = |remote: Option<crate::term::RemoteSpec>, program: Option<&str>, log: String| PaneState {
