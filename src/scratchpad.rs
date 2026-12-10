@@ -7,9 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use ghostwave::theme::{STATUS_BAR_H, TAB_BAR_H};
 pub use ghostwave::layout::FloatOrigin;
-use ghostwave::layout::SplitDir;
+use ghostwave::theme::{STATUS_BAR_H, TAB_BAR_H};
+use iced::widget::pane_grid;
 use iced::{Point, Rectangle, Size};
 
 use crate::app::{AppState, GridPane};
@@ -318,9 +318,16 @@ impl ScratchpadState {
             .map(|f| f.pane)
     }
 
-    /// Records the current window size for overlay computations.
+    /// Records the current window size, re-placing the open scratchpad and
+    /// clamping every float inside the new bounds.
     pub fn set_window_size(&mut self, size: Size) {
         self.last_window_size = Some(size);
+        if self.is_open {
+            self.rect = Some(self.geometry.compute_rect(size));
+        }
+        for float in &mut self.floating {
+            float.rect = clamp_rect_to_window(float.rect, size);
+        }
     }
 
     /// Resolves the current window dimensions from recorded state or pane bounds.
@@ -422,24 +429,33 @@ impl ScratchpadState {
     }
 
     /// Detaches a pane into a float with the given bounds and origin tracking.
+    ///
+    /// A pane that is already floating is updated in place, so its position in
+    /// [`Self::floating`] — and the focus index that names it — does not move.
     pub fn to_float(&mut self, pane: PaneId, bounds: Rectangle, origin: Option<FloatOrigin>) {
         self.next_z_index += 1;
         let z = self.next_z_index;
-        if let Some(existing) = self.floating.iter_mut().find(|f| f.pane == pane) {
-            existing.rect = bounds;
-            existing.origin = origin;
-            existing.hidden = false;
-            existing.z_index = z;
-        } else {
-            self.floating.push(FloatingPane {
-                pane,
-                rect: bounds,
-                origin,
-                hidden: false,
-                z_index: z,
-            });
-        }
-        self.focused_float = Some(self.floating.len() - 1);
+        let index = match self.floating.iter().position(|float| float.pane == pane) {
+            Some(index) => {
+                let float = &mut self.floating[index];
+                float.rect = bounds;
+                float.origin = origin;
+                float.hidden = false;
+                float.z_index = z;
+                index
+            }
+            None => {
+                self.floating.push(FloatingPane {
+                    pane,
+                    rect: bounds,
+                    origin,
+                    hidden: false,
+                    z_index: z,
+                });
+                self.floating.len() - 1
+            }
+        };
+        self.focused_float = Some(index);
     }
 
     /// Floats the focused pane out of its grid cell, or embeds it back if it is
@@ -447,83 +463,154 @@ impl ScratchpadState {
     ///
     /// A floated pane keeps its place in `tab.panes` but loses its grid cell, so
     /// the grid stops painting it and the float layer takes over — the same split
-    /// of duties the scratchpad uses. Embedding reverses it: the float is dropped
-    /// and the pane splits back in beside the focused cell. The origin a float was
-    /// created from is not kept, which matches the reference's behaviour when its
-    /// recorded origin has gone stale.
+    /// of duties the scratchpad uses. Floating one member of a stack leaves its
+    /// siblings in their cell; the last pane of a tab is refused, because a tab
+    /// with no tiled pane has nothing left to draw the layout around.
     pub fn toggle_float_pane(&mut self, app: &mut AppState) {
         let tab_index = app.active_tab;
         let Some(active) = active_pane_id(app) else {
             return;
         };
-        if self.floating.iter().any(|float| float.pane == active) {
-            self.floating.retain(|float| float.pane != active);
-            self.focused_float = None;
-            {
-                let tab = &mut app.tabs[tab_index];
-                if let Some(target) = tab.focused() {
-                    tab.grid.split(
-                        iced::widget::pane_grid::Axis::Vertical,
-                        target,
-                        crate::app::GridPane::single(active),
-                    );
-                }
-            }
-            app.toast("floating pane embedded");
+        if self.is_floating(active) {
+            self.embed_into_grid(active, app);
             return;
         }
         let rect = self.geometry.compute_rect(self.window_size(app));
+        let Some(cell) = app.tabs[tab_index]
+            .index_of(active)
+            .and_then(|index| app.tabs[tab_index].handle(index))
+        else {
+            return;
+        };
+        let stacked = app.tabs[tab_index]
+            .grid
+            .get(cell)
+            .is_some_and(|grid_pane| grid_pane.panes.len() > 1);
+        if !stacked && app.tabs[tab_index].grid.len() <= 1 {
+            app.toast("cannot float the only pane in a tab");
+            return;
+        }
         {
             let tab = &mut app.tabs[tab_index];
-            if let Some(index) = tab.index_of(active) {
-                if let Some(cell) = tab.handle(index) {
-                    let _ = tab.grid.close(cell);
+            if stacked {
+                if let Some(grid_pane) = tab.grid.get_mut(cell)
+                    && let Some(pos) = grid_pane.panes.iter().position(|id| *id == active)
+                {
+                    grid_pane.panes.remove(pos);
+                    grid_pane.active = grid_pane.active.min(grid_pane.panes.len() - 1);
                 }
+            } else {
+                let _ = tab.grid.close(cell);
             }
         }
         self.to_float(active, rect, None);
+        app.relayout();
         app.toast("floating pane (the same bind embeds it again)");
     }
 
+    /// Puts a floating pane back into the active tab's grid and drops its float.
+    ///
+    /// The float has no cell of its own, so `tab.focused()` is `None` while it
+    /// holds the keys: the pane then splits beside any cell, and a grid left
+    /// without one is rebuilt around it. The pane is focused afterwards, so the
+    /// keys stay in it.
+    fn embed_into_grid(&mut self, pane: PaneId, app: &mut AppState) {
+        self.floating.retain(|float| float.pane != pane);
+        self.focused_float = None;
+        let tab = &mut app.tabs[app.active_tab];
+        let target = tab
+            .focused()
+            .or_else(|| tab.grid.iter().next().map(|(cell, _)| *cell));
+        match target {
+            Some(target) => {
+                let _ = tab
+                    .grid
+                    .split(pane_grid::Axis::Vertical, target, GridPane::single(pane));
+            }
+            None => tab.grid = pane_grid::State::new(GridPane::single(pane)).0,
+        }
+        if let Some(index) = tab.index_of(pane) {
+            tab.active = index;
+        }
+        app.toast("floating pane embedded");
+        app.relayout();
+    }
+
     /// Hides or shows the focused floating pane.
+    ///
+    /// Hiding the float that holds the keys moves the tab's focus to a tiled
+    /// cell, so typing cannot land in a pane that is not drawn.
     pub fn toggle_hide_float(&mut self, app: &mut AppState) {
         let Some(active) = active_pane_id(app) else {
             return;
         };
-        match self.floating.iter_mut().find(|float| float.pane == active) {
-            Some(float) => {
-                float.hidden = !float.hidden;
-                let hidden = float.hidden;
-                app.toast(if hidden {
-                    "floating pane hidden"
-                } else {
-                    "floating pane shown"
-                });
+        let Some(index) = self.floating.iter().position(|float| float.pane == active) else {
+            app.toast("no floating pane here (float one first)");
+            return;
+        };
+        self.floating[index].hidden = !self.floating[index].hidden;
+        let hidden = self.floating[index].hidden;
+        if hidden {
+            let tiled = app.tabs[app.active_tab].grid.iter().find_map(|(_, cell)| {
+                let id = cell.active_id()?;
+                (!self.is_floating(id)).then_some(id)
+            });
+            if let Some(index) = tiled.and_then(|id| app.tabs[app.active_tab].index_of(id)) {
+                app.focus(index);
             }
-            None => app.toast("no floating pane here (float one first)"),
         }
+        app.toast(if hidden {
+            "floating pane hidden"
+        } else {
+            "floating pane shown"
+        });
     }
 
-    /// Focuses the next floating pane of this tab, showing it if it was hidden.
+    /// Focuses the next floating pane of the active tab, showing it if it was hidden.
+    ///
+    /// Only floats whose pane the active tab still holds are candidates, so a
+    /// float left behind by another tab never takes the keys. The chosen float
+    /// is raised above every other float.
     pub fn cycle_float(&mut self, app: &mut AppState) {
-        if self.floating.is_empty() {
+        let candidates: Vec<usize> = {
+            let tab = &app.tabs[app.active_tab];
+            self.floating
+                .iter()
+                .enumerate()
+                .filter(|(_, float)| tab.index_of(float.pane).is_some())
+                .map(|(index, _)| index)
+                .collect()
+        };
+        if candidates.is_empty() {
             app.toast("no floating panes");
             return;
         }
-        let current =
-            active_pane_id(app).and_then(|id| self.floating.iter().position(|f| f.pane == id));
-        let next = match current {
-            Some(index) => (index + 1) % self.floating.len(),
-            None => 0,
+        let current = active_pane_id(app)
+            .and_then(|id| self.floating.iter().position(|float| float.pane == id));
+        let next = match current.and_then(|index| candidates.iter().position(|&i| i == index)) {
+            Some(pos) => candidates[(pos + 1) % candidates.len()],
+            None => candidates[0],
         };
-        self.floating[next].hidden = false;
+        self.next_z_index += 1;
+        let z = self.next_z_index;
+        let float = &mut self.floating[next];
+        float.hidden = false;
+        float.z_index = z;
+        let pane = float.pane;
         self.focused_float = Some(next);
-        let pane = self.floating[next].pane;
-        let index = app.tabs[app.active_tab].index_of(pane);
-        if let Some(index) = index {
-            app.focus_index(index);
+        if let Some(index) = app.tabs[app.active_tab].index_of(pane) {
+            app.focus(index);
         }
         app.toast(format!("floating pane {}", next + 1));
+    }
+
+    /// Drops the floats of panes that have left the workspace, keeping the focus
+    /// index pointing at the same float it named before.
+    pub fn forget_panes(&mut self, gone: &[PaneId]) {
+        let focused = self.focused_float_id();
+        self.floating.retain(|float| !gone.contains(&float.pane));
+        self.focused_float =
+            focused.and_then(|id| self.floating.iter().position(|float| float.pane == id));
     }
 
     /// Re-attaches a floating pane back into the pane grid, returning its stored layout origin if tracked.
@@ -542,67 +629,6 @@ impl ScratchpadState {
             }
         }
         removed.origin
-    }
-
-    /// Embeds a floating pane back into the application's active tab grid.
-    pub fn embed_into(&mut self, pane: PaneId, app: &mut AppState) -> bool {
-        let origin = self.embed(pane);
-        let tab = &mut app.tabs[app.active_tab];
-        if tab.shared(pane).is_none() {
-            return false;
-        }
-        if let Some(target) = tab.focused() {
-            let dir = match &origin {
-                Some(FloatOrigin::Split { dir, .. }) => *dir,
-                _ => SplitDir::Horizontal,
-            };
-            let axis = crate::panes_grid::axis(dir);
-            let _ = tab.grid.split(axis, target, GridPane::single(pane));
-        } else {
-            tab.grid = iced::widget::pane_grid::State::new(GridPane::single(pane)).0;
-        }
-        if let Some(idx) = tab.index_of(pane) {
-            tab.active = idx;
-        }
-        app.toast("pane embedded");
-        app.relayout();
-        true
-    }
-
-    /// Cycles through hidden/shown floating panes in forward sequence (Zellij-style `E`).
-    ///
-    /// Reveals the selected floating pane if it was hidden, raises its z-index, and
-    /// returns its `PaneId`.
-    pub fn cycle_floats(&mut self) -> Option<PaneId> {
-        if self.floating.is_empty() {
-            return None;
-        }
-        let next_idx = match self.focused_float {
-            Some(idx) => (idx + 1) % self.floating.len(),
-            None => 0,
-        };
-        self.floating[next_idx].hidden = false;
-        self.next_z_index += 1;
-        self.floating[next_idx].z_index = self.next_z_index;
-        self.focused_float = Some(next_idx);
-        Some(self.floating[next_idx].pane)
-    }
-
-    /// Cycles through hidden/shown floating panes in reverse sequence.
-    pub fn cycle_floats_prev(&mut self) -> Option<PaneId> {
-        if self.floating.is_empty() {
-            return None;
-        }
-        let len = self.floating.len();
-        let next_idx = match self.focused_float {
-            Some(idx) => (idx + len - 1) % len,
-            None => 0,
-        };
-        self.floating[next_idx].hidden = false;
-        self.next_z_index += 1;
-        self.floating[next_idx].z_index = self.next_z_index;
-        self.focused_float = Some(next_idx);
-        Some(self.floating[next_idx].pane)
     }
 
     /// Toggles the hidden state of a floating pane (Zellij-style `e`).
@@ -732,6 +758,7 @@ pub fn float_origins_eq(a: &FloatOrigin, b: &FloatOrigin) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ghostwave::layout::SplitDir;
 
     #[test]
     fn test_scratchpad_toggle_state() {
@@ -845,12 +872,6 @@ mod tests {
         state.toggle_hide(p1);
         assert!(state.find_float(p1).unwrap().hidden);
 
-        let focused = state.cycle_floats();
-        assert!(focused.is_some());
-        assert!(!state.find_float(p1).unwrap().hidden || !state.find_float(p2).unwrap().hidden);
-
-        state.toggle_hide(p1);
-        assert!(state.find_float(p1).unwrap().hidden);
         assert!(state.reveal(p1));
         assert!(!state.find_float(p1).unwrap().hidden);
     }
@@ -924,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cycle_floats_ordering_and_z_index() {
+    fn test_revealing_a_float_raises_it_above_the_others() {
         let mut state = ScratchpadState::new();
         let p1 = PaneId(10);
         let p2 = PaneId(20);
@@ -933,17 +954,14 @@ mod tests {
         state.to_float(p1, rect, None);
         state.to_float(p2, rect, None);
 
-        let initial_z = state.find_float(p1).unwrap().z_index;
+        let z1 = state.find_float(p1).unwrap().z_index;
+        let z2 = state.find_float(p2).unwrap().z_index;
+        assert!(z2 > z1, "the later float starts on top");
 
-        let next1 = state.cycle_floats();
-        assert!(next1.is_some());
-        let z1 = state.find_float(next1.unwrap()).unwrap().z_index;
-        assert!(z1 > initial_z);
-
-        let next2 = state.cycle_floats();
-        assert!(next2.is_some());
-        let z2 = state.find_float(next2.unwrap()).unwrap().z_index;
-        assert!(z2 > z1);
+        assert!(state.reveal(p1));
+        let raised = state.find_float(p1).unwrap().z_index;
+        assert!(raised > z2, "revealing a float puts it above every other");
+        assert_eq!(state.focused_float_id(), Some(p1));
     }
 
     #[test]
@@ -1021,7 +1039,10 @@ mod tests {
             state.scratchpad.floating.is_empty(),
             "the pane was not embedded"
         );
-        assert!(in_grid(&state, floated), "the pane did not return to the grid");
+        assert!(
+            in_grid(&state, floated),
+            "the pane did not return to the grid"
+        );
     }
 
     #[test]
@@ -1058,7 +1079,10 @@ mod tests {
             in_grid(&state, sibling),
             "floating one member dropped its stacked sibling"
         );
-        assert!(!in_grid(&state, stacked), "the float still holds a grid cell");
+        assert!(
+            !in_grid(&state, stacked),
+            "the float still holds a grid cell"
+        );
     }
 
     #[test]
