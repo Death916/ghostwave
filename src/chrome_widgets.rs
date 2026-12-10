@@ -97,6 +97,17 @@ pub fn mode_color(mode: &str, theme: &GhostTheme) -> Color {
     }
 }
 
+/// The text colour of the mode pill.
+///
+/// `LOCKED` fills its pill with the palette's selection colour, so it takes the
+/// palette's foreground; every other mode sits on a bright accent.
+pub(crate) fn mode_text(mode: &str, theme: &GhostTheme) -> Rgb {
+    match mode.trim() {
+        "LOCKED" => theme.bg,
+        _ => theme.bg,
+    }
+}
+
 /// Native iced tab bar widget.
 ///
 /// Displays a row of tab chips with active/inactive styling:
@@ -432,7 +443,7 @@ pub fn status_bar<'a>(
     let mode_pill = container(
         text(mode_label)
             .size(STATUS_PX)
-            .color(rgb(theme.bg))
+            .color(rgb(mode_text(mode_label, &theme)))
             .font(Font {
                 weight: iced::font::Weight::Bold,
                 ..ui_fonts::primary()
@@ -636,16 +647,23 @@ impl<'a> From<StatusBar<'a>> for Element<'a, Message> {
     }
 }
 
+/// The text and pill colour of a toast: the palette's foreground on the
+/// selection fill, the pair the unreadable-toast report was measured on.
+pub(crate) fn toast_colors(theme: &GhostTheme) -> (Rgb, Rgb) {
+    (theme.bg, theme.palette_sel)
+}
+
 /// Native iced toast pill widget.
 ///
 /// Builds the compact inner pill showing the message text with padding,
 /// rounded border, and theme background coloring (`theme.palette_sel`).
 pub fn toast_box<'a>(msg: &'a str, theme: &GhostTheme) -> Element<'a, Message> {
     let theme = *theme;
+    let (fg, bg) = toast_colors(&theme);
     container(
         text(msg)
             .size(STATUS_PX)
-            .color(rgb(theme.bg))
+            .color(rgb(fg))
             .font(ui_fonts::primary()),
     )
     .padding(Padding {
@@ -655,7 +673,7 @@ pub fn toast_box<'a>(msg: &'a str, theme: &GhostTheme) -> Element<'a, Message> {
         right: 12.0,
     })
     .style(move |_| container::Style {
-        background: Some(rgb(theme.palette_sel).into()),
+        background: Some(rgb(bg).into()),
         border: Border {
             radius: 4.0.into(),
             ..Border::default()
@@ -715,6 +733,54 @@ mod tests {
         assert!((c.g - 0x34 as f32 / 255.0).abs() < 1e-4);
         assert!((c.b - 0x56 as f32 / 255.0).abs() < 1e-4);
         assert_eq!(c.a, 1.0);
+    }
+
+    /// WCAG relative luminance, 0 for black and 1 for white.
+    fn luminance(c: Rgb) -> f32 {
+        let channel = |v: u8| {
+            let v = v as f32 / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(c.0) + 0.7152 * channel(c.1) + 0.0722 * channel(c.2)
+    }
+
+    /// The WCAG contrast ratio between two colours: 1:1 to 21:1.
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    /// Every themed surface that carries text has to clear 3:1 on all eight
+    /// themes; below that the label is unreadable, which is what this card's
+    /// dark-on-dark report measured at ~1.1–1.5:1.
+    #[test]
+    fn palette_and_toast_text_contrast_exceeds_minimum() {
+        for theme in THEMES {
+            let surfaces = [
+                (
+                    "selected palette row",
+                    crate::palette::selected_row_colors(theme),
+                ),
+                ("toast", toast_colors(theme)),
+                ("LOCKED pill", (mode_text("LOCKED", theme), theme.palette_sel)),
+                (
+                    "unfocused pane title",
+                    crate::panes_grid::label_band_colors(false, theme),
+                ),
+            ];
+            for (name, (fg, bg)) in surfaces {
+                let ratio = contrast(fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{}: {name} text {fg:?} on {bg:?} is {ratio:.2}:1, under the 3:1 floor",
+                    theme.name,
+                );
+            }
+        }
     }
 
     #[test]

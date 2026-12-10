@@ -1401,6 +1401,29 @@ mod tests {
         (raster, stats)
     }
 
+    /// An OSC 11 background override is the pane's background: the body is
+    /// painted with the terminal's own colour, not the theme's.
+    #[test]
+    fn an_osc11_background_paints_the_pane_body() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 20.0,
+            baseline: 15.0,
+        };
+        let want = (0x12u8, 0x34, 0x56);
+        let mut pane = headless_pane(20, 4, cell);
+        pane.ingest(b"\x1b]11;rgb:12/34/56\x07");
+        let raster = rasterise(&mut pane, Size::new(200.0, 80.0), cell, 1.0);
+
+        let (x, y) = (190, 70);
+        assert_eq!(
+            raster.at(x, y),
+            want,
+            "the pane body at ({x}, {y}) is {:?}, not the OSC 11 background {want:?}",
+            raster.at(x, y),
+        );
+    }
+
     /// The cursor the render state reports, after an update.
     fn reported_cursor(pane: &mut Pane) -> Option<(u16, u16)> {
         let snapshot = pane

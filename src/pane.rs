@@ -964,6 +964,50 @@ mod tests {
         assert_eq!(dims, cell_dims(crate::FONT_BYTES, 14.0, 2.0));
     }
 
+    /// A pane that never sees an OSC 12 draws the theme's cursor: `apply_theme`
+    /// leaves the theme colour as the terminal's default cursor colour.
+    #[test]
+    fn apply_theme_sets_the_default_cursor_colour() {
+        let id = PaneId(0x9a01);
+        let term = TermPane::new(
+            20,
+            4,
+            CellDims {
+                w: 10.0,
+                h: 20.0,
+                baseline: 15.0,
+            },
+            None,
+            &[],
+            None,
+            1000,
+            1 << 20,
+            false,
+            None,
+        )
+        .expect("a terminal");
+        let mut pane = Pane {
+            id,
+            term,
+            scratch: RenderScratch::new().expect("render scratch"),
+            dirty: false,
+            last_bounds: None,
+            rx: crate::pty_bridge::idle(id),
+            cached_title: String::new(),
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        pane.apply_theme(&theme);
+        assert_eq!(
+            pane.term.term.default_cursor_color().expect("a colour"),
+            Some(libghostty_vt::style::RgbColor {
+                r: theme.cursor.0,
+                g: theme.cursor.1,
+                b: theme.cursor.2,
+            }),
+            "the theme's cursor colour is the terminal's default",
+        );
+    }
+
     #[test]
     fn test_shorten_home() {
         if let Ok(home) = std::env::var("HOME") {
