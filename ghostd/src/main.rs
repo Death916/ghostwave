@@ -11,7 +11,7 @@ use std::{
     },
     path::Path,
     sync::{
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc,
         Arc, Mutex,
     },
@@ -28,14 +28,28 @@ use nix::{
 };
 
 use ghostd::{
-    bind_listener, clear_tombstone, daemonize, dcs_size_msg, die, fd_poll, fd_read, gdbg,
-    install_term_handler, is_killed, kill_child_group, killed_path, log_path, marker_state, pid_gone,
-    probe_session, read_pidfile, recover_session, remove_state_if_owned, replay_tail,
+    bind_listener, clear_tombstone, daemonize, dcs_size_msg, die, fd_poll, fd_poll_write, fd_read,
+    gdbg, install_term_handler, is_killed, kill_child_group, killed_path, log_path, marker_state,
+    pid_gone, probe_session, read_pidfile, recover_session, remove_state_if_owned, replay_tail,
     set_nonblock, set_term_size, socket_path, spawn_child, state_dir, term_size,
     truncate_log_front, write_all_blocking, write_pidfile, write_tombstone, write_tombstone_none,
     ATTACH_ENDED, ATTACH_KILLED, ATTACH_NO_SESSION, ATTACH_WEDGED, Cleared, DEFAULT_FIRST_ATTACH_SECS,
     DEFAULT_LOG_CAP_MB, KILL_SUPERSEDED, MarkerState, Probe, REPLAY_TAIL_BYTES, TERM_REQUESTED, VERSION,
 };
+
+/// How far past `--log-cap-mb` the ring log may grow before it is truncated, and
+/// the low-water mark it is truncated to: a cap that truncates per read rewrites
+/// tens of MiB per keystroke, so the write between two truncations is amortised.
+const LOG_TRUNCATE_SLACK: u64 = 2 * 1024 * 1024;
+
+/// The DCS introducer a ghostwave client sends to resize: `ESC P gw-size `.
+const GW_SIZE_HEAD: &[u8] = b"\x1bPgw-size ";
+
+/// Longest DCS the relay buffers; a `gw-size` message is far shorter.
+const DCS_MAX: usize = 64;
+
+/// How long a buffered DCS waits for its next byte before a lone Esc is sent on.
+const DCS_WAIT_MS: i32 = 15;
 
 fn eprintln_exit(msg: &str) -> ! {
     eprintln!("ghostd: {msg}");
@@ -51,13 +65,19 @@ fn eprintln_exit(msg: &str) -> ! {
 /// would name a file outside the state dir and let a kill remove, tombstone or
 /// signal another session's state.
 fn valid_session_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('/')
+    !name.is_empty() && !name.contains('/') && !name.contains('\0') && name != "." && name != ".."
 }
 
 /// Accept loop. `tx` is where pty output is published for the client.
-fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_secs: u64) {
+fn accept_loop(
+    listener: UnixListener,
+    name: &str,
+    cmd: &[String],
+    log_cap: u64,
+    first_attach_secs: u64,
+) {
     let log_file = log_path(name);
-    let (pty_fd, child_pid) = spawn_child(&[]);
+    let (pty_fd, child_pid) = spawn_child(cmd);
     // Two-line pidfile (daemon, then the pty child), written atomically: `kill`
     // and `recover_session` both read it to decide whose state this is, and a
     // half-written file names no owner at all.
@@ -67,7 +87,9 @@ fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_se
 
     let client_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>> = Arc::new(Mutex::new(None));
     let started = Instant::now();
-    let mut ever_attached = false;
+    // Only a real attach sets this: a probe (`new`, `attach`'s liveness check)
+    // must not keep a session alive or count as the client that joined it.
+    let ever_attached = Arc::new(AtomicBool::new(false));
 
     // Main loop: drain the pty (always — even with no client, so output is
     // logged and children never stall), accept clients.
@@ -77,7 +99,8 @@ fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_se
             break;
         }
         // First-attach safeguard: a session nobody ever joined goes away.
-        if !ever_attached && started.elapsed().as_secs() >= first_attach_secs {
+        let unattached = !ever_attached.load(Ordering::SeqCst);
+        if unattached && started.elapsed().as_secs() >= first_attach_secs {
             break;
         }
         let ready = match fd_poll(&mut [(pty_fd, true), (listener.as_raw_fd(), true)], 200) {
@@ -88,22 +111,19 @@ fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_se
         if ready.contains(&1) {
             match listener.accept() {
                 Ok((stream, _)) => {
-                    if ever_attached && client_tx.lock().unwrap().is_some() {
+                    if ever_attached.load(Ordering::SeqCst) && client_tx.lock().unwrap().is_some() {
                         let _ = write_all_blocking(
                             stream.as_raw_fd(),
                             b"busy: another client is attached\n",
                         );
                     } else {
-                        ever_attached = true;
                         let tx = client_tx.clone();
                         let log_file = log_file.clone();
                         let name_owned = name.to_string();
-                        gdbg(
-                            "daemon",
-                            &format!("{name}: accepted client (ever_attached={ever_attached})"),
-                        );
+                        let attached = Arc::clone(&ever_attached);
+                        gdbg("daemon", &format!("{name}: accepted client"));
                         std::thread::spawn(move || {
-                            handle_client(stream, &name_owned, &log_file, pty_fd, tx)
+                            handle_client(stream, &name_owned, &log_file, pty_fd, tx, &attached)
                         });
                     }
                 }
@@ -118,14 +138,14 @@ fn accept_loop(listener: UnixListener, name: &str, log_cap: u64, first_attach_se
                 }
                 Ok(n) => {
                     let chunk = &pty_read_buf[..n];
-                    log_bytes += chunk.len() as u64;
-                    if log_bytes > log_cap {
+                    if log_bytes + chunk.len() as u64 > log_cap + LOG_TRUNCATE_SLACK {
                         let _ = log.flush();
-                        truncate_log_front(&log_file, log_cap);
-                        log_bytes = log_cap;
+                        truncate_log_front(&log_file, log_cap * 3 / 4);
                         log = OpenOptions::new().create(true).append(true).open(&log_file).unwrap_or(log);
+                        log_bytes = fs::metadata(&log_file).map(|m| m.len()).unwrap_or(0);
                     }
                     let _ = log.write_all(chunk);
+                    log_bytes += chunk.len() as u64;
                     if let Some(tx) = client_tx.lock().unwrap().as_ref() {
                         let _ = tx.send(chunk.to_vec());
                     }
@@ -159,6 +179,7 @@ fn handle_client(
     log_file: &Path,
     pty_fd: i32,
     tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    ever_attached: &AtomicBool,
 ) {
     set_nonblock(stream.as_raw_fd());
     // Blocking dup for writes to the pty (client thread only; auto-closes on drop).
@@ -201,6 +222,10 @@ fn handle_client(
         return;
     }
     let line = String::from_utf8_lossy(&first_line);
+    if line.trim() == "PING" {
+        let _ = write_all_blocking(stream.as_raw_fd(), b"OK\n");
+        return;
+    }
     if let Some(rest) = line.strip_prefix("SIZE ") {
         let mut it = rest.trim().split(' ');
         if let (Some(c), Some(r)) = (it.next(), it.next()) {
@@ -212,6 +237,7 @@ fn handle_client(
         gdbg("daemon", &format!("{name}: bad SIZE line {line:?}"));
         return;
     }
+    ever_attached.store(true, Ordering::SeqCst);
 
     // 2. ACK so attach/probe know the daemon is alive. (New protocol:
     //    a wedged daemon never answers, which lets attach fail fast and
@@ -239,55 +265,37 @@ fn handle_client(
     let mut read_buf = [0u8; 32768];
 
     loop {
-        let ready = match fd_poll(&mut [(stream.as_raw_fd(), true)], 100) {
+        let timeout_ms = if in_dcs { DCS_WAIT_MS } else { 100 };
+        let ready = match fd_poll(&mut [(stream.as_raw_fd(), true)], timeout_ms) {
             Ok(r) => r,
             Err(Errno::EINTR) => continue,
             Err(_) => break,
         };
-        let stream_ready = ready.contains(&0);
-
-        // Client -> pty (strip DCS size messages). Only `ESC P` (DCS
-        // introducer) starts a size message — ANY other ESC byte is a
-        // normal escape sequence (arrows = `ESC [ A`, etc.) and must pass
-        // through, or interactive TUI apps freeze on mangled input.
-        if stream_ready {
+        if ready.is_empty() && in_dcs && dcs_buf.len() == 1 && dcs_buf[0] == 0x1b {
+            pty_out.push(0x1b);
+            in_dcs = false;
+            dcs_buf.clear();
+        }
+        if ready.contains(&0) {
             match fd_read(stream.as_raw_fd(), &mut read_buf) {
-                Ok(0) | Err(Errno::EAGAIN) => {}
+                Ok(0) => break,
                 Ok(n) => {
                     for &b in &read_buf[..n] {
                         if in_dcs {
-                            if dcs_buf.len() == 1 && b != b'P' {
-                                // ESC followed by anything but 'P': not a
-                                // DCS — emit the ESC and re-handle `b`.
-                                pty_out.push(0x1b);
+                            dcs_buf.push(b);
+                            let complete = dcs_buf.len() >= 2
+                                && b == b'\\'
+                                && dcs_buf[dcs_buf.len() - 2] == 0x1b;
+                            if complete {
+                                if !apply_size_message(&dcs_buf, pty_write.as_raw_fd()) {
+                                    pty_out.extend_from_slice(&dcs_buf);
+                                }
                                 in_dcs = false;
                                 dcs_buf.clear();
-                                if b == 0x1b {
-                                    in_dcs = true;
-                                    dcs_buf.push(b);
-                                } else {
-                                    pty_out.push(b);
-                                }
-                            } else {
-                                dcs_buf.push(b);
-                                if dcs_buf.len() > 64 {
-                                    in_dcs = false;
-                                    dcs_buf.clear();
-                                } else if b == b'\\' && dcs_buf.len() >= 2 && dcs_buf[dcs_buf.len() - 2] == 0x1b {
-                                    // complete DCS: \x1bPgw-size <c> <r>\x1b\
-                                    if let Some(rest) = dcs_buf.strip_prefix(b"Pgw-size ") {
-                                        let s = String::from_utf8_lossy(rest);
-                                        let s = s.trim_end_matches('\x1b').trim();
-                                        let mut it = s.split(' ');
-                                        if let (Some(c), Some(r)) = (it.next(), it.next()) {
-                                            if let (Ok(c), Ok(r)) = (c.parse::<u16>(), r.parse::<u16>()) {
-                                                set_term_size(pty_write.as_raw_fd(), c, r);
-                                            }
-                                        }
-                                    }
-                                    in_dcs = false;
-                                    dcs_buf.clear();
-                                }
+                            } else if dcs_buf.len() > DCS_MAX || !could_be_gw_size(&dcs_buf) {
+                                pty_out.extend_from_slice(&dcs_buf);
+                                in_dcs = false;
+                                dcs_buf.clear();
                             }
                         } else if b == 0x1b {
                             in_dcs = true;
@@ -297,26 +305,14 @@ fn handle_client(
                             pty_out.push(b);
                         }
                     }
-                    // Flush to the pty (blocking fd: backpressure is fine).
-                    if !pty_out.is_empty() {
-                        let _ = write_all_blocking(pty_write.as_raw_fd(), &pty_out);
-                        pty_out.clear();
-                    }
                 }
-                Err(_) => return,
+                Err(Errno::EAGAIN) => {}
+                Err(_) => break,
             }
         }
-        // Stream closed -> client gone; daemon keeps the session alive.
-        if stream_ready
-            && !fd_poll(&mut [(stream.as_raw_fd(), true)], 0)
-                .map(|r| r.is_empty())
-                .unwrap_or(false)
-        {
-            // POLLHUP/POLLERR without readable data: socket closed.
-            let mut probe = [0u8; 1];
-            if matches!(fd_read(stream.as_raw_fd(), &mut probe), Ok(0)) {
-                break;
-            }
+        if !pty_out.is_empty() {
+            let _ = write_all_blocking(pty_write.as_raw_fd(), &pty_out);
+            pty_out.clear();
         }
 
         // Pty -> client (drain the channel; the main loop feeds it).
@@ -337,11 +333,43 @@ fn handle_client(
             while let Ok(chunk) = rxc.try_recv() {
                 client_out.extend_from_slice(&chunk);
             }
-            let _ = stream.write_all(&client_out);
+            let _ = write_all_blocking(stream.as_raw_fd(), &client_out);
             break;
         }
     }
     *tx.lock().unwrap() = None;
+}
+
+/// Whether `buf` can still grow into a `gw-size` message; false means junk that
+/// belongs on the pty.
+fn could_be_gw_size(buf: &[u8]) -> bool {
+    if buf.len() <= GW_SIZE_HEAD.len() {
+        GW_SIZE_HEAD.starts_with(buf)
+    } else {
+        buf.starts_with(GW_SIZE_HEAD)
+    }
+}
+
+/// Apply `ESC P gw-size <cols> <rows> ESC \` to `pty_fd`; whether `bytes` was one.
+fn apply_size_message(bytes: &[u8], pty_fd: i32) -> bool {
+    let Some(params) = bytes.strip_prefix(GW_SIZE_HEAD) else {
+        return false;
+    };
+    let Some(params) = params.strip_suffix(b"\x1b\\") else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(params);
+    let mut it = text.split_whitespace();
+    match (it.next(), it.next(), it.next()) {
+        (Some(c), Some(r), None) => match (c.parse::<u16>(), r.parse::<u16>()) {
+            (Ok(c), Ok(r)) => {
+                set_term_size(pty_fd, c, r);
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,40 +447,29 @@ fn cmd_new(name: &str, cmd: &[String], log_cap: u64, first_attach_secs: u64, for
         "new",
         &format!("{name}: daemon up (pid {})", nix::unistd::getpid()),
     );
-    accept_loop(listener, name, log_cap, first_attach_secs);
+    accept_loop(listener, name, cmd, log_cap, first_attach_secs);
 }
 
-fn cmd_attach(name: &str) {
+fn cmd_attach(name: &str) -> i32 {
+    if !valid_session_name(name) {
+        eprintln!("ghostd: bad session name");
+        return 1;
+    }
     let Some(mut stream) = ghostd::connect_with_retry(name) else {
-        // A killed name is absent *and* blocked: report it as terminal instead of
-        // the 1 that a caller may follow with `new`, or every reconnect would
-        // rebuild the session the user just killed.
         if is_killed(name) {
             eprintln!("ghostd: session '{name}' was killed — 'ghostd unkill {name}' to create it again");
-            std::process::exit(ATTACH_KILLED);
+            return ATTACH_KILLED;
         }
         eprintln!("ghostd: no session '{name}'");
-        std::process::exit(ATTACH_NO_SESSION);
+        return ATTACH_NO_SESSION;
     };
-    // Send our terminal size; listen for SIGWINCH and re-send as DCS.
-    // Always send a SIZE line (the daemon's handshake requires it) —
-    // fall back to 80x24 when stdin isn't a tty.
     let stdin_fd = std::io::stdin().as_raw_fd();
     let size = term_size(stdin_fd).unwrap_or((80, 24));
-    let _ = stream.write_all(format!("SIZE {} {}\n", size.0, size.1).as_bytes());
-    // Raw-mode stdin: the ssh pty's line discipline must not eat control
-    // bytes. In canonical mode Ctrl+C SIGINTs THIS process (dropping the
-    // connection) and arrow keys get echo-buffered as ^[[A instead of
-    // reaching the session's shell. cfmakeraw disables ICANON/ECHO/ISIG
-    // so every byte (0x03, arrows, …) flows through to the daemon, which
-    // writes it to the child pty (the shell there re-enables its own
-    // signal handling).
-    let mut t: nix::libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { nix::libc::tcgetattr(stdin_fd, &mut t) } == 0 {
-        unsafe { nix::libc::cfmakeraw(&mut t) };
-        unsafe { nix::libc::tcsetattr(stdin_fd, nix::libc::TCSANOW, &t) };
-    }
-    let mut last_size = term_size(stdin_fd);
+    let _ = write_all_blocking(
+        stream.as_raw_fd(),
+        format!("SIZE {} {}\n", size.0, size.1).as_bytes(),
+    );
+    let _term = RawTerminal::new(stdin_fd);
     extern "C" fn on_winch(_: i32) {}
     unsafe {
         nix::sys::signal::sigaction(
@@ -465,24 +482,84 @@ fn cmd_attach(name: &str) {
         )
         .ok();
     }
-    set_nonblock(stdin_fd);
     set_nonblock(stream.as_raw_fd());
 
-    let mut in_buf = [0u8; 32768];
-    let mut out_buf: Vec<u8> = Vec::new(); // pending bytes to stdout
+    let mut out_buf: Vec<u8> = Vec::new();
+    let code = relay_attach(&mut stream, name, stdin_fd, &mut out_buf);
+    flush_stdout(&mut out_buf);
+    code
+}
 
-    // Handshake: wait (bounded) for the daemon's "OK\n" ack. A healthy daemon
-    // acks right after the SIZE line; a wedged one never answers — exit 3 so the
-    // caller recovers the daemon instead of hanging forever with zero output. A
-    // daemon that accepts and then closes before acking has ended the session:
-    // exit 4, the code that says "do not recreate me".
-    //
-    // `ok_seen` is what the relay's own EOF is read against: a session that ends
-    // *after* the ack ended while we were attached (4), while a connection that
-    // closed without ever acking was never a session we had — that is the busy
-    // shape, whose refusal text arrives as this first chunk (1).
+/// Restores the ssh pty an attach borrowed: its termios and its file flags.
+///
+/// Dropped on every exit path, so a failed attach never leaves the terminal raw.
+struct RawTerminal {
+    fd: i32,
+    termios: Option<nix::libc::termios>,
+    flags: Option<i32>,
+}
+
+impl RawTerminal {
+    fn new(fd: i32) -> Self {
+        let mut saved: Option<nix::libc::termios> = None;
+        let mut t: nix::libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { nix::libc::tcgetattr(fd, &mut t) } == 0 {
+            saved = Some(t);
+            let mut raw = t;
+            unsafe { nix::libc::cfmakeraw(&mut raw) };
+            unsafe { nix::libc::tcsetattr(fd, nix::libc::TCSANOW, &raw) };
+        }
+        let flags = unsafe { nix::libc::fcntl(fd, nix::libc::F_GETFL) };
+        set_nonblock(fd);
+        Self {
+            fd,
+            termios: saved,
+            flags: (flags >= 0).then_some(flags),
+        }
+    }
+}
+
+impl Drop for RawTerminal {
+    fn drop(&mut self) {
+        if let Some(t) = self.termios {
+            unsafe { nix::libc::tcsetattr(self.fd, nix::libc::TCSANOW, &t) };
+        }
+        if let Some(f) = self.flags {
+            unsafe { nix::libc::fcntl(self.fd, nix::libc::F_SETFL, f) };
+        }
+    }
+}
+
+/// Write as much of `buf` to stdout as the terminal takes now; `buf` keeps the rest.
+///
+/// stdout shares stdin's non-blocking flags, so a full tty is waited on with POLLOUT.
+fn flush_stdout(buf: &mut Vec<u8>) {
+    while !buf.is_empty() {
+        let n = unsafe { nix::libc::write(1, buf.as_ptr().cast(), buf.len()) };
+        if n > 0 {
+            buf.drain(..n as usize);
+            continue;
+        }
+        match (n < 0).then(Errno::last) {
+            Some(Errno::EINTR) => continue,
+            Some(Errno::EAGAIN) => {
+                if !fd_poll_write(1, 100) {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
+}
+
+/// Handshake, then relay both ways until the session or the tty ends.
+///
+/// Returns the attach exit status; bytes stdout has not taken stay in `out_buf`.
+fn relay_attach(stream: &mut UnixStream, name: &str, stdin_fd: i32, out_buf: &mut Vec<u8>) -> i32 {
+    let mut in_buf = [0u8; 32768];
+
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut ok_seen = false;
+    let mut handshake: Vec<u8> = Vec::new();
     loop {
         if fd_poll(&mut [(stream.as_raw_fd(), true)], 200)
             .map(|r| r.is_empty())
@@ -490,38 +567,39 @@ fn cmd_attach(name: &str) {
         {
             if Instant::now() >= deadline {
                 eprintln!("ghostd: session '{name}' not responding — recovering");
-                std::process::exit(ATTACH_WEDGED);
+                return ATTACH_WEDGED;
             }
             continue;
         }
         match fd_read(stream.as_raw_fd(), &mut in_buf) {
             Ok(0) => {
                 eprintln!("ghostd: session '{name}' closed");
-                std::process::exit(ATTACH_ENDED);
+                return ATTACH_ENDED;
             }
             Ok(n) => {
-                let data = &in_buf[..n];
-                if out_buf.is_empty() && data.starts_with(b"OK\n") {
-                    ok_seen = true;
-                    out_buf.extend_from_slice(&data[3..]);
-                } else {
-                    out_buf.extend_from_slice(data);
+                handshake.extend_from_slice(&in_buf[..n]);
+                if handshake.contains(&b'\n') || handshake.len() >= 3 {
+                    break;
                 }
-                break;
             }
             Err(Errno::EAGAIN) => {}
-            Err(_) => std::process::exit(ATTACH_NO_SESSION),
+            Err(_) => return ATTACH_NO_SESSION,
         }
     }
+    let ok_seen = handshake.starts_with(b"OK\n");
+    let rest = if ok_seen { &handshake[3..] } else { &handshake[..] };
+    out_buf.extend_from_slice(rest);
+    flush_stdout(out_buf);
     gdbg("attach", &format!("{name}: handshake ok, relaying"));
 
+    let end_status = if ok_seen { ATTACH_ENDED } else { ATTACH_NO_SESSION };
+    let mut last_size = term_size(stdin_fd);
     loop {
-        // SIGWINCH: resend the size.
         let now = term_size(stdin_fd);
         if now != last_size {
             last_size = now;
             if let Some((c, r)) = now {
-                let _ = stream.write_all(dcs_size_msg(c, r).as_bytes());
+                let _ = write_all_blocking(stream.as_raw_fd(), dcs_size_msg(c, r).as_bytes());
             }
         }
         let ready = match fd_poll(&mut [(stdin_fd, true), (stream.as_raw_fd(), true)], 100) {
@@ -531,11 +609,9 @@ fn cmd_attach(name: &str) {
         };
         if ready.contains(&0) {
             match fd_read(stdin_fd, &mut in_buf) {
-                // stdin EOF/EIO: the ssh client is gone — exit instead of
-                // spinning on POLLHUP at 100% CPU (was ignored before).
                 Ok(0) | Err(Errno::EIO) => break,
                 Ok(n) => {
-                    if stream.write_all(&in_buf[..n]).is_err() {
+                    if write_all_blocking(stream.as_raw_fd(), &in_buf[..n]).is_err() {
                         break;
                     }
                 }
@@ -545,41 +621,17 @@ fn cmd_attach(name: &str) {
         }
         if ready.contains(&1) {
             match fd_read(stream.as_raw_fd(), &mut in_buf) {
-                // The daemon closed the connection. After the ack the session is
-                // over (it ended, or was killed, while we were attached) — 4, so
-                // a caller does not recreate it. Without an ack there was never a
-                // session to have: a busy daemon refuses and drops the stream
-                // before `OK\n`, and that must stay 1 so the pane retries.
-                Ok(0) => std::process::exit(if ok_seen {
-                    ATTACH_ENDED
-                } else {
-                    ATTACH_NO_SESSION
-                }),
+                Ok(0) => return end_status,
                 Err(Errno::EAGAIN) => {}
-                Ok(n) => out_buf.extend_from_slice(&in_buf[..n]),
-                // A reset is the same event as an EOF — the daemon closed while
-                // our SIZE line was still unread, which is exactly what the busy
-                // refusal does — so it takes the same decision instead of a clean
-                // exit that would leave the pane with zero retries.
-                Err(_) => std::process::exit(if ok_seen {
-                    ATTACH_ENDED
-                } else {
-                    ATTACH_NO_SESSION
-                }),
-            }
-            // stdout is blocking: write as much as possible now.
-            let mut i = 0;
-            while i < out_buf.len() {
-                let n = unsafe { nix::libc::write(1, out_buf[i..].as_ptr().cast(), out_buf.len() - i) };
-                if n > 0 {
-                    i += n as usize;
-                } else {
-                    break;
+                Ok(n) => {
+                    out_buf.extend_from_slice(&in_buf[..n]);
+                    flush_stdout(out_buf);
                 }
+                Err(_) => return end_status,
             }
-            out_buf.drain(..i);
         }
     }
+    0
 }
 
 fn cmd_list() {
@@ -823,7 +875,7 @@ fn main() {
         }
         "attach" => {
             let Some(name) = args.get(1) else { usage() };
-            cmd_attach(name);
+            std::process::exit(cmd_attach(name));
         }
         "unkill" => {
             let Some(name) = args.get(1) else { usage() };

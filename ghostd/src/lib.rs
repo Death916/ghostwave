@@ -106,17 +106,15 @@ pub enum Probe {
     Unresponsive,
 }
 
-/// Ask an existing session's daemon whether it is alive: send the SIZE
-/// handshake and wait (bounded) for the daemon's "OK\n" ack. Daemons
-/// before the ack protocol replay the log instead; any byte counts as
-/// healthy. Unresponsive = accepted but silent (stuck daemon / dead
-/// client-handler) — the caller kills it and rebinds.
+/// Ask an existing session's daemon whether it is alive: send `PING` and wait
+/// (bounded) for the daemon's "OK\n" ack. Any byte counts as healthy; silence
+/// means unresponsive — the caller kills that daemon and rebinds.
 pub fn probe_session(name: &str) -> Probe {
     let sock = socket_path(name);
     let Ok(mut s) = UnixStream::connect(&sock) else {
         return Probe::NoSession; // stale socket
     };
-    let _ = s.write_all(b"SIZE 100 30\n");
+    let _ = s.write_all(b"PING\n");
     let _ = set_nonblock(s.as_raw_fd());
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut buf = [0u8; 64];
@@ -523,6 +521,17 @@ pub fn fd_poll(pairs: &mut [(i32, bool)], timeout_ms: i32) -> Result<Vec<usize>,
         .collect())
 }
 
+/// Wait up to `timeout_ms` for `fd` to become writable; false on timeout or error.
+pub fn fd_poll_write(fd: i32, timeout_ms: i32) -> bool {
+    let mut p = nix::libc::pollfd {
+        fd,
+        events: nix::libc::POLLOUT,
+        revents: 0,
+    };
+    let rc = unsafe { nix::libc::poll(&mut p, 1, timeout_ms) };
+    rc > 0 && p.revents & (nix::libc::POLLOUT | nix::libc::POLLHUP | nix::libc::POLLERR) != 0
+}
+
 pub fn write_all_blocking(fd: i32, mut data: &[u8]) -> std::io::Result<()> {
     while !data.is_empty() {
         match fd_write(fd, data) {
@@ -661,6 +670,9 @@ pub fn install_term_handler() {
 }
 
 /// Front-truncate `path` to keep at most `cap` trailing bytes (ring log).
+///
+/// The kept tail starts just after a line break when the window holds one, and the
+/// replacement is renamed into place so a concurrent reader never sees a torn file.
 pub fn truncate_log_front(path: &Path, cap: u64) {
     let Ok(meta) = fs::metadata(path) else { return };
     if meta.len() <= cap {
@@ -676,7 +688,15 @@ pub fn truncate_log_front(path: &Path, cap: u64) {
     if f.read_to_end(&mut tail).is_err() {
         return;
     }
-    let _ = fs::write(path, &tail);
+    if let Some(i) = tail.iter().position(|&b| b == b'\n') {
+        tail.drain(..=i);
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    if fs::write(&tmp, &tail).is_ok() && fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 /// Most log bytes a freshly attached client is replayed. The ring log can hold far
