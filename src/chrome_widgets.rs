@@ -385,16 +385,6 @@ impl<Message> canvas::Program<Message> for WaveProgram {
     }
 }
 
-/// Strokes a straight line segment from `from` to `to` on the canvas frame.
-#[allow(dead_code)]
-fn stroke_segment(frame: &mut Frame, from: Point, to: Point, width: f32, color: Color) {
-    let path = Path::new(|p| {
-        p.move_to(from);
-        p.line_to(to);
-    });
-    frame.stroke(&path, Stroke::default().with_color(color).with_width(width));
-}
-
 /// Alpha buckets per harmonic: a wave of hundreds of segments becomes a handful
 /// of multi-segment paths, and an alpha step of a tenth is invisible on screen.
 const WAVE_ALPHA_BANDS: usize = 12;
