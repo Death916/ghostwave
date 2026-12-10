@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use std::{
+    os::fd::{AsRawFd, OwnedFd},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex, Once,
@@ -49,7 +50,7 @@ struct Shared {
     size: Mutex<(u16, u16, u32, u32)>,
     /// Current pty master fd for terminal effect callbacks (VT queries).
     /// Updated on respawn (reconnect) so responses go to the new pty.
-    effect_fd: Mutex<i32>,
+    effect_fd: Mutex<Option<OwnedFd>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -885,7 +886,6 @@ pub struct TermPane {
     pub pty_rx: Option<std::sync::mpsc::Receiver<crate::pty::PtyMsg>>,
     pub child: Option<Child>,
     shared: Arc<Shared>,
-    effect_fd: i32,
     pub name: String,
     pub cols: u16,
     pub rows: u16,
@@ -967,7 +967,7 @@ impl TermPane {
     ) -> Result<Self> {
         let shared = Arc::new(Shared {
             size: Mutex::new((cols, rows, cell.w.round() as u32, cell.h.round() as u32)),
-            effect_fd: Mutex::new(-1),
+            effect_fd: Mutex::new(None),
             ..Default::default()
         });
 
@@ -1011,10 +1011,7 @@ impl TermPane {
         let log = crate::session::AsyncPaneLog::open(log_cap_bytes);
         let log_name = log.as_ref().map(|l| l.name.clone()).unwrap_or_default();
 
-        let effect_fd = match &pty {
-            Some(p) => p.dup_raw().unwrap_or(-1),
-            None => -1,
-        };
+        let effect_fd = pty.as_ref().and_then(|p| p.dup_raw().ok());
         *shared.effect_fd.lock().unwrap() = effect_fd;
         let shared_effects = shared.clone();
 
@@ -1034,9 +1031,8 @@ impl TermPane {
             .on_pty_write({
                 let shared = shared_effects.clone();
                 move |_t, data| {
-                    let fd = *shared.effect_fd.lock().unwrap();
-                    if fd >= 0 {
-                        write_raw(fd, data);
+                    if let Some(fd) = shared.effect_fd.lock().unwrap().as_ref() {
+                        write_raw(fd.as_raw_fd(), data);
                     }
                 }
             })?
@@ -1125,7 +1121,6 @@ impl TermPane {
             pty_rx,
             child,
             shared,
-            effect_fd,
             name: String::new(),
             cols,
             rows,
@@ -1340,12 +1335,7 @@ impl TermPane {
         self.pty = Some(pty);
         self.child = Some(child);
         if let Some(p) = self.pty.as_ref() {
-            let new_fd = p.dup_raw().unwrap_or(-1);
-            let old = std::mem::replace(&mut *self.shared.effect_fd.lock().unwrap(), new_fd);
-            if old >= 0 {
-                unsafe { nix::libc::close(old) };
-            }
-            self.effect_fd = new_fd;
+            *self.shared.effect_fd.lock().unwrap() = p.dup_raw().ok();
         }
         self.exited = None;
         self.last_exit_code = None;
@@ -1777,14 +1767,7 @@ impl TermPane {
 
 impl Drop for TermPane {
     fn drop(&mut self) {
-        // Close the effect fd so no writes go to a dead pty.
-        let old = std::mem::replace(&mut *self.shared.effect_fd.lock().unwrap(), -1);
-        if old >= 0 {
-            unsafe {
-                nix::libc::close(old);
-            }
-        }
-        self.effect_fd = -1;
+        *self.shared.effect_fd.lock().unwrap() = None;
     }
 }
 
