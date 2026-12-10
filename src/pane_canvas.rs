@@ -4,12 +4,14 @@
 
 use ghostwave::term::{CellDims, PlacementBox, ReconnectState, pane_placement_boxes};
 use ghostwave::theme::Theme as GhostTheme;
-use iced::widget::canvas::{Frame, Text as CanvasText};
+use iced::font::{Style as FontStyle, Weight};
+use iced::widget::canvas::{Frame, Stroke, Text as CanvasText};
 use iced::widget::text;
 use iced::{Color, Font, Pixels, Point, Rectangle, Size, alignment, mouse};
 
 use libghostty_vt::kitty::graphics;
-use libghostty_vt::render::{CursorVisualStyle, Dirty};
+use libghostty_vt::render::{CursorViewport, CursorVisualStyle, Dirty};
+use libghostty_vt::screen::CellWide;
 use libghostty_vt::style::{RgbColor, Underline};
 
 use crate::pane::{Pane, SharedPane};
@@ -233,6 +235,22 @@ pub(crate) fn cursor_geometry(
     }
 }
 
+/// The column a cursor at `vp` covers: the head cell when it sits on the tail of
+/// a wide glyph, whose ink starts there.
+fn cursor_col(vp: CursorViewport) -> u16 {
+    if vp.at_wide_tail {
+        vp.x.saturating_sub(1)
+    } else {
+        vp.x
+    }
+}
+
+/// Whether the cursor is drawn as an outline rather than a solid fill: a hollow
+/// block, and every cursor of a pane that does not hold focus.
+fn cursor_is_hollow(style: CursorVisualStyle, focused: bool) -> bool {
+    !focused || style == CursorVisualStyle::BlockHollow
+}
+
 /// What one paint emitted, so a test can count the work rather than eyeball it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaintStats {
@@ -342,6 +360,11 @@ struct RowKey {
     baseline: f32,
     font_px: f32,
     scale: f32,
+    /// The frame's padding, which moves every row's ink.
+    padding_bits: u32,
+    /// The sub-pixel phase of the text origin, which a snapped rect can change
+    /// without changing `cell_w`.
+    ox_phase_bits: u32,
     default_bg: Color,
     default_fg: Color,
     band: Color,
@@ -349,6 +372,12 @@ struct RowKey {
     /// Fingerprint of the search state, which highlights cells without dirtying
     /// any row.
     search: u64,
+    /// Index of the search match the highlight is on; it moves without either
+    /// the query or the match list changing.
+    search_current: usize,
+    /// Fingerprint of the 256-colour palette, which OSC 4 rewrites under cells
+    /// that stay clean.
+    palette: u64,
 }
 
 /// One row's decoded paint, kept until the row changes.
@@ -358,6 +387,10 @@ struct RowPaint {
     key: Option<RowKey>,
     /// The row's selection when it was decoded: selecting does not dirty a row.
     selection: Option<(u16, u16)>,
+    /// The column the cursor was on when this row was decoded, if it was: the
+    /// cursor's cell keeps its inverted glyph, and the cursor moves without
+    /// dirtying every row it leaves.
+    cursor: Option<u16>,
     ops: Vec<RowOp>,
     glyph_cells: usize,
     /// Per-cell backgrounds, kept only while the cursor debug line is on.
@@ -368,6 +401,7 @@ impl RowPaint {
     fn reset(&mut self) {
         self.key = None;
         self.selection = None;
+        self.cursor = None;
         self.ops.clear();
         self.glyph_cells = 0;
         self.fills.clear();
@@ -383,10 +417,18 @@ pub(crate) struct RowPaintCache {
 }
 
 impl RowPaintCache {
-    /// The cached paint for row `idx`, if it was decoded and is still valid.
-    fn get(&self, idx: usize, key: RowKey, selection: Option<(u16, u16)>) -> Option<&RowPaint> {
+    /// The cached paint for row `idx`, if it was decoded from the same key, the
+    /// same selection and the same cursor.
+    fn get(
+        &self,
+        idx: usize,
+        key: RowKey,
+        selection: Option<(u16, u16)>,
+        cursor: Option<u16>,
+    ) -> Option<&RowPaint> {
         let paint = self.rows.get(idx)?;
-        (paint.key == Some(key) && paint.selection == selection).then_some(paint)
+        (paint.key == Some(key) && paint.selection == selection && paint.cursor == cursor)
+            .then_some(paint)
     }
 
     fn slot(&mut self, idx: usize) -> &mut RowPaint {
@@ -399,6 +441,13 @@ impl RowPaintCache {
     /// Drops rows past `len` (the viewport shrank).
     fn truncate(&mut self, len: usize) {
         self.rows.truncate(len);
+    }
+
+    /// Forgets every decoded row, so the next frame walks the cells again.
+    fn clear(&mut self) {
+        for paint in &mut self.rows {
+            paint.reset();
+        }
     }
 }
 
@@ -421,10 +470,23 @@ fn search_fingerprint(search: &ghostwave::search::SearchState) -> u64 {
     hasher.finish()
 }
 
+/// A fingerprint of the 256-colour palette, which re-resolves every cell colour
+/// carrying a palette index without dirtying a row.
+fn palette_fingerprint(palette: &[RgbColor; 256]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for c in palette {
+        (c.r, c.g, c.b).hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
 ///
 /// `scale` is the canvas's device ratio; it decides which cells may join a text
-/// run (see [`near_subpixel_edge`]).
+/// run (see [`near_subpixel_edge`]). `focused` decides whether the cursor is a
+/// solid block with inverted text or a hollow outline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_pane<R>(
     frame: &mut Frame<R>,
     pane: &mut Pane,
@@ -435,12 +497,13 @@ pub(crate) fn paint_pane<R>(
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
+    focused: bool,
 ) -> PaintStats
 where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     paint_pane_in(
-        frame, pane, rect, cell, padding, scale, font_px, font, theme, true, true,
+        frame, pane, rect, cell, padding, scale, font_px, font, theme, focused, true, true,
     )
 }
 
@@ -458,6 +521,7 @@ fn paint_pane_in<R>(
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
+    focused: bool,
     batch: bool,
     reuse: bool,
 ) -> PaintStats
@@ -502,10 +566,18 @@ where
     let cursor_style = snapshot
         .cursor_visual_style()
         .unwrap_or(CursorVisualStyle::Block);
+    // libghostty-vt 0.2.2 exposes no cursor-text colour, so a solid block inverts
+    // its glyph to the pane background.
+    let cursor_ink = default_bg;
     // Read once, so the debug line, the cell loop and the rect drawn at the end
     // all speak about the same cursor.
     let cursor_visible = snapshot.cursor_visible().unwrap_or(false);
     let cursor_viewport = snapshot.cursor_viewport().ok().flatten();
+    // The cell whose glyph a solid block cursor has to invert, if there is one.
+    let solid_cursor_cell = (focused && cursor_visible && cursor_style == CursorVisualStyle::Block)
+        .then(|| cursor_viewport.map(|vp| (vp.y, cursor_col(vp))))
+        .flatten();
+    let mut cursor_wide = false;
     let mut cursor_cell_fill: Option<Color> = None;
     frame.fill_rectangle(
         Point::new(rect.x, rect.y),
@@ -523,12 +595,22 @@ where
         let virtual_boxes = placements.update(&term.term, &snapshot, row_it, cell);
         boxes.extend_from_slice(virtual_boxes);
     }
+    // `z` orders placements within a layer, and a virtual placement's position
+    // comes from its cells rather than the store's order.
+    boxes.sort_by_key(|b| b.z);
     let body = PaneBody {
         bounds: rect,
         padding,
     };
     for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
         paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
+    }
+
+    // A full repaint means the terminal's own row flags are no longer a
+    // trustworthy account of what changed, so nothing may be replayed.
+    let full_repaint = term.force_repaint || matches!(snapshot.dirty(), Ok(Dirty::Full));
+    if full_repaint {
+        row_cache.clear();
     }
 
     let mut rows = match row_it.update(&snapshot) {
@@ -554,11 +636,15 @@ where
         baseline: cell.baseline,
         font_px,
         scale,
+        padding_bits: padding.to_bits(),
+        ox_phase_bits: (ox * scale).fract().to_bits(),
         default_bg,
         default_fg,
         band,
         match_band,
         search: search_fingerprint(&term.search),
+        search_current: term.search.current,
+        palette: palette_fingerprint(&colors.palette),
     };
 
     while let Some(row) = rows.next() {
@@ -567,12 +653,15 @@ where
             .ok()
             .flatten()
             .map(|s| (s.start_x.min(s.end_x), s.start_x.max(s.end_x)));
+        let cursor_here = solid_cursor_cell
+            .filter(|(cursor_row, _)| *cursor_row as u32 == row_idx)
+            .map(|(_, cursor_col)| cursor_col);
 
         // A row the terminal did not dirty keeps last frame's primitives; the
         // key covers everything else that can move its ink.
         if reuse
             && !row_is_dirty(row)
-            && let Some(cached) = row_cache.get(row_idx as usize, key, sel_range)
+            && let Some(cached) = row_cache.get(row_idx as usize, key, sel_range, cursor_here)
         {
             for op in &cached.ops {
                 op.draw(frame, ox, y, ch, font_px, &mut stats);
@@ -631,9 +720,12 @@ where
                     text_buf.clear();
                 }
                 has_glyphs = !text_buf.trim().is_empty();
-                if let Ok(Some(fg_c)) = c.fg_color() {
-                    fg = to_color(fg_c);
-                }
+            }
+
+            // Read for every cell: an inverse or faint blank carries its colour
+            // without carrying a glyph.
+            if let Ok(Some(fg_c)) = c.fg_color() {
+                fg = to_color(fg_c);
             }
 
             if let Ok(Some(bg_c)) = c.bg_color() {
@@ -645,6 +737,10 @@ where
 
             let mut underline = false;
             let mut strikethrough = false;
+            let mut bold = false;
+            let mut italic = false;
+            let mut faint = false;
+            let mut invisible = false;
             if c.has_styling().unwrap_or(false)
                 && let Ok(style) = c.style()
             {
@@ -659,6 +755,17 @@ where
                 }
                 underline = style.underline != Underline::None;
                 strikethrough = style.strikethrough;
+                bold = style.bold;
+                italic = style.italic;
+                faint = style.faint;
+                invisible = style.invisible;
+            }
+
+            if faint {
+                fg.a *= 0.6;
+            }
+            if invisible {
+                has_glyphs = false;
             }
 
             let selected = sel_range.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
@@ -682,6 +789,13 @@ where
                 && cursor_viewport.is_some_and(|vp| vp.y as u32 == row_idx && vp.x == col_idx)
             {
                 cursor_cell_fill = Some(fill.unwrap_or(default_bg));
+            }
+
+            if solid_cursor_cell == Some((row_idx as u16, col_idx)) {
+                fg = cursor_ink;
+                if c.raw_cell().ok().and_then(|cell| cell.wide().ok()) == Some(CellWide::Wide) {
+                    cursor_wide = true;
+                }
             }
 
             if underline {
@@ -713,6 +827,19 @@ where
                     .next()
                     .map(crate::ui_fonts::face_for)
                     .unwrap_or(font);
+                let face = if bold || italic {
+                    Font {
+                        weight: if bold { Weight::Bold } else { Weight::Normal },
+                        style: if italic {
+                            FontStyle::Italic
+                        } else {
+                            FontStyle::Normal
+                        },
+                        ..face
+                    }
+                } else {
+                    face
+                };
                 if face == font && !near_subpixel_edge(x * scale) {
                     runs.push(&mut ops, &text_buf, x, cw, baseline_y, fg, font);
                 } else {
@@ -790,6 +917,7 @@ where
         paint.reset();
         paint.key = Some(key);
         paint.selection = sel_range;
+        paint.cursor = cursor_here;
         paint.ops = ops;
         paint.glyph_cells = row_glyphs;
         if debug_cursor {
@@ -803,9 +931,29 @@ where
     row_cache.truncate(row_idx as usize);
 
     if cursor_visible && let Some(vp) = cursor_viewport {
-        let cell_origin = Point::new(ox + vp.x as f32 * cw, oy + vp.y as f32 * ch);
-        let (at, extent) = cursor_geometry(cell_origin, Size::new(cw, ch), cursor_style);
-        frame.fill_rectangle(at, extent, cursor_color);
+        let cell_origin = Point::new(ox + cursor_col(vp) as f32 * cw, oy + vp.y as f32 * ch);
+        let span = if cursor_wide && cursor_style != CursorVisualStyle::Bar {
+            2.0 * cw
+        } else {
+            cw
+        };
+        let (at, extent) = cursor_geometry(cell_origin, Size::new(span, ch), cursor_style);
+        if cursor_is_hollow(cursor_style, focused) {
+            let outline = Rectangle::new(
+                Point::new(at.x + 0.5, at.y + 0.5),
+                Size::new(
+                    (extent.width - 1.0).max(1.0),
+                    (extent.height - 1.0).max(1.0),
+                ),
+            );
+            frame.stroke_rectangle(
+                outline.position(),
+                outline.size(),
+                Stroke::default().with_color(cursor_color).with_width(1.0),
+            );
+        } else {
+            frame.fill_rectangle(at, extent, cursor_color);
+        }
 
         if debug_cursor {
             eprintln!(
@@ -852,6 +1000,9 @@ where
         );
     }
 
+    if full_repaint {
+        term.force_repaint = false;
+    }
     let _ = snapshot.set_dirty(Dirty::Clean);
     stats
 }
@@ -1351,7 +1502,8 @@ mod tests {
         rasterise_arm(pane, size, cell, scale, batch, true)
     }
 
-    /// [`rasterise_with`] with the row cache on or off.
+    /// [`rasterise_with`] with the row cache on or off and the pane focused or
+    /// not.
     fn rasterise_arm(
         pane: &mut Pane,
         size: Size,
@@ -1359,6 +1511,19 @@ mod tests {
         scale: f32,
         batch: bool,
         reuse: bool,
+    ) -> (Raster, PaintStats) {
+        rasterise_pane(pane, size, cell, scale, batch, reuse, true)
+    }
+
+    /// [`rasterise_arm`] with the pane's focus passed through to the painter.
+    fn rasterise_pane(
+        pane: &mut Pane,
+        size: Size,
+        cell: CellDims,
+        scale: f32,
+        batch: bool,
+        reuse: bool,
+        focused: bool,
     ) -> (Raster, PaintStats) {
         use iced::advanced::graphics::geometry::Renderer as _;
 
@@ -1376,6 +1541,7 @@ mod tests {
             FONT_PX,
             font,
             &theme,
+            focused,
             batch,
             reuse,
         );
@@ -1641,6 +1807,7 @@ mod tests {
                 FONT_PX,
                 font,
                 &theme,
+                true,
             );
             renderer.start_transformation(iced::Transformation::translate(origin.x, origin.y));
             renderer.draw_geometry(frame.into_geometry());
@@ -1888,6 +2055,7 @@ mod tests {
             FONT_PX,
             crate::ui_fonts::primary(),
             &theme,
+            true,
             batch,
             true,
         );
@@ -2058,12 +2226,13 @@ mod tests {
         );
         assert_eq!(second.glyph_cells, first.glyph_cells);
 
-        // New output decodes only what changed.
+        // New output raises `force_repaint`, which the cache honours as a full
+        // decode even though only one row changed.
         pane.ingest(b"\x1b[1;1Hnew");
         let (_, third) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
         assert!(
-            third.rows_decoded >= 1 && third.rows_decoded < first.rows_decoded,
-            "only the row that changed is decoded: {third:?}"
+            third.rows_decoded >= 1 && third.rows_reused == 0,
+            "a frame with new output must not replay rows: {third:?}"
         );
     }
 
@@ -2378,5 +2547,265 @@ mod tests {
             );
         }
         println!("REPAINT-WORK\n{report}");
+    }
+
+    /// An iced colour as the bytes the raster holds.
+    fn rgb8(c: Color) -> (u8, u8, u8) {
+        (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    }
+
+    /// The colour palette entry `index` resolves to in the pane's render state.
+    fn palette_colour(pane: &mut Pane, index: usize) -> (u8, u8, u8) {
+        let snapshot = pane
+            .scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update");
+        let colors = snapshot.colors().expect("colors");
+        let c = colors.palette[index];
+        (c.r, c.g, c.b)
+    }
+
+    /// A grapheme-less cell paints its SGR foreground: the tail of an inverse
+    /// wide glyph holds no grapheme but still has to paint the cell green.
+    #[test]
+    fn inverse_empty_cell_uses_sgr_fg_color() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let default_fg = rgb8(rgb(theme.fg));
+
+        // The card's own sequence: a printed space keeps a grapheme, so its
+        // inverse box comes from the cell's background fill.
+        let mut spaces = headless_pane(24, 6, cell);
+        spaces.ingest(b"\x1b[32;7m   \x1b[0m");
+        let green = palette_colour(&mut spaces, 2);
+        assert_ne!(
+            green, default_fg,
+            "palette 2 must differ from the default fg"
+        );
+        let raster = rasterise(&mut spaces, size, cell, 1.0);
+        let x = PADDING as u32 + cell.w as u32 / 2;
+        let y = PADDING as u32 + cell.h as u32 / 2;
+        assert_eq!(
+            raster.at(x, y),
+            green,
+            "the inverse space at ({x},{y}) is {:?}, not the SGR green {green:?}",
+            raster.at(x, y)
+        );
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest("\x1b[32;7m\u{65e5}\x1b[0m".as_bytes());
+        let green = palette_colour(&mut pane, 2);
+        assert_ne!(
+            green, default_fg,
+            "palette 2 must differ from the default fg"
+        );
+
+        let raster = rasterise(&mut pane, size, cell, 1.0);
+        let x = PADDING as u32 + cell.w as u32 + cell.w as u32 / 2;
+        let y = PADDING as u32 + cell.h as u32 / 2;
+        assert_eq!(
+            raster.at(x, y),
+            green,
+            "the wide glyph's tail cell at ({x},{y}) is {:?}, not the SGR green {green:?}",
+            raster.at(x, y)
+        );
+    }
+
+    /// A hollow block cursor outlines its cell and leaves the interior alone:
+    /// for `BlockHollow` and for a pane that is not focused.
+    #[test]
+    fn block_hollow_cursor_leaves_interior_unfilled() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let bg = rgb8(rgb(theme.bg));
+        let ink = rgb8(rgb(theme.cursor));
+        let x0 = PADDING as u32;
+        let y0 = PADDING as u32;
+        let cx = x0 + cell.w as u32 / 2;
+        let cy = y0 + cell.h as u32 / 2;
+
+        // libghostty-vt 0.2.2 reports Block/Underline/Bar for DECSCUSR 0-6 and
+        // never BlockHollow, so the raster half drives the hollow branch through
+        // the unfocused pane and the predicate covers BlockHollow itself.
+        assert!(
+            cursor_is_hollow(CursorVisualStyle::BlockHollow, true),
+            "BlockHollow must be stroked, not filled"
+        );
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[2 q");
+        let (raster, _) = rasterise_pane(&mut pane, size, cell, 1.0, true, true, false);
+        assert!(
+            raster.coverage(cx, cy, bg, ink) < 0.2,
+            "the unfocused cursor's centre at ({cx},{cy}) is filled"
+        );
+        assert!(
+            raster.coverage(x0, cy, bg, ink) >= 0.5,
+            "the unfocused cursor's left border at ({x0},{cy}) is not drawn"
+        );
+        assert!(
+            raster.coverage(cx, y0, bg, ink) >= 0.5,
+            "the unfocused cursor's top border at ({cx},{y0}) is not drawn"
+        );
+    }
+
+    /// A focused solid block fills its cell with the cursor colour and draws the
+    /// glyph over it in the pane background, which is what makes it readable.
+    #[test]
+    fn solid_block_cursor_inverts_the_glyph() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let bg = rgb8(rgb(theme.bg));
+        let ink = rgb8(rgb(theme.cursor));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[1;1H#\x1b[1;1H");
+        let (col, row) = reported_cursor(&mut pane).expect("the pane reports its cursor");
+        let (raster, _) = rasterise_pane(&mut pane, size, cell, 1.0, true, true, true);
+        let x0 = PADDING as u32 + col as u32 * cell.w as u32;
+        let y0 = PADDING as u32 + row as u32 * cell.h as u32;
+
+        let (mut block_px, mut glyph_px) = (0, 0);
+        for y in y0..(y0 + cell.h as u32) {
+            for x in x0..(x0 + cell.w as u32) {
+                if raster.coverage(x, y, bg, ink) > 0.5 {
+                    block_px += 1;
+                } else if raster.coverage(x, y, ink, bg) > 0.5 {
+                    glyph_px += 1;
+                }
+            }
+        }
+        assert!(
+            block_px > (cell.w * cell.h / 2.0) as u32,
+            "the focused block at ({col},{row}) is not filled with the cursor colour: \
+             {block_px} of {} pixels, {glyph_px} inverted glyph pixels, cell corner {:?}",
+            (cell.w * cell.h) as u32,
+            raster.at(x0, y0)
+        );
+        assert!(
+            glyph_px >= 4,
+            "the block cursor covers its glyph: {glyph_px} background-coloured pixels in the cell"
+        );
+    }
+
+    /// `SGR 8` (invisible) draws no glyph, which is how a password prompt hides
+    /// what it echoes.
+    #[test]
+    fn invisible_sgr_skips_the_glyph() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let bg = rgb8(rgb(theme.bg));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[8mX\x1b[0m");
+        let raster = rasterise(&mut pane, size, cell, 1.0);
+        for y in (PADDING as u32)..(PADDING as u32 + cell.h as u32) {
+            for x in (PADDING as u32)..(PADDING as u32 + cell.w as u32) {
+                assert_eq!(
+                    raster.at(x, y),
+                    bg,
+                    "the invisible cell has ink at ({x},{y})"
+                );
+            }
+        }
+    }
+
+    /// No DECSCUSR code makes the render state report `BlockHollow`, so the
+    /// hollow branch is pinned through focus and this predicate.
+    #[test]
+    fn decscusr_never_reports_block_hollow() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        for code in 0..=6 {
+            let mut pane = headless_pane(24, 6, cell);
+            pane.ingest(format!("\x1b[{code} q").as_bytes());
+            let style = pane
+                .scratch
+                .render_state
+                .update(&pane.term.term)
+                .expect("update")
+                .cursor_visual_style()
+                .expect("cursor style");
+            assert_ne!(
+                style,
+                CursorVisualStyle::BlockHollow,
+                "DECSCUSR {code} reports a hollow block"
+            );
+        }
+    }
+
+    /// A full repaint or a `force_repaint` drops the decoded rows instead of
+    /// replaying them.
+    #[test]
+    fn dirty_full_or_force_repaint_invalidates_row_cache() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(400.0, 200.0);
+        let mut pane = headless_pane(40, 10, cell);
+        pane.ingest(b"alpha beta gamma\r\ndelta epsilon\r\nzeta");
+
+        let (_, first) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(first.rows_decoded > 0, "the first frame decodes: {first:?}");
+        let (_, reused) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(
+            reused.rows_reused > 0,
+            "an unchanged frame must come from the cache: {reused:?}"
+        );
+
+        pane.term.force_repaint = true;
+        let (_, forced) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert_eq!(
+            forced.rows_reused, 0,
+            "force_repaint replayed cached rows: {forced:?}"
+        );
+        assert!(
+            forced.rows_decoded >= first.rows_decoded,
+            "force_repaint must decode every row: {forced:?}"
+        );
+
+        let (_, again) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(again.rows_reused > 0, "the cache refilled: {again:?}");
+
+        pane.scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update")
+            .set_dirty(Dirty::Full)
+            .expect("set dirty");
+        let (_, full) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert_eq!(
+            full.rows_reused, 0,
+            "a Full dirty state replayed cached rows: {full:?}"
+        );
     }
 }

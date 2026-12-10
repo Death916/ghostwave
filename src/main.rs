@@ -621,6 +621,7 @@ impl App {
             padding: self.state.config.padding,
             scale: self.state.scale,
             tracking,
+            focused: true,
             theme,
         })
         .width(Fill)
