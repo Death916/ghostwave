@@ -235,9 +235,11 @@ mod tests {
         let snapshot = render_state.update(&term).expect("snapshot");
         let mut row_it = RowIterator::new().expect("row iterator");
         let mut rows = row_it.update(&snapshot).expect("rows");
-        let mut search = SearchState::default();
-        search.case_sensitive = true;
-        search.whole_word = whole_word;
+        let mut search = SearchState {
+            case_sensitive: true,
+            whole_word,
+            ..Default::default()
+        };
         search.set_query(query.to_string());
         search.run_on_rows(&mut rows).expect("search pass");
         search.matches
