@@ -5,7 +5,7 @@
 //! remains responsive. State updates and chat history are presented through
 //! native iced widgets.
 
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
 use ghostwave::config::AiConfig;
 use iced::widget::{button, column, container, row, scrollable, text, text_input, Space};
@@ -161,18 +161,35 @@ impl AiPane {
     }
 
     /// Drains a completed response from the worker thread, if available.
+    ///
+    /// A disconnected worker (thread died before sending) clears `busy` and surfaces an error
+    /// instead of leaving the pane stuck in the thinking state.
     pub fn poll(&mut self) {
-        if let Some(rx) = &self.rx {
-            if let Ok(result) = rx.try_recv() {
+        let outcome = match self.rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match outcome {
+            Ok(result) => {
+                self.rx = None;
                 self.handle_response(result);
             }
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                self.busy = false;
+                self.error = Some("AI worker terminated unexpectedly".into());
+            }
+            Err(TryRecvError::Empty) => {}
         }
     }
 
-    /// Resets the conversation history back to the initial system prompt and clears errors.
+    /// Resets the conversation history back to the initial system prompt, clears errors,
+    /// and detaches any in-flight request so its reply is ignored.
     pub fn clear(&mut self) {
         self.msgs = vec![Msg::system(self.config.system_prompt.clone())];
         self.error = None;
+        self.rx = None;
+        self.busy = false;
     }
 
     /// Appends a single character to the input prompt.
@@ -679,7 +696,7 @@ mod tests {
         pane.busy = true;
 
         pane.clear();
-        tx.send(Ok("late reply".into())).unwrap();
+        let _ = tx.send(Ok("late reply".into()));
         pane.poll();
 
         assert!(!pane.busy);
@@ -687,10 +704,23 @@ mod tests {
         assert!(pane.error.is_none());
     }
 }
+
+/// Executes one blocking chat-completions request; runs on the pane's worker thread.
+///
+/// `Err` carries a user-facing message (missing key, transport failure, HTTP status plus a
+/// truncated body). An empty `api_key_env` sends no `Authorization` header, as keyless local
+/// servers (Ollama, llama.cpp) expect.
 fn request_chat(config: &AiConfig, history: &[(String, String)]) -> Result<String, String> {
-    let key = std::env::var(&config.api_key_env).map_err(|_| {
-        format!("AI: set ${} (or configure config.ai.api_key_env)", config.api_key_env)
-    })?;
+    let key = if config.api_key_env.trim().is_empty() {
+        None
+    } else {
+        Some(std::env::var(&config.api_key_env).map_err(|_| {
+            format!(
+                "AI: set ${} (or configure config.ai.api_key_env)",
+                config.api_key_env
+            )
+        })?)
+    };
 
     let messages: Vec<serde_json::Value> = history
         .iter()
@@ -705,18 +735,34 @@ fn request_chat(config: &AiConfig, history: &[(String, String)]) -> Result<Strin
     });
 
     let url = format!("{}/chat/completions", config.base_url.trim_end_matches('/'));
-    let resp = ureq::post(&url)
-        .set("Authorization", &format!("Bearer {key}"))
+    let mut req = ureq::post(&url)
         .set("Content-Type", "application/json")
-        .timeout(std::time::Duration::from_secs(120))
-        .send_string(&body.to_string())
-        .map_err(|e| format!("AI request failed: {e}"))?;
+        .timeout(std::time::Duration::from_secs(120));
+    if let Some(key) = &key {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let resp = req.send_string(&body.to_string()).map_err(|e| match e {
+        ureq::Error::Status(code, resp) => {
+            let body = resp.into_string().unwrap_or_default();
+            format!("AI request failed: HTTP {code}: {}", head_chars(&body, 500))
+        }
+        other => format!("AI request failed: {other}"),
+    })?;
 
     let text = resp.into_string().map_err(|e| format!("AI read failed: {e}"))?;
     let v: serde_json::Value =
         serde_json::from_str(&text).map_err(|e| format!("AI bad response: {e}"))?;
     let content = v["choices"][0]["message"]["content"]
         .as_str()
-        .ok_or_else(|| format!("AI: unexpected response shape: {}", &text[..text.len().min(200)]))?;
+        .ok_or_else(|| format!("AI: unexpected response shape: {}", head_chars(&text, 200)))?;
     Ok(content.trim().to_string())
+}
+
+/// Returns at most `max` characters of `text`, marked with an ellipsis when cut.
+fn head_chars(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if out.chars().count() < text.chars().count() {
+        out.push('…');
+    }
+    out
 }
