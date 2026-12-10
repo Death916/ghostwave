@@ -644,6 +644,31 @@ impl ApcScanner {
     }
 }
 
+/// The filesystem path of an OSC 7 `file://host/path` report; anything that is
+/// not such a URI is returned unchanged.
+fn osc7_path(report: &str) -> String {
+    let Some(rest) = report.strip_prefix("file://") else {
+        return report.to_string();
+    };
+    match rest.find('/') {
+        Some(at) => rest[at..].to_string(),
+        None => report.to_string(),
+    }
+}
+
+/// Whether a bare cell-run names a file rather than a number.
+///
+/// A decimal like `3.14` or a version like `v1.2` looks like a path to a naive
+/// "has a dot" test, so the name only counts when it exists on disk: relative to
+/// the process's own directory or to the pane's.
+fn names_a_file(token: &str, pane_dir: &str) -> bool {
+    let path = std::path::Path::new(token);
+    if path.exists() {
+        return true;
+    }
+    !pane_dir.is_empty() && std::path::Path::new(pane_dir).join(token).exists()
+}
+
 /// The kitty z-layer a placement's index falls in.
 ///
 /// The boundaries are the protocol's: below everything, between background and
@@ -1237,7 +1262,16 @@ impl TermPane {
         self.shared.title.lock().unwrap().clone()
     }
 
+    /// The pane's working directory: the shell's own OSC 7 report when it has
+    /// made one, else `/proc/{pid}/cwd`, else the directory it was spawned in.
+    ///
+    /// OSC 7 wins because it is the only source that survives ssh and container
+    /// hops: `/proc` names this machine's view of the child, not the remote path.
     pub fn pwd(&self) -> String {
+        let shared = self.shared.pwd.lock().unwrap().clone();
+        if !shared.is_empty() {
+            return osc7_path(&shared);
+        }
         if let Some(child) = &self.child {
             if let Some(pid) = child.pid() {
                 if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
@@ -1247,10 +1281,6 @@ impl TermPane {
                     }
                 }
             }
-        }
-        let shared = self.shared.pwd.lock().unwrap().clone();
-        if !shared.is_empty() {
-            return shared;
         }
         self.cwd.clone().unwrap_or_default()
     }
@@ -1666,6 +1696,7 @@ impl TermPane {
         if let Some(hit) = self.osc8_link_at(row_idx, col_idx) {
             return Some(hit);
         }
+        let pane_dir = self.pwd();
         let snapshot = self.render_state.update(&self.term).ok()?;
         let mut row_it = self.row_it.update(&snapshot).ok()?;
         let mut cur_row = 0u32;
@@ -1680,21 +1711,22 @@ impl TermPane {
                 while let Some(c) = cell_it.next() {
                     let graphemes = c.graphemes_len().unwrap_or(0);
                     if graphemes == 0 {
-                        row_text.push(' ');
-                        char_to_col.push(col);
-                    } else {
-                        buf.clear();
-                        if c.graphemes_utf8(&mut buf).is_ok() {
-                            buf.retain(|ch| !matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'));
-                            let s = if buf.is_empty() { " " } else { &buf };
-                            for ch in s.chars() {
-                                row_text.push(ch);
-                                char_to_col.push(col);
-                            }
-                        } else {
-                            row_text.push(' ');
+                        // A wide glyph's tail cell carries no text of its own;
+                        // its head cell already contributed the character.
+                        col += 1;
+                        continue;
+                    }
+                    buf.clear();
+                    if c.graphemes_utf8(&mut buf).is_ok() {
+                        buf.retain(|ch| !matches!(ch, '\u{FE00}'..='\u{FE0F}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'));
+                        let s = if buf.is_empty() { " " } else { &buf };
+                        for ch in s.chars() {
+                            row_text.push(ch);
                             char_to_col.push(col);
                         }
+                    } else {
+                        row_text.push(' ');
+                        char_to_col.push(col);
                     }
                     col += 1;
                 }
@@ -1711,7 +1743,7 @@ impl TermPane {
                         let clean = raw_token.trim_end_matches(|c: char| c == ',' || c == ';' || c == '.');
 
                         let is_url = clean.starts_with("http://") || clean.starts_with("https://");
-                        let is_path = clean.contains('/') || (clean.contains('.') && !clean.ends_with('.'));
+                        let is_path = clean.contains('/') || names_a_file(clean, &pane_dir);
 
                         if (is_url || is_path) && clean.len() >= 3 {
                             let char_start = row_text[..token_start].chars().count();
@@ -3055,6 +3087,68 @@ mod tests {
             .expect("a bare URL stays clickable");
         assert_eq!(target, "https://example.com/plain");
         assert_eq!((start, end), (4, 29));
+    }
+
+    /// A decimal or a version is not a path: a dot alone does not make one, the
+    /// name has to exist on disk.
+    #[test]
+    fn link_at_cell_ignores_numbers_and_finds_urls() {
+        let mut pane = test_pane();
+        pane.term
+            .vt_write(b"pi is 3.14 and release v1.2 ships\r\n");
+        assert!(
+            pane.link_at_cell(0, 7).is_none(),
+            "a bare decimal is not a file: {:?}",
+            pane.link_at_cell(0, 7)
+        );
+        assert!(
+            pane.link_at_cell(0, 25).is_none(),
+            "a bare version is not a file: {:?}",
+            pane.link_at_cell(0, 25)
+        );
+
+        pane.term.vt_write(b"see https://example.com/x now\r\n");
+        let (target, start, end) = pane.link_at_cell(1, 8).expect("a URL stays clickable");
+        assert_eq!(target, "https://example.com/x");
+        assert_eq!((start, end), (4, 25));
+    }
+
+    /// The shell's own OSC 7 report beats `/proc/{pid}/cwd`, which only knows
+    /// this machine's view of the child — the one an ssh or container hop hides.
+    #[test]
+    fn pwd_prefers_osc7_over_proc_cwd() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+        let spawn_dir = std::env::temp_dir();
+        let mut pane = TermPane::new(
+            80,
+            24,
+            cell,
+            Some("/bin/sh"),
+            &[],
+            spawn_dir.to_str(),
+            100,
+            1024 * 1024,
+            true,
+            None,
+        )
+        .expect("a pane with a live child has a /proc entry");
+        assert_eq!(
+            pane.pwd(),
+            spawn_dir.to_string_lossy(),
+            "the child's own directory, before any OSC 7"
+        );
+
+        pane.term
+            .vt_write(b"\x1b]7;file://localhost/tmp/osc7-elsewhere\x1b\\");
+        assert_eq!(
+            pane.pwd(),
+            "/tmp/osc7-elsewhere",
+            "the shell's OSC 7 report wins over /proc"
+        );
     }
 
     /// A pane that never used kitty graphics must not walk the image storage; the

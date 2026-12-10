@@ -8,7 +8,8 @@ use std::path::PathBuf;
 pub struct Config {
     /// Font family to use for terminal panes (defaults to bundled JetBrains Mono).
     pub font_family: Option<String>,
-    /// Font size in points (scaled by DPI at runtime).
+    /// Font size in points (scaled by DPI at runtime), clamped to 6..=72.
+    #[serde(deserialize_with = "clamp_font_size")]
     pub font_size: f32,
     /// Built-in theme name, see theme.rs
     pub theme: String,
@@ -16,13 +17,16 @@ pub struct Config {
     pub scrollback: usize,
     /// Shell to spawn (defaults to $SHELL).
     pub shell: Option<String>,
-    /// Padding around terminal cells in logical px.
+    /// Padding around terminal cells in logical px, clamped to 0..=64.
+    #[serde(deserialize_with = "clamp_spacing")]
     pub padding: f32,
-    /// Row gap in px between terminal lines.
+    /// Row gap in px between terminal lines, clamped to 0..=64.
+    #[serde(deserialize_with = "clamp_spacing")]
     pub row_gap: f32,
-    /// Per-pane durable-session log cap in MiB. Logs are front-truncated
-    /// when they exceed this; raise it to keep more history, lower it to
-    /// bound disk usage.
+    /// Per-pane durable-session log cap in MiB, clamped to 0..=65536. Logs are
+    /// front-truncated when they exceed this; raise it to keep more history,
+    /// lower it to bound disk usage.
+    #[serde(deserialize_with = "clamp_max_log_mb")]
     pub max_log_mb: u64,
     /// Terminal cursor visual style ("block", "bar", "beam", "underline", "hollow").
     pub cursor_style: Option<String>,
@@ -40,6 +44,48 @@ pub struct Config {
     pub ai: AiConfig,
     /// Durable remote sessions (ghostd).
     pub remote: RemoteConfig,
+}
+
+/// Upper bound on [`Config::max_log_mb`]: 64 GiB per pane log, which keeps the
+/// MiB-to-bytes conversion every caller does inside `u64`.
+pub const MAX_LOG_MB: u64 = 64 * 1024;
+
+/// Reads a number and holds it inside `lo..=hi`, so a nonsense value costs the
+/// user that setting rather than the start (`NaN` clamps to `lo`).
+fn clamped<'de, D, T>(deserializer: D, lo: T, hi: T) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + PartialOrd,
+{
+    let value = T::deserialize(deserializer)?;
+    if value.partial_cmp(&lo).is_none_or(|o| o == std::cmp::Ordering::Less) {
+        return Ok(lo);
+    }
+    if value.partial_cmp(&hi).is_some_and(|o| o == std::cmp::Ordering::Greater) {
+        return Ok(hi);
+    }
+    Ok(value)
+}
+
+fn clamp_font_size<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    clamped(deserializer, 6.0, 72.0)
+}
+
+fn clamp_spacing<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    clamped(deserializer, 0.0, 64.0)
+}
+
+fn clamp_max_log_mb<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    clamped(deserializer, 0, MAX_LOG_MB)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -226,6 +272,10 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Loads `config.toml`, writing a commented default file the first time.
+    ///
+    /// A file that will not parse costs the user their settings, not the start:
+    /// the defaults are used and the error is reported on stderr.
     pub fn load() -> Self {
         let path = Self::path();
         match std::fs::read_to_string(&path) {
@@ -236,7 +286,22 @@ impl Config {
                     Self::default()
                 }
             },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Self::write_default(&path);
+                Self::default()
+            }
             Err(_) => Self::default(),
+        }
+    }
+
+    /// Writes [`DEFAULT_CONFIG`] to `path`, creating the directory, and reports
+    /// a failure without failing the start.
+    fn write_default(path: &std::path::Path) {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(path, DEFAULT_CONFIG) {
+            eprintln!("ghostwave: could not create {}: {e}", path.display());
         }
     }
 
@@ -251,6 +316,37 @@ impl Config {
         base.join("ghostwave").join("config.toml")
     }
 }
+
+/// What a first run writes to `config.toml`: every field this build reads, at
+/// its default, with the values that are worth explaining commented above them.
+pub const DEFAULT_CONFIG: &str = r#"# ghostwave configuration. Every key is optional; this file is written with the
+# defaults on first run, and unknown keys are ignored.
+
+# font_family = "JetBrains Mono"   # any system font; defaults to the bundled face
+font_size = 12.0                   # points, clamped to 6..=72
+theme = "tokyonight"
+scrollback = 10000                 # lines per pane
+max_log_mb = 32                    # per-pane session log cap, clamped to 65536
+padding = 6.0                      # cell padding, clamped to 0..=64
+row_gap = 4.0                      # row gap, clamped to 0..=64
+# shell = "/bin/fish"              # defaults to $SHELL
+# cursor_style = "block"           # "block", "bar", "beam", "underline", "hollow"
+
+visual_wave = true
+wave_speed = 1.0
+wave_amplitude = 1.0
+
+[ai]
+base_url = "https://api.minimax.chat/v1"
+model = "MiniMax-M2"
+api_key_env = "MINIMAX_API_KEY"
+
+[remote]
+auto_reconnect = true
+reconnect_attempts = 5
+reconnect_delay_secs = 3
+durable_ssh_placement = "own-session"   # or "pane"
+"#;
 
 #[cfg(test)]
 mod tests {
@@ -345,6 +441,21 @@ mod tests {
         assert_eq!(cfg.ai.model, "test-model");
         assert_eq!(cfg.ai.api_key_env, "TEST_KEY");
         assert_eq!(cfg.ai.system_prompt, "hello");
+    }
+
+    #[test]
+    fn config_clamps_invalid_numeric_fields() {
+        let cfg = parse_toml(
+            "font_size = -5.0\npadding = 400.0\nrow_gap = -2.0\nmax_log_mb = 99999999999999999\n",
+        );
+        assert_eq!(cfg.font_size, 6.0, "the font size is clamped up to its floor");
+        assert_eq!(cfg.padding, 64.0, "padding is clamped down to its ceiling");
+        assert_eq!(cfg.row_gap, 0.0, "the row gap is clamped up to zero");
+        assert_eq!(cfg.max_log_mb, 64 * 1024, "the log cap is bounded");
+        assert!(
+            cfg.max_log_mb.checked_mul(1024 * 1024).is_some(),
+            "and its byte count cannot overflow"
+        );
     }
 
     #[test]

@@ -10,15 +10,15 @@ named and saved to disk, and one is restored on launch.
 
 The front-end is iced. Until September 2026 it was a macroquad game-engine
 front-end; that build is archived (see [Retired](#retired-the-macroquad-front-end))
-and is the only implementation of a few things listed under
-[Not in this build](#not-in-this-build).
+and is still the only implementation of a few things this one has not ported.
 
 ## Features
 
 - Tabs, split panes (right/down/stacked), zoom, resize and move via mode keys
-- **CWD Auto-Inheritance (OSC 7 / `/proc/{pid}/cwd`)**: new splits and tabs inherit the active shell's live directory.
+- **CWD Auto-Inheritance (OSC 7 / `/proc/{pid}/cwd`)**: new splits and tabs inherit the active shell's live directory. The shell's own OSC 7 report wins, so the directory survives ssh and container hops.
 - **Clickable Links & Files (`Ctrl+Click`)**: `Ctrl+Click` on a web URL opens your browser via `xdg-open`; a local file path opens in a preview pane.
 - **Synchronized Panes (Broadcast Input)**: `Ctrl+p b` (or `Ctrl+t s`) sends input to every pane in the tab at once, with a `[SYNC]` badge.
+- **Durable SSH (`ds <host>`)**: a `ds` connection runs `ghostd` on the remote host, so the session survives a dropped connection, a closed window or a restart — reconnect and the same shell is there. `dsp` / `dss` pick where the attach tab opens for one command.
 - **Scratchpad Drawer (`F12` / `Ctrl+~`)**: a floating terminal overlay that toggles visibility without killing what runs inside it.
 - **Floating panes**: the float bind lifts the focused pane out of the layout and paints it above everything else; hiding keeps it running and drains its output while invisible, and cycling brings hidden floats back.
 - **Named sessions**: `Ctrl+o` opens the session manager. Sessions are saved to disk on switch and on quit, the last one is restored on launch (all of its tabs and panes, with scrollback), and you can rename, delete or detach. Pane output is logged and capped (`max_log_mb`).
@@ -38,8 +38,8 @@ and is the only implementation of a few things listed under
 |------|--------|
 | `F12` / `Ctrl+~` | toggle dropdown scratchpad drawer |
 | `Ctrl+Click` | open URL in browser or file path in preview pane |
-| `Ctrl+p` | pane mode (n new, d down, r right, s stacked, x close, h/j/k/l focus, p cycle, f float, e hide float, E cycle float, b sync/broadcast, z frames, c rename) |
-| `Ctrl+t` | tab mode (n new, d close, o next, p prev, r rename, s toggle sync) |
+| `Ctrl+p` | pane mode (n new, d down, r right, s stacked, x close, h/j/k/l focus, p cycle, w cycle stack, f float, e hide float, E cycle float, b sync/broadcast, z zoom, Z frames, c rename) |
+| `Ctrl+t` | tab mode (n new, x close, r rename, s toggle sync, h/l prev/next, 1-9 go to tab, Tab last tab) |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | next / previous tab |
 | `Alt+n` | new split pane |
 | `Alt+f` | toggle pane fullscreen within window |
@@ -53,12 +53,11 @@ and is the only implementation of a few things listed under
 | `Ctrl+Shift+P` | command palette |
 | `Ctrl+Shift+F` | find |
 | `Ctrl+Shift+C` / `V` | copy / paste |
-| right-click tab | tab menu: rename, close |
 
 ## Build & run
 
 Requires: Rust (>= 1.90), Zig 0.15.2 (for the vendored ghostty build),
-a Wayland session, and the usual dlopen-able GL/wayland/X11 libs.
+a Wayland session, and the usual dlopen-able GL/Vulkan/wayland/X11 libs.
 
 ```sh
 nix-shell ./shell.nix     # dev shell with everything pinned (NixOS)
@@ -68,18 +67,21 @@ cargo run
 
 ## Configuration
 
-`~/.config/ghostwave/config.toml` (created with defaults on first run):
+`~/.config/ghostwave/config.toml` (written with the defaults below on first
+run; every key is optional):
 
+```toml
 # Appearance
 font_family = "JetBrains Mono" # optional system font name; defaults to bundled JetBrains Mono
-# font_size is in points (12 = 12pt, like ghostty/waveterm)
+# font_size is in points (12 = 12pt, like ghostty/waveterm); clamped to 6..=72
 font_size = 12.0
 theme = "tokyonight"
 scrollback = 10000          # terminal scrollback lines per pane
 max_log_mb = 32             # per-pane session log cap (MiB), front-truncated
-padding = 6.0
-row_gap = 4.0
+padding = 6.0               # cell padding, clamped to 0..=64
+row_gap = 4.0               # row gap, clamped to 0..=64
 cursor_style = "block"      # "block", "bar", "beam", "underline", "hollow"
+# shell = "/bin/fish"       # defaults to $SHELL
 
 # Visual candy
 visual_wave = true          # living reactive sine wave in status bar
@@ -99,7 +101,7 @@ reconnect_delay_secs = 3
 # ssh-<host> session; "pane" adds the attach tab to the session you are in.
 # The palette's `dsp <host>` / `dss <host>` override it for one command.
 durable_ssh_placement = "own-session"
-
+```
 
 Session data (pane logs + session state) lives in
 `~/.local/share/ghostwave/`.

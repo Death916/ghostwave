@@ -570,8 +570,9 @@ where
         .cursor
         .map(to_color)
         .unwrap_or_else(|| rgb(theme.cursor));
-    let cursor_style = snapshot
-        .cursor_visual_style()
+    let cursor_style = term
+        .cursor_style
+        .or_else(|| snapshot.cursor_visual_style().ok())
         .unwrap_or(CursorVisualStyle::Block);
     // libghostty-vt 0.2.2 exposes no cursor-text colour, so a solid block inverts
     // its glyph to the pane background.

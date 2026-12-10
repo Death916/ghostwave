@@ -8,10 +8,10 @@
 # - zig_0_15 (0.15.2) is REQUIRED by libghostty-vt-sys's vendored build
 #   (ghostty 1.3.2-dev pins it; zig 0.16 breaks the build).
 # - rustc >= 1.90 required (libghostty-vt uses edition 2024).
-# - miniquad (macroquad) dlopens GL/wayland/x11 libs at RUNTIME, so they
-#   must be on LD_LIBRARY_PATH. mkShell does not derive that from
-#   buildInputs here, so we set it explicitly (nix.dev: any string-coercible
-#   attr becomes an env var; makeLibraryPath is the canonical helper).
+# - iced's wgpu backend dlopens its loader and windowing libs at RUNTIME, so
+#   libvulkan, GL/EGL, wayland and X11 must be on LD_LIBRARY_PATH. mkShell does
+#   not derive that from buildInputs here, so it is set explicitly (makeLibraryPath
+#   is the canonical helper).
 # - jetbrains-mono is a fallback font; the app embeds its own copy of
 #   JetBrainsMono-Medium.ttf in assets/, so fonts are optional.
 # - git + curl needed by the vendored build (build.rs clones ghostty once).
@@ -33,10 +33,11 @@ pkgs.mkShell {
     jq
   ];
 
-  # Runtime dlopen libs for miniquad: libGL.so.1/libEGL.so.1 (GL),
-  # libwayland-*.so (Wayland backend), libxkbcommon.so.0, libX11.so.6 and
+  # Runtime dlopen libs for iced/wgpu: the Vulkan loader, libGL.so.1/libEGL.so.1
+  # (GL), libwayland-*.so (Wayland backend), libxkbcommon.so.0, libX11.so.6 and
   # friends (X11 fallback backend).
   LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (with pkgs; [
+    vulkan-loader
     libGL
     wayland
     libxkbcommon

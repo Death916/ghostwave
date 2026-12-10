@@ -51,6 +51,33 @@ pub(crate) fn debug_cursor() -> bool {
     *FLAG.get_or_init(|| std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some())
 }
 
+/// The link under a Ctrl+left-press, if the press landed on one.
+///
+/// Returns `None` for every other event, so the caller forwards it to the pane
+/// unchanged; a hit means the press is spent opening the target.
+fn ctrl_clicked_link(
+    pane: &mut pane::Pane,
+    rect: ghostwave::layout::Rect,
+    ev: ghostwave::term::MouseEv,
+    mods: libghostty_vt::key::Mods,
+    cell: ghostwave::term::CellDims,
+    padding: f32,
+) -> Option<String> {
+    let left_press = matches!(
+        ev.kind,
+        ghostwave::term::MouseEvKind::Press(libghostty_vt::mouse::Button::Left)
+    );
+    if !left_press || !mods.contains(libghostty_vt::key::Mods::CTRL) {
+        return None;
+    }
+    let libghostty_vt::terminal::Point::Viewport(at) =
+        pane.term.grid_point(ev.x, ev.y, rect, cell, padding)
+    else {
+        return None;
+    };
+    pane.term.link_at_cell(at.y, at.x).map(|(target, _, _)| target)
+}
+
 /// Cell metrics are measured from it and the canvas draws text with it.
 pub const FONT_BYTES: &[u8] = ui_fonts::PRIMARY_BYTES;
 
@@ -157,8 +184,7 @@ static SELF_TEST_DRAG_DONE: std::sync::atomic::AtomicBool =
 static VIZ_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl App {
-    fn new() -> (Self, Task<Message>) {
-        let config = Config::load();
+    fn new(config: Config) -> (Self, Task<Message>) {
         let cell = pane::cell_dims(ui_fonts::primary_bytes(), config.font_size, config.row_gap);
         let mut state = AppState::new(config, cell, START_WINDOW).expect("spawn the first pane");
         ui_session::restore_last(&mut state);
@@ -274,6 +300,24 @@ impl App {
         eprintln!("[ghostwave] viz hook: visualizer pane opened");
     }
 
+    /// Opens a Ctrl+clicked link: a URL in the browser, anything else through
+    /// the app's own preview pane.
+    fn open_link(&mut self, target: String) {
+        if target.starts_with("http://") || target.starts_with("https://") {
+            let spawned = std::process::Command::new("xdg-open")
+                .arg(&target)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Err(e) = spawned {
+                self.state.toast(format!("could not open {target}: {e}"));
+            }
+            return;
+        }
+        input::execute(&mut self.state, Action::OpenFile(target));
+    }
+
     fn update(&mut self, message: Message) -> Task<Message> {
         let mut follow = Task::none();
         match message {
@@ -356,7 +400,14 @@ impl App {
                         w,
                         h,
                     };
-                    guard.mouse_event(rect, self.state.cell, self.state.config.padding, ev, mods);
+                    let link = ctrl_clicked_link(&mut guard, rect, ev, mods, self.state.cell, self.state.config.padding);
+                    if link.is_none() {
+                        guard.mouse_event(rect, self.state.cell, self.state.config.padding, ev, mods);
+                    }
+                    drop(guard);
+                    if let Some(target) = link {
+                        self.open_link(target);
+                    }
                 }
             }
             Message::KeyDown {
@@ -897,7 +948,8 @@ fn main() -> iced::Result {
     let config = Config::load();
     ui_fonts::init(config.font_family.as_deref());
 
-    let mut app = iced::application(App::new, App::update, App::view)
+    let boot = config.clone();
+    let mut app = iced::application(move || App::new(boot.clone()), App::update, App::view)
         .title(App::title)
         .subscription(App::subscription)
         .window_size(START_WINDOW)

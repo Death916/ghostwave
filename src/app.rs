@@ -581,15 +581,34 @@ impl AppState {
     /// starting in the focused pane's directory.
     pub(crate) fn spawn_pane(&self) -> Result<(PaneId, SharedPane)> {
         let cwd = self.spawn_cwd();
-        let mut pane = Pane::spawn(
-            SPAWN_COLS,
-            SPAWN_ROWS,
-            self.cell,
-            self.config.scrollback,
-            self.config.max_log_mb * 1024 * 1024,
-            cwd.as_deref(),
-        )?;
+        let log_cap = self.config.max_log_mb * 1024 * 1024;
+        let mut pane = match self.config.shell.as_deref() {
+            Some(shell) => Pane::spawn_program(
+                SPAWN_COLS,
+                SPAWN_ROWS,
+                self.cell,
+                self.config.scrollback,
+                log_cap,
+                Some(shell),
+                &[],
+                cwd.as_deref(),
+                None,
+            )?,
+            None => Pane::spawn(
+                SPAWN_COLS,
+                SPAWN_ROWS,
+                self.cell,
+                self.config.scrollback,
+                log_cap,
+                cwd.as_deref(),
+            )?,
+        };
         pane.apply_theme(&self.theme);
+        pane.term.cursor_style = self
+            .config
+            .cursor_style
+            .as_deref()
+            .and_then(ghostwave::term::TermPane::parse_cursor_style);
         let id = pane.id;
         Ok((id, Arc::new(Mutex::new(pane))))
     }
@@ -1244,15 +1263,25 @@ impl AppState {
         self.toast(format!("theme: {name}"));
     }
 
-    /// Re-applies the current theme colors across all live terminals.
+    /// Re-applies the current theme colors across all live terminals, and the
+    /// configured cursor style when `cursor_style` names one this build knows.
     pub fn apply_terminal_colors(&self) {
+        let cursor_style = self
+            .config
+            .cursor_style
+            .as_deref()
+            .and_then(ghostwave::term::TermPane::parse_cursor_style);
         for tab in &self.tabs {
             for handle in tab.term_handles() {
-                handle.lock().unwrap().apply_theme(&self.theme);
+                let mut guard = handle.lock().unwrap();
+                guard.apply_theme(&self.theme);
+                guard.term.cursor_style = cursor_style;
             }
         }
         if let Some(handle) = self.scratchpad.pane_handle() {
-            handle.lock().unwrap().apply_theme(&self.theme);
+            let mut guard = handle.lock().unwrap();
+            guard.apply_theme(&self.theme);
+            guard.term.cursor_style = cursor_style;
         }
     }
 

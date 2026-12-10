@@ -551,11 +551,8 @@ pub fn horizon_y(height: f32) -> f32 {
     height * HORIZON_RATIO
 }
 
-/// Computes the grid scrolling phase in `[0.0, 1.0)`.
-///
-/// `time` is the visualizer clock, which [`VisualizerPane::tick`] already
-/// advances by the speed multiplier; multiplying here again would scale the
-/// animation quadratically.
+/// Computes the grid scrolling phase in `[0.0, 1.0)` from the visualizer clock,
+/// which [`VisualizerPane::tick`] has already scaled by the speed multiplier.
 #[inline]
 pub fn grid_scroll_phase(time: f32) -> f32 {
     let p = (time * 0.6).fract();
