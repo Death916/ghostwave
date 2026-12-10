@@ -4,10 +4,10 @@
 
 use ghostwave::term::{CellDims, PlacementBox, ReconnectState, pane_placement_boxes};
 use ghostwave::theme::Theme as GhostTheme;
+use iced::font::{Style as FontStyle, Weight};
 use iced::widget::canvas::{Frame, Stroke, Text as CanvasText};
 use iced::widget::text;
 use iced::{Color, Font, Pixels, Point, Rectangle, Size, alignment, mouse};
-use iced::font::{Style as FontStyle, Weight};
 
 use libghostty_vt::kitty::graphics;
 use libghostty_vt::render::{CursorViewport, CursorVisualStyle, Dirty};
@@ -245,10 +245,8 @@ fn cursor_col(vp: CursorViewport) -> u16 {
     }
 }
 
-/// Whether the cursor is drawn as an outline rather than a solid fill.
-///
-/// A hollow block is always stroked; so is every cursor of a pane that does not
-/// hold focus, so the unfocused pane never hides the glyph under a solid block.
+/// Whether the cursor is drawn as an outline rather than a solid fill: a hollow
+/// block, and every cursor of a pane that does not hold focus.
 fn cursor_is_hollow(style: CursorVisualStyle, focused: bool) -> bool {
     !focused || style == CursorVisualStyle::BlockHollow
 }
@@ -795,12 +793,7 @@ where
 
             if solid_cursor_cell == Some((row_idx as u16, col_idx)) {
                 fg = cursor_ink;
-                if c
-                    .raw_cell()
-                    .ok()
-                    .and_then(|cell| cell.wide().ok())
-                    == Some(CellWide::Wide)
-                {
+                if c.raw_cell().ok().and_then(|cell| cell.wide().ok()) == Some(CellWide::Wide) {
                     cursor_wide = true;
                 }
             }
@@ -948,7 +941,10 @@ where
         if cursor_is_hollow(cursor_style, focused) {
             let outline = Rectangle::new(
                 Point::new(at.x + 0.5, at.y + 0.5),
-                Size::new((extent.width - 1.0).max(1.0), (extent.height - 1.0).max(1.0)),
+                Size::new(
+                    (extent.width - 1.0).max(1.0),
+                    (extent.height - 1.0).max(1.0),
+                ),
             );
             frame.stroke_rectangle(
                 outline.position(),
@@ -2574,11 +2570,8 @@ mod tests {
         (c.r, c.g, c.b)
     }
 
-    /// A grapheme-less cell paints its SGR foreground, not the default one.
-    ///
-    /// `\x1b[32;7m` inverts a wide glyph, so both of its cells must be the
-    /// palette green; the tail cell holds no grapheme but still carries the SGR
-    /// foreground, and it is left at the default foreground without this.
+    /// A grapheme-less cell paints its SGR foreground: the tail of an inverse
+    /// wide glyph holds no grapheme but still has to paint the cell green.
     #[test]
     fn inverse_empty_cell_uses_sgr_fg_color() {
         let cell = CellDims {
@@ -2593,7 +2586,10 @@ mod tests {
         let mut pane = headless_pane(24, 6, cell);
         pane.ingest("\x1b[32;7m\u{65e5}\x1b[0m".as_bytes());
         let green = palette_colour(&mut pane, 2);
-        assert_ne!(green, default_fg, "palette 2 must differ from the default fg");
+        assert_ne!(
+            green, default_fg,
+            "palette 2 must differ from the default fg"
+        );
 
         let raster = rasterise(&mut pane, size, cell, 1.0);
         let x = PADDING as u32 + cell.w as u32 + cell.w as u32 / 2;
