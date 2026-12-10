@@ -66,8 +66,8 @@ pub fn next_name() -> String {
 /// layout they sit in.
 ///
 /// Content panes (a preview, an AI chat, the visualizer) have no pty and are not
-/// saved; the cell one of them occupied keeps its position pointing at the tab's
-/// first pane, which is the same fallback the reference's own remap uses. A
+/// saved; the cell one of them occupied is pruned out of the layout rather than
+/// folded onto a terminal, so a restore never puts one pane in two cells. A
 /// floating pane has no grid cell either, so it is not saved — sessions carry the
 /// tiled layout only.
 pub fn snapshot(state: &AppState) -> SessionState {
@@ -75,6 +75,10 @@ pub fn snapshot(state: &AppState) -> SessionState {
         tabs: state.tabs.iter().map(tab_state).collect(),
     }
 }
+
+/// A pane index no saved pane holds, used to mark a cell that [prune_layout]
+/// drops.
+const UNSAVED: usize = usize::MAX;
 
 /// One tab's saved state: its terminals in tab order, addressed by their new
 /// index, and its layout tree remapped onto them.
@@ -110,8 +114,8 @@ fn tab_state(tab: &Tab) -> TabState {
         .enumerate()
         .map(|(at, id)| (*id, at))
         .collect();
-    let root = Some(grid_session::node_from_state(&tab.grid, |id| {
-        position.get(&id).copied().unwrap_or(0)
+    let root = prune_layout(grid_session::node_from_state(&tab.grid, |id| {
+        position.get(&id).copied().unwrap_or(UNSAVED)
     }));
     TabState {
         name: tab.name.clone(),
@@ -121,11 +125,49 @@ fn tab_state(tab: &Tab) -> TabState {
     }
 }
 
+/// Drop the layout cells no terminal pane kept, collapsing a split whose other
+/// child is gone. `None` when nothing survived.
+fn prune_layout(node: ghostwave::layout::Node) -> Option<ghostwave::layout::Node> {
+    use ghostwave::layout::Node;
+    match node {
+        Node::Leaf { pane } => (pane != UNSAVED).then_some(Node::Leaf { pane }),
+        Node::Stack { panes, active } => {
+            let active_pane = panes.get(active).copied();
+            let kept: Vec<usize> = panes.into_iter().filter(|pane| *pane != UNSAVED).collect();
+            match kept.len() {
+                0 => None,
+                1 => Some(Node::Leaf { pane: kept[0] }),
+                _ => {
+                    let active = active_pane
+                        .and_then(|pane| kept.iter().position(|kept| *kept == pane))
+                        .unwrap_or(0);
+                    Some(Node::Stack {
+                        panes: kept,
+                        active,
+                    })
+                }
+            }
+        }
+        Node::Split { dir, ratio, a, b } => match (prune_layout(*a), prune_layout(*b)) {
+            (Some(a), Some(b)) => Some(Node::Split {
+                dir,
+                ratio,
+                a: Box::new(a),
+                b: Box::new(b),
+            }),
+            (Some(only), None) | (None, Some(only)) => Some(only),
+            (None, None) => None,
+        },
+    }
+}
+
 /// Persists the workspace under the session it runs inside, and remembers that
 /// session as the last one used.
 ///
 /// A workspace with no terminal pane at all is not written: a deleted or
-/// never-populated session must not come back.
+/// never-populated session must not come back. On the quit path the pane logs are
+/// flushed to disk first, since a chunk still queued in a log worker is missing
+/// from the next launch's replay.
 pub fn save(state: &AppState) {
     let sess = snapshot(state);
     if sess.tabs.iter().all(|tab| tab.panes.is_empty()) {
@@ -133,6 +175,25 @@ pub fn save(state: &AppState) {
     }
     core::save(&state.current_session, &sess);
     core::set_last_session(&state.current_session);
+    if state.quit {
+        flush_logs(state);
+    }
+}
+
+/// Waits for every terminal pane's log worker to report its queued bytes on disk.
+fn flush_logs(state: &AppState) {
+    let timeout = std::time::Duration::from_millis(200);
+    for tab in &state.tabs {
+        for entry in tab.panes.iter().flatten() {
+            let Some(pane) = entry.term() else {
+                continue;
+            };
+            let guard = pane.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(log) = guard.term.log.as_ref() {
+                log.flush_sync(timeout);
+            }
+        }
+    }
 }
 
 /// Restores the session the front-end starts inside, when anything is saved
@@ -204,6 +265,9 @@ pub fn delete_current(state: &mut AppState) {
 
 /// Renames the session the picker had selected — or the one the workspace runs
 /// inside — preserving its panes and their logs.
+///
+/// The name is sanitized first; a name that sanitizes to nothing, or that already
+/// belongs to another saved session, is refused with a toast and nothing moves.
 pub fn rename(state: &mut AppState, new_name: &str) {
     let old = std::mem::take(&mut state.rename_target);
     let old = if old.is_empty() {
@@ -211,13 +275,17 @@ pub fn rename(state: &mut AppState, new_name: &str) {
     } else {
         old
     };
-    if old == new_name || new_name.is_empty() {
+    let new_name = core::sanitize_name(new_name);
+    if new_name.is_empty() || core::session_path(&old) == core::session_path(&new_name) {
         return;
     }
-    core::rename(&old, new_name);
+    if !core::rename(&old, &new_name) {
+        state.toast(format!("cannot rename session to {new_name}: it exists"));
+        return;
+    }
     if old == state.current_session {
-        state.current_session = new_name.to_string();
-        core::set_last_session(new_name);
+        state.current_session = new_name.clone();
+        core::set_last_session(&new_name);
         // The renamed session is the one this workspace runs inside, so write it
         // now: a rename of a session that was never saved would otherwise leave
         // nothing on disk under the new name.
@@ -411,6 +479,7 @@ mod tests {
 
     use super::*;
     use crate::app::AppState;
+    use crate::pane::ContentPane;
     use ghostwave::config::Config;
     use ghostwave::layout::{Node, SplitDir};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -622,5 +691,39 @@ mod tests {
         assert!(core::load(&other).is_none(), "and its file is gone");
 
         core::delete(&current);
+    }
+
+    #[test]
+    fn saving_tab_with_content_pane_does_not_duplicate_pane_zero() {
+        let _guard = test_lock();
+        let mut s = state();
+        let name = unique("content-pane");
+        s.current_session = name.clone();
+        s.add_content(SplitDir::Vertical, ContentPane::ai(s.config.ai.clone()));
+        assert_eq!(s.current().grid.len(), 2, "a terminal cell and an ai cell");
+
+        save(&s);
+        let saved = core::load(&name).expect("the session file was written");
+        assert_eq!(saved.tabs[0].panes.len(), 1, "only the terminal is saved");
+        assert!(
+            matches!(&saved.tabs[0].root, Some(Node::Leaf { pane: 0 })),
+            "the saved layout is the terminal alone, got {:?}",
+            saved.tabs[0].root
+        );
+
+        let mut opened = state();
+        let scratch = unique("scratch");
+        opened.current_session = scratch.clone();
+        switch(&mut opened, &name);
+
+        assert_eq!(
+            opened.current().grid.len(),
+            1,
+            "the restored grid has one cell, not two pointing at pane 0"
+        );
+        assert_eq!(live_panes(&opened), 1, "one terminal came back");
+
+        core::delete(&name);
+        core::delete(&scratch);
     }
 }
