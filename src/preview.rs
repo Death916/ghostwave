@@ -6,6 +6,7 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,9 @@ pub const MAX_TEXT: u64 = 4 * 1024 * 1024;
 
 /// Maximum number of bytes (16 KiB) read for binary hex dump preview.
 pub const MAX_HEX_BYTES: usize = 16 * 1024;
+
+/// Number of leading bytes read to parse an image's header dimensions.
+const IMAGE_HEADER_BYTES: u64 = 64 * 1024;
 
 /// Categorization of previewable files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -159,6 +163,12 @@ impl PreviewPane {
 
     /// Loads or reloads file content, directory listing, image dimensions, or hex dump from disk.
     pub fn load(&mut self) {
+        self.error = None;
+        self.lines.clear();
+        self.hex_rows.clear();
+        self.dir_entries.clear();
+        self.img_size = None;
+
         let p = &self.path;
         if !p.exists() {
             self.error = Some(format!("no such file: {}", p.display()));
@@ -205,9 +215,18 @@ impl PreviewPane {
             return;
         }
 
-        if let Ok(md) = fs::metadata(p) {
-            self.file_size = md.len();
+        let md = match fs::metadata(p) {
+            Ok(md) => md,
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return;
+            }
+        };
+        if !md.file_type().is_file() {
+            self.error = Some("not a regular file".into());
+            return;
         }
+        self.file_size = md.len();
 
         let is_image = p
             .extension()
@@ -217,29 +236,21 @@ impl PreviewPane {
 
         if is_image {
             self.kind = PreviewKind::Image;
-            match fs::read(p) {
-                Ok(bytes) => {
-                    self.img_size = parse_image_dimensions(&bytes);
-                }
+            match read_prefix(p, IMAGE_HEADER_BYTES) {
+                Ok(bytes) => self.img_size = parse_image_dimensions(&bytes),
                 Err(e) => self.error = Some(e.to_string()),
             }
             return;
         }
 
         if self.file_size > MAX_TEXT {
-            self.error = Some(format!(
-                "file too large for text preview ({}, limit 4 MiB)",
-                format_size(self.file_size)
-            ));
             self.kind = PreviewKind::Binary;
-            if let Ok(bytes) = fs::read(p) {
-                let limit = bytes.len().min(MAX_HEX_BYTES);
-                self.hex_rows = format_hex_dump(&bytes[..limit]);
-                self.lines = self
-                    .hex_rows
-                    .iter()
-                    .map(|r| format!("{:08x}: {}  |{}|", r.offset, r.hex, r.ascii))
-                    .collect();
+            match read_prefix(p, MAX_HEX_BYTES as u64) {
+                Ok(bytes) => {
+                    self.hex_rows = format_hex_dump(&bytes);
+                    self.lines = hex_dump_lines(&self.hex_rows);
+                }
+                Err(e) => self.error = Some(e.to_string()),
             }
             return;
         }
@@ -250,11 +261,7 @@ impl PreviewPane {
                     self.kind = PreviewKind::Binary;
                     let limit = bytes.len().min(MAX_HEX_BYTES);
                     self.hex_rows = format_hex_dump(&bytes[..limit]);
-                    self.lines = self
-                        .hex_rows
-                        .iter()
-                        .map(|r| format!("{:08x}: {}  |{}|", r.offset, r.hex, r.ascii))
-                        .collect();
+                    self.lines = hex_dump_lines(&self.hex_rows);
                     return;
                 }
 
@@ -865,20 +872,39 @@ pub fn paginate_lines(scroll: usize, visible_count: usize, total_lines: usize) -
 
 /// Hard-wraps a single text line into chunks with at most `max_chars` characters.
 pub fn wrap_line(line: &str, max_chars: usize) -> Vec<String> {
-    if max_chars == 0 || line.len() <= max_chars {
+    if max_chars == 0 || line.chars().count() <= max_chars {
         return vec![line.to_string()];
     }
     let mut chunks = Vec::new();
-    let mut remainder = line;
-    while remainder.len() > max_chars {
-        let (head, tail) = remainder.split_at(max_chars);
-        chunks.push(head.to_string());
-        remainder = tail;
+    let mut start = 0usize;
+    let mut chars_done = 0usize;
+    for (idx, _) in line.char_indices() {
+        if chars_done == max_chars {
+            chunks.push(line[start..idx].to_string());
+            start = idx;
+            chars_done = 0;
+        }
+        chars_done += 1;
     }
-    if !remainder.is_empty() {
-        chunks.push(remainder.to_string());
-    }
+    chunks.push(line[start..].to_string());
     chunks
+}
+
+/// Reads at most `limit` leading bytes of `path`, for header parsing and truncated previews.
+///
+/// A file shorter than `limit` yields fewer bytes rather than an error; `Err` means the file
+/// could not be opened or read.
+fn read_prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Renders hex dump rows as the fixed-width text lines used by the scrollable preview.
+fn hex_dump_lines(rows: &[HexDumpRow]) -> Vec<String> {
+    rows.iter()
+        .map(|r| format!("{:08x}: {}  |{}|", r.offset, r.hex, r.ascii))
+        .collect()
 }
 
 /// Formats a byte buffer into standard 16-byte hex dump rows.
@@ -1045,6 +1071,20 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("ghostwave-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     #[test]
     fn test_detect_kind_by_path() {
@@ -1220,5 +1260,81 @@ mod tests {
         assert_eq!(format_size(2048), "2.0 KiB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn preview_oversized_file_reads_only_prefix_and_does_not_oom() {
+        let dir = unique_temp_dir("oversized");
+        let path = dir.join("big.bin");
+        let chunk = vec![b'a'; 64 * 1024];
+        {
+            let mut f = fs::File::create(&path).unwrap();
+            for _ in 0..80 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+
+        let pane = PreviewPane::open(&path);
+
+        assert_eq!(pane.file_size, 5 * 1024 * 1024);
+        assert_eq!(pane.kind, PreviewKind::Binary);
+        assert!(
+            pane.error.is_none(),
+            "oversized file produced a fatal preview error: {:?}",
+            pane.error
+        );
+        assert_eq!(
+            pane.hex_rows.len(),
+            MAX_HEX_BYTES / 16,
+            "hex preview should cover exactly the truncated prefix"
+        );
+        assert!(
+            pane.lines.len() <= MAX_HEX_BYTES / 16,
+            "text lines must stay bounded by the hex prefix, got {}",
+            pane.lines.len()
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn preview_wrap_line_handles_multibyte_utf8() {
+        let crabs = "🦀".repeat(50);
+        let chunks = wrap_line(&crabs, 10);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.chars().count() == 10));
+        assert_eq!(chunks.concat(), crabs);
+
+        let mixed = "aé€🦀".repeat(7);
+        let mixed_chunks = wrap_line(&mixed, 3);
+        assert!(mixed_chunks.iter().all(|c| c.chars().count() <= 3));
+        assert_eq!(mixed_chunks.concat(), mixed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_fifo_is_rejected_without_blocking() {
+        let dir = unique_temp_dir("fifo");
+        let fifo = dir.join("pipe");
+        if nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).is_err() {
+            let _ = fs::remove_dir(&dir);
+            return;
+        }
+
+        let (tx, rx) = channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let pane = PreviewPane::open(path);
+            let _ = tx.send(pane.error);
+        });
+
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load() blocked reading a FIFO");
+        assert_eq!(err.as_deref(), Some("not a regular file"));
+
+        let _ = fs::remove_file(&fifo);
+        let _ = fs::remove_dir(&dir);
     }
 }
