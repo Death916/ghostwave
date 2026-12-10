@@ -974,4 +974,101 @@ mod tests {
         assert!(f.rect.width <= win.width);
         assert!(f.rect.height <= win.height);
     }
+
+    use crate::app::AppState;
+    use ghostwave::config::Config;
+
+    /// A workspace with one shell pane in the suite's isolated data dir.
+    fn workspace() -> AppState {
+        let config = Config::load();
+        let cell = crate::pane::cell_dims(crate::FONT_BYTES, config.font_size, config.row_gap);
+        AppState::new(config, cell, Size::new(1200.0, 800.0)).expect("a workspace")
+    }
+
+    /// The float toggle as the action loop runs it, splitting the two mutable
+    /// borrows with the same `mem::take`.
+    fn toggle_float(state: &mut AppState) {
+        let mut scratchpad = std::mem::take(&mut state.scratchpad);
+        scratchpad.toggle_float_pane(state);
+        state.scratchpad = scratchpad;
+    }
+
+    fn pane_id(state: &AppState, index: usize) -> PaneId {
+        state.tabs[0].entry(index).expect("a pane").id()
+    }
+
+    fn in_grid(state: &AppState, id: PaneId) -> bool {
+        state.tabs[0].grid.iter().any(|(_, cell)| cell.contains(id))
+    }
+
+    #[test]
+    fn float_and_embed_round_trip_keeps_pane_in_grid() {
+        let _guard = crate::ui_session::test_lock();
+        let mut state = workspace();
+        state.split(SplitDir::Vertical).expect("a second pane");
+        let floated = pane_id(&state, 0);
+        state.tabs[0].active = 0;
+
+        toggle_float(&mut state);
+        assert!(
+            state.scratchpad.is_floating(floated),
+            "the pane did not become a float"
+        );
+        assert!(!in_grid(&state, floated), "the float is still in the grid");
+
+        toggle_float(&mut state);
+        assert!(
+            state.scratchpad.floating.is_empty(),
+            "the pane was not embedded"
+        );
+        assert!(in_grid(&state, floated), "the pane did not return to the grid");
+    }
+
+    #[test]
+    fn floating_sole_pane_is_rejected_without_duplication() {
+        let _guard = crate::ui_session::test_lock();
+        let mut state = workspace();
+        let only = pane_id(&state, 0);
+
+        toggle_float(&mut state);
+
+        assert!(
+            state.scratchpad.floating.is_empty(),
+            "the only pane of the tab was floated"
+        );
+        assert_eq!(state.tabs[0].grid.len(), 1, "the only grid cell was closed");
+        assert!(in_grid(&state, only), "the sole pane left the grid");
+    }
+
+    #[test]
+    fn floating_stacked_pane_preserves_siblings() {
+        let _guard = crate::ui_session::test_lock();
+        let mut state = workspace();
+        state.split_stacked().expect("a stacked pane");
+        let sibling = pane_id(&state, 0);
+        let stacked = pane_id(&state, 1);
+
+        toggle_float(&mut state);
+
+        assert!(
+            state.scratchpad.is_floating(stacked),
+            "the stacked pane did not float"
+        );
+        assert!(
+            in_grid(&state, sibling),
+            "floating one member dropped its stacked sibling"
+        );
+        assert!(!in_grid(&state, stacked), "the float still holds a grid cell");
+    }
+
+    #[test]
+    fn break_pane_on_single_pane_tab_is_noop() {
+        let _guard = crate::ui_session::test_lock();
+        let mut state = workspace();
+
+        state.break_pane();
+
+        assert_eq!(state.tabs.len(), 1, "a tab was created from the only pane");
+        assert!(state.active_pane().is_some(), "the tab lost its only pane");
+    }
 }
