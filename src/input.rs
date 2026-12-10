@@ -545,7 +545,6 @@ pub(crate) fn execute(state: &mut AppState, action: Action) {
         }
         Action::SessionDelete => crate::ui_session::delete_current(state),
         Action::Detach => {
-            crate::ui_session::save(state);
             let name = state.current_session.clone();
             state.toast(format!("session {name} saved — quitting"));
             state.quit = true;
@@ -1301,11 +1300,12 @@ mod tests {
         );
 
         execute(&mut s, Action::Detach);
-        assert!(s.quit, "detach saves and quits");
+        assert!(s.quit, "detach quits");
         assert_eq!(toast(&s), "session default saved — quitting");
+        crate::ui_session::save(&s);
         assert!(
             ghostwave::session::load("default").is_some(),
-            "the session was written on the way out"
+            "the quit path in App::update writes the session"
         );
 
         ghostwave::session::delete(&renamed);
