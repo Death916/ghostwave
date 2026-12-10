@@ -2583,6 +2583,25 @@ mod tests {
         let theme = ghostwave::theme::by_name("tokyonight");
         let default_fg = rgb8(rgb(theme.fg));
 
+        // The card's own sequence: a printed space keeps a grapheme, so its
+        // inverse box comes from the cell's background fill.
+        let mut spaces = headless_pane(24, 6, cell);
+        spaces.ingest(b"\x1b[32;7m   \x1b[0m");
+        let green = palette_colour(&mut spaces, 2);
+        assert_ne!(
+            green, default_fg,
+            "palette 2 must differ from the default fg"
+        );
+        let raster = rasterise(&mut spaces, size, cell, 1.0);
+        let x = PADDING as u32 + cell.w as u32 / 2;
+        let y = PADDING as u32 + cell.h as u32 / 2;
+        assert_eq!(
+            raster.at(x, y),
+            green,
+            "the inverse space at ({x},{y}) is {:?}, not the SGR green {green:?}",
+            raster.at(x, y)
+        );
+
         let mut pane = headless_pane(24, 6, cell);
         pane.ingest("\x1b[32;7m\u{65e5}\x1b[0m".as_bytes());
         let green = palette_colour(&mut pane, 2);
@@ -2641,6 +2660,50 @@ mod tests {
         assert!(
             raster.coverage(cx, y0, bg, ink) >= 0.5,
             "the unfocused cursor's top border at ({cx},{y0}) is not drawn"
+        );
+    }
+
+    /// A focused solid block fills its cell with the cursor colour and draws the
+    /// glyph over it in the pane background, which is what makes it readable.
+    #[test]
+    fn solid_block_cursor_inverts_the_glyph() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let bg = rgb8(rgb(theme.bg));
+        let ink = rgb8(rgb(theme.cursor));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[1;1H#\x1b[1;1H");
+        let (col, row) = reported_cursor(&mut pane).expect("the pane reports its cursor");
+        let (raster, _) = rasterise_pane(&mut pane, size, cell, 1.0, true, true, true);
+        let x0 = PADDING as u32 + col as u32 * cell.w as u32;
+        let y0 = PADDING as u32 + row as u32 * cell.h as u32;
+
+        let (mut block_px, mut glyph_px) = (0, 0);
+        for y in y0..(y0 + cell.h as u32) {
+            for x in x0..(x0 + cell.w as u32) {
+                if raster.coverage(x, y, bg, ink) > 0.5 {
+                    block_px += 1;
+                } else if raster.coverage(x, y, ink, bg) > 0.5 {
+                    glyph_px += 1;
+                }
+            }
+        }
+        assert!(
+            block_px > (cell.w * cell.h / 2.0) as u32,
+            "the focused block at ({col},{row}) is not filled with the cursor colour: \
+             {block_px} of {} pixels, {glyph_px} inverted glyph pixels, cell corner {:?}",
+            (cell.w * cell.h) as u32,
+            raster.at(x0, y0)
+        );
+        assert!(
+            glyph_px >= 4,
+            "the block cursor covers its glyph: {glyph_px} background-coloured pixels in the cell"
         );
     }
 
