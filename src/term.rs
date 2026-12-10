@@ -1706,8 +1706,6 @@ impl TermPane {
                 while let Some(c) = cell_it.next() {
                     let graphemes = c.graphemes_len().unwrap_or(0);
                     if graphemes == 0 {
-                        // A wide glyph's tail cell carries no text of its own;
-                        // its head cell already contributed the character.
                         col += 1;
                         continue;
                     }
