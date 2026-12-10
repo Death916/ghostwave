@@ -288,10 +288,7 @@ pub enum OverlayPosition {
 /// Translates a key pressed while the overlay owns the keyboard: `Esc` closes,
 /// `Enter`/`Down` step forward, `Shift+Enter`/`Up` step back, `Alt+C` toggles case.
 /// `Ctrl+C` is left unbound so it still reaches the pane's copy.
-pub fn handle_key(
-    key: &Key,
-    modifiers: Modifiers,
-) -> Option<SearchMessage> {
+pub fn handle_key(key: &Key, modifiers: Modifiers) -> Option<SearchMessage> {
     match key.as_ref() {
         Key::Named(Named::Escape) => Some(SearchMessage::Close),
         Key::Named(Named::Enter) => {
