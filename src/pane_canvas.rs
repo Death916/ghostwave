@@ -493,9 +493,12 @@ where
         Err(_) => return stats,
     };
 
-    let default_bg = rgb(theme.bg);
+    let default_bg = to_color(colors.background);
     let default_fg = to_color(colors.foreground);
-    let cursor_color = colors.cursor.map(to_color).unwrap_or(default_fg);
+    let cursor_color = colors
+        .cursor
+        .map(to_color)
+        .unwrap_or_else(|| rgb(theme.cursor));
     let cursor_style = snapshot
         .cursor_visual_style()
         .unwrap_or(CursorVisualStyle::Block);

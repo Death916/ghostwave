@@ -441,7 +441,8 @@ impl Pane {
         self.term.remote.is_some() && self.term.exited.is_some()
     }
 
-    /// Sets this pane's default foreground and background from `theme`.
+    /// Sets this pane's default foreground, background and cursor colour from
+    /// `theme`; a terminal that sets its own colours overrides them.
     pub fn apply_theme(&mut self, theme: &ghostwave::theme::Theme) {
         let to_rgb = |c: ghostwave::theme::Rgb| libghostty_vt::style::RgbColor {
             r: c.0,
@@ -450,6 +451,10 @@ impl Pane {
         };
         let _ = self.term.term.set_default_fg_color(Some(to_rgb(theme.fg)));
         let _ = self.term.term.set_default_bg_color(Some(to_rgb(theme.bg)));
+        let _ = self
+            .term
+            .term
+            .set_default_cursor_color(Some(to_rgb(theme.cursor)));
         self.term.force_repaint = true;
         self.dirty = true;
     }

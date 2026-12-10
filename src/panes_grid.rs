@@ -4,8 +4,8 @@
 
 use ghostwave::layout::SplitDir;
 use ghostwave::term::{CellDims, MouseEv, MouseEvKind};
-use ghostwave::theme::Theme as GhostTheme;
 use ghostwave::theme::Rgb;
+use ghostwave::theme::Theme as GhostTheme;
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry};
 use iced::widget::pane_grid::{self, Axis, Content, PaneGrid, TitleBar};
 use iced::widget::{Canvas, Stack, container, text};
@@ -106,11 +106,10 @@ pub struct CellMetrics {
     pub padding: f32,
 }
 
-/// The frame stroke and terminal inset of one cell.
+/// The frame stroke and the inset a cell's terminal area sits at, in px.
 ///
-/// The stroke is the focused or unfocused width, or nothing without frames; the
-/// terminal area is inset by the stroke plus [`inset`], which is what keeps a
-/// pane's content off its own frame and off its neighbour's.
+/// The padding is the same focused or not, so changing focus never moves the
+/// text or resizes the terminal; only the stroke width follows focus.
 pub fn cell_metrics(frames: bool, focused: bool) -> CellMetrics {
     let frame = if !frames {
         0.0
@@ -119,10 +118,12 @@ pub fn cell_metrics(frames: bool, focused: bool) -> CellMetrics {
     } else {
         pane_canvas::FRAME_INACTIVE_W
     };
-    CellMetrics {
-        frame,
-        padding: inset(frames) + frame,
-    }
+    let padding = if frames {
+        inset(frames) + pane_canvas::FRAME_ACTIVE_W
+    } else {
+        0.0
+    };
+    CellMetrics { frame, padding }
 }
 
 /// Which side of a cell an edge is on.
@@ -134,40 +135,47 @@ enum Side {
     Bottom,
 }
 
-/// The cell that shares `side` of `r`, if there is one: their edges coincide
-/// to within a hundredth of a pixel and they overlap on the other axis (a T
-/// layout's neighbours only meet over part of an edge).
-fn neighbour(
+/// The cells that share `side` of `r`, each with the band of that edge it
+/// covers as `(lo, hi)` along the perpendicular axis: a T layout's neighbour
+/// meets only part of an edge, and one cell can face two of them.
+fn neighbours(
     regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
     pane: pane_grid::Pane,
     r: Rectangle,
     side: Side,
-) -> Option<pane_grid::Pane> {
+) -> Vec<(pane_grid::Pane, f32, f32)> {
     const EPS: f32 = 0.01;
-    regions.iter().find_map(|(other, o)| {
-        if *other == pane {
-            return None;
-        }
-        let (meets, overlaps) = match side {
-            Side::Right => (
-                (o.x - (r.x + r.width)).abs() < EPS,
-                o.y < r.y + r.height - EPS && o.y + o.height > r.y + EPS,
-            ),
-            Side::Left => (
-                ((o.x + o.width) - r.x).abs() < EPS,
-                o.y < r.y + r.height - EPS && o.y + o.height > r.y + EPS,
-            ),
-            Side::Bottom => (
-                (o.y - (r.y + r.height)).abs() < EPS,
-                o.x < r.x + r.width - EPS && o.x + o.width > r.x + EPS,
-            ),
-            Side::Top => (
-                ((o.y + o.height) - r.y).abs() < EPS,
-                o.x < r.x + r.width - EPS && o.x + o.width > r.x + EPS,
-            ),
-        };
-        (meets && overlaps).then_some(*other)
-    })
+    regions
+        .iter()
+        .filter_map(|(other, o)| {
+            if *other == pane {
+                return None;
+            }
+            let (meets, lo, hi) = match side {
+                Side::Right => (
+                    (o.x - (r.x + r.width)).abs() < EPS,
+                    o.y.max(r.y),
+                    (o.y + o.height).min(r.y + r.height),
+                ),
+                Side::Left => (
+                    ((o.x + o.width) - r.x).abs() < EPS,
+                    o.y.max(r.y),
+                    (o.y + o.height).min(r.y + r.height),
+                ),
+                Side::Bottom => (
+                    (o.y - (r.y + r.height)).abs() < EPS,
+                    o.x.max(r.x),
+                    (o.x + o.width).min(r.x + r.width),
+                ),
+                Side::Top => (
+                    ((o.y + o.height) - r.y).abs() < EPS,
+                    o.x.max(r.x),
+                    (o.x + o.width).min(r.x + r.width),
+                ),
+            };
+            (meets && hi - lo > EPS).then_some((*other, lo, hi))
+        })
+        .collect()
 }
 
 /// One frame stroke, in device pixels.
@@ -209,9 +217,54 @@ fn stroke_width(active: bool, scale: f32) -> i32 {
     }
 }
 
-/// Every frame stroke the grid needs, one per edge, in device pixels. A cell
-/// owns its left and top edges; a shared edge is emitted once, by the cell
-/// that owns it, and coloured by both sides' focus state.
+/// Emits one edge of a cell, cut at the bands a focused neighbour shares so
+/// only the shared band takes the active colour. `limit` is the canvas extent
+/// across the stroke: a canvas narrower than the stroke must not panic.
+#[allow(clippy::too_many_arguments)]
+fn push_edge(
+    out: &mut Vec<Stroke>,
+    vertical: bool,
+    at: i32,
+    limit: i32,
+    lo: i32,
+    hi: i32,
+    own_active: bool,
+    focused_bands: &[(i32, i32)],
+    scale: f32,
+) {
+    if hi <= lo {
+        return;
+    }
+    let mut cuts = vec![lo, hi];
+    if !own_active {
+        for &(a, b) in focused_bands {
+            cuts.push(a.clamp(lo, hi));
+            cuts.push(b.clamp(lo, hi));
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    for band in cuts.windows(2) {
+        let (from, to) = (band[0], band[1]);
+        if to <= from {
+            continue;
+        }
+        let active = own_active || focused_bands.iter().any(|&(a, b)| a <= from && b >= to);
+        let w = stroke_width(active, scale);
+        out.push(Stroke {
+            vertical,
+            at: at.clamp(0, (limit - w).max(0)),
+            from,
+            to,
+            width: w,
+            active,
+        });
+    }
+}
+
+/// Every frame stroke the grid needs, in device pixels: a cell owns its left and
+/// top edges, cut at the bands its neighbours share; a right or bottom edge is
+/// drawn only when nothing shares it.
 pub(crate) fn frame_strokes(
     regions: &std::collections::BTreeMap<pane_grid::Pane, Rectangle>,
     focused: Option<pane_grid::Pane>,
@@ -225,60 +278,65 @@ pub(crate) fn frame_strokes(
 
     for (pane, r) in regions {
         let active_here = focused == Some(*pane);
-        let right = neighbour(regions, *pane, *r, Side::Right);
-        let bottom = neighbour(regions, *pane, *r, Side::Bottom);
-        let left = neighbour(regions, *pane, *r, Side::Left);
-        let top = neighbour(regions, *pane, *r, Side::Top);
+        let right = neighbours(regions, *pane, *r, Side::Right);
+        let bottom = neighbours(regions, *pane, *r, Side::Bottom);
+        let left = neighbours(regions, *pane, *r, Side::Left);
+        let top = neighbours(regions, *pane, *r, Side::Top);
 
         let x0 = dev(r.x).clamp(0, dev_w - 1);
         let x1 = dev(r.x + r.width).clamp(0, dev_w);
         let y0 = dev(r.y).clamp(0, dev_h - 1);
         let y1 = dev(r.y + r.height).clamp(0, dev_h);
 
-        // Left and top: this cell's own stroke, over the shared boundary. The
-        // neighbour on that side shares it, so either pane being focused lights
-        // it — the same colour two adjacent strokes would have shown, drawn once.
-        let active = active_here || left.is_some_and(|p| focused == Some(p));
-        let w = stroke_width(active, scale);
-        out.push(Stroke {
-            vertical: true,
-            at: x0.clamp(0, dev_w - w),
-            from: y0,
-            to: y1,
-            width: w,
-            active,
-        });
-        let active = active_here || top.is_some_and(|p| focused == Some(p));
-        let w = stroke_width(active, scale);
-        out.push(Stroke {
-            vertical: false,
-            at: y0.clamp(0, dev_h - w),
-            from: x0,
-            to: x1,
-            width: w,
-            active,
-        });
+        let bands = |ns: &[(pane_grid::Pane, f32, f32)]| -> Vec<(i32, i32)> {
+            ns.iter()
+                .filter(|(other, ..)| focused == Some(*other))
+                .map(|&(_, lo, hi)| (dev(lo), dev(hi)))
+                .collect()
+        };
+        push_edge(
+            &mut out,
+            true,
+            x0,
+            dev_w,
+            y0,
+            y1,
+            active_here,
+            &bands(&left),
+            scale,
+        );
+        push_edge(
+            &mut out,
+            false,
+            y0,
+            dev_h,
+            x0,
+            x1,
+            active_here,
+            &bands(&top),
+            scale,
+        );
 
         // Right and bottom: only where nothing shares them, and inside the
         // canvas so the outermost line is not clipped away.
-        if right.is_none() {
+        if right.is_empty() {
             let active = active_here;
             let w = stroke_width(active, scale);
             out.push(Stroke {
                 vertical: true,
-                at: (x1 - w).clamp(0, dev_w - w),
+                at: (x1 - w).clamp(0, (dev_w - w).max(0)),
                 from: y0,
                 to: y1,
                 width: w,
                 active,
             });
         }
-        if bottom.is_none() {
+        if bottom.is_empty() {
             let active = active_here;
             let w = stroke_width(active, scale);
             out.push(Stroke {
                 vertical: false,
-                at: (y1 - w).clamp(0, dev_h - w),
+                at: (y1 - w).clamp(0, (dev_h - w).max(0)),
                 from: x0,
                 to: x1,
                 width: w,
@@ -442,18 +500,14 @@ pub fn view<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> Element<'a, 
         state.scale,
     ));
 
-    container(
-        Stack::with_children(layers)
-            .width(Fill)
-            .height(Fill),
-    )
-    .style(move |_theme| container::Style {
-        background: Some(pane_canvas::rgb(state.theme.bg).into()),
-        ..container::Style::default()
-    })
-    .width(Fill)
-    .height(Fill)
-    .into()
+    container(Stack::with_children(layers).width(Fill).height(Fill))
+        .style(move |_theme| container::Style {
+            background: Some(pane_canvas::rgb(state.theme.bg).into()),
+            ..container::Style::default()
+        })
+        .width(Fill)
+        .height(Fill)
+        .into()
 }
 
 /// The frame layer for this grid, or `None` when frames are off: cells have no
@@ -465,8 +519,7 @@ fn frame_layer<'a>(
     theme: GhostTheme,
     scale: f32,
 ) -> Option<Element<'a, Message>> {
-    let _ = show_frames;
-    Some(
+    show_frames.then(|| {
         Canvas::new(FrameOverlay {
             grid,
             focused,
@@ -475,8 +528,8 @@ fn frame_layer<'a>(
         })
         .width(Fill)
         .height(Fill)
-        .into(),
-    )
+        .into()
+    })
 }
 
 /// Builds the pane grid from the tab's own state: one pane per cell, each the
@@ -536,8 +589,7 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
                 Some(PaneEntry::Content(content)) => content.label(),
                 None => String::new(),
             };
-            content =
-                content.title_bar(TitleBar::new(label_band(&label, label_fg, band_bg, font)));
+            content = content.title_bar(TitleBar::new(label_band(&label, label_fg, band_bg, font)));
         }
         content.style(move |_theme| container::Style {
             background: Some(pane_canvas::rgb(theme.bg).into()),
@@ -592,15 +644,13 @@ fn content_body<'a>(
         .into()
 }
 
-/// Text and band colour of a pane's title bar.
-///
-/// The focused band is the bright frame accent with the tab bar's text; the
-/// unfocused one the dim frame, with the theme's terminal foreground.
+/// Text and band colour of a pane's title bar: the focused pair, then the dim
+/// frame an unfocused row sits on.
 pub(crate) fn label_band_colors(focused: bool, theme: &GhostTheme) -> (Rgb, Rgb) {
     if focused {
         (theme.tab_bg, theme.frame_active)
     } else {
-        (theme.tab_bg, theme.frame)
+        (theme.fg, theme.frame)
     }
 }
 
@@ -1290,10 +1340,12 @@ mod tests {
             .split(axis(SplitDir::Vertical), root, GridPane::single(PaneId(3)))
             .expect("split succeeds");
 
-        // The left column is `root` over `bottom`; `right` spans both.
         let (half_w, half_h) = (W / 2.0, H / 2.0);
         let mut regions = std::collections::BTreeMap::new();
-        regions.insert(root, Rectangle::new(Point::ORIGIN, Size::new(half_w, half_h)));
+        regions.insert(
+            root,
+            Rectangle::new(Point::ORIGIN, Size::new(half_w, half_h)),
+        );
         regions.insert(
             bottom,
             Rectangle::new(Point::new(0.0, half_h), Size::new(half_w, half_h)),
@@ -1758,7 +1810,7 @@ mod pixel_probe {
         )
         .expect("a terminal");
         let id = PaneId(0x9701);
-        Arc::new(Mutex::new(Pane {
+        let mut pane = Pane {
             id,
             term,
             scratch: RenderScratch::new().expect("render scratch"),
@@ -1766,7 +1818,9 @@ mod pixel_probe {
             last_bounds: None,
             rx: crate::pty_bridge::idle(id),
             cached_title: String::new(),
-        }))
+        };
+        pane.apply_theme(&theme());
+        Arc::new(Mutex::new(pane))
     }
 
     fn theme() -> GhostTheme {
@@ -2150,9 +2204,6 @@ mod pixel_probe {
             "frames off must not build the frame layer",
         );
 
-        // The layer really does paint over the cells: paint it on a body-coloured
-        // surface and count the stroke pixels, so the assertion above is about
-        // something that would have been visible.
         use iced::advanced::graphics::geometry::Renderer as _;
         let regions = grid.layout().pane_regions(SPACING, MIN_SIZE, size);
         let mut renderer = iced_tiny_skia::Renderer::new(ui_fonts::primary(), iced::Pixels(12.0));
@@ -2175,10 +2226,13 @@ mod pixel_probe {
             );
         }
 
-        let painted: usize = [rgb8(pane_canvas::rgb(th.frame)), rgb8(pane_canvas::rgb(th.frame_active))]
-            .iter()
-            .map(|colour| pixels_of(&pixmap, *colour).len())
-            .sum();
+        let painted: usize = [
+            rgb8(pane_canvas::rgb(th.frame)),
+            rgb8(pane_canvas::rgb(th.frame_active)),
+        ]
+        .iter()
+        .map(|colour| pixels_of(&pixmap, *colour).len())
+        .sum();
         assert!(
             painted > 0,
             "the frame layer painted nothing, so omitting it proves nothing: {:?}",

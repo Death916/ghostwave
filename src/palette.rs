@@ -564,12 +564,10 @@ fn rgba(c: ghostwave::theme::Rgb, a: f32) -> Color {
     Color::from_rgba8(c.0, c.1, c.2, a)
 }
 
-/// Text and fill colour of the selected palette row.
-///
-/// Every label on the row is drawn in `0` against the fill `1`, so the pair is
-/// what the row's legibility is measured on.
+/// Text and fill colour of the selected palette row, the pair every label on
+/// the row is measured on.
 pub(crate) fn selected_row_colors(theme: &GhostTheme) -> (Rgb, Rgb) {
-    (theme.bg, theme.palette_sel)
+    (theme.palette_fg, theme.palette_sel)
 }
 
 /// Renders the command palette overlay as an iced widget element.

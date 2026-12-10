@@ -97,13 +97,11 @@ pub fn mode_color(mode: &str, theme: &GhostTheme) -> Color {
     }
 }
 
-/// The text colour of the mode pill.
-///
-/// `LOCKED` fills its pill with the palette's selection colour, so it takes the
-/// palette's foreground; every other mode sits on a bright accent.
+/// The text colour of the mode pill: `LOCKED` fills its pill with the palette's
+/// selection colour and takes the palette's foreground, other modes the background.
 pub(crate) fn mode_text(mode: &str, theme: &GhostTheme) -> Rgb {
     match mode.trim() {
-        "LOCKED" => theme.bg,
+        "LOCKED" => theme.palette_fg,
         _ => theme.bg,
     }
 }
@@ -650,7 +648,7 @@ impl<'a> From<StatusBar<'a>> for Element<'a, Message> {
 /// The text and pill colour of a toast: the palette's foreground on the
 /// selection fill, the pair the unreadable-toast report was measured on.
 pub(crate) fn toast_colors(theme: &GhostTheme) -> (Rgb, Rgb) {
-    (theme.bg, theme.palette_sel)
+    (theme.palette_fg, theme.palette_sel)
 }
 
 /// Native iced toast pill widget.
@@ -766,7 +764,10 @@ mod tests {
                     crate::palette::selected_row_colors(theme),
                 ),
                 ("toast", toast_colors(theme)),
-                ("LOCKED pill", (mode_text("LOCKED", theme), theme.palette_sel)),
+                (
+                    "LOCKED pill",
+                    (mode_text("LOCKED", theme), theme.palette_sel),
+                ),
                 (
                     "unfocused pane title",
                     crate::panes_grid::label_band_colors(false, theme),
