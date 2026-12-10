@@ -411,12 +411,19 @@ pub struct AppState {
     /// The ssh seam: `ssh` in a real run, a recorder in tests.
     pub ssh: std::sync::Arc<dyn crate::remote::SshRunner>,
     last_tick: std::time::Instant,
+    /// When the pane titles were last polled; `None` until the first pass, and
+    /// [`TITLE_REFRESH_PERIOD`] apart after that.
+    last_title_refresh: Option<std::time::Instant>,
     window: Size,
     /// The window's device-pixel ratio (1.25 on a fractionally scaled display);
     /// starts at 1.0 and is replaced once the front-end learns the real factor.
     /// Painters work in logical pixels and snap device-pixel strokes with this.
     pub scale: f32,
 }
+
+/// How often the pane titles are polled: a `/proc` walk per pane is far cheaper
+/// than it is useful, and a title that lags half a second reads as live.
+pub const TITLE_REFRESH_PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How often the front-end needs to be ticked: iced redraws on state change, so a
 /// tick is only needed while something is animating.
@@ -501,6 +508,7 @@ impl AppState {
             uploads_pending: Default::default(),
             ssh: std::sync::Arc::new(crate::remote::SystemSsh),
             last_tick: std::time::Instant::now(),
+            last_title_refresh: None,
             window,
             scale: 1.0,
         };
@@ -531,16 +539,25 @@ impl AppState {
     /// Refreshes dynamic process and directory titles across all panes in all tabs.
     ///
     /// Terminals only: a content pane has no process and no working directory.
+    /// Polling a pane's process costs a `/proc` walk per pane, so the pass runs
+    /// at most once per [`TITLE_REFRESH_PERIOD`], whatever the tick rate.
     pub fn refresh_titles(&mut self) {
-        if self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off {
-            for tab in &self.tabs {
-                for entry in tab.panes.iter().flatten() {
-                    if let Some(pane) = entry.term() {
-                        pane.lock().unwrap().update_title(
-                            self.config.dynamic_title,
-                            self.config.pane_title_format,
-                        );
-                    }
+        if self.config.dynamic_title == crate::ui_config::DynamicTitleMode::Off {
+            return;
+        }
+        let due = self
+            .last_title_refresh
+            .is_none_or(|at| at.elapsed() >= TITLE_REFRESH_PERIOD);
+        if !due {
+            return;
+        }
+        self.last_title_refresh = Some(std::time::Instant::now());
+        for tab in &self.tabs {
+            for entry in tab.panes.iter().flatten() {
+                if let Some(pane) = entry.term() {
+                    pane.lock()
+                        .unwrap()
+                        .update_title(self.config.dynamic_title, self.config.pane_title_format);
                 }
             }
         }
@@ -662,17 +679,18 @@ impl AppState {
         self.refresh_titles();
     }
 
-    /// `Fast` while a toast, an energized wave or a live visualizer is on
-    /// screen, `Slow` for an idle wave, dynamic title polling, an AI reply in
-    /// flight or a remote pane with something to do, otherwise `Off`.
+    /// `Fast` while an energized wave or a live visualizer is on screen, `Slow` for
+    /// an idle wave, a toast, dynamic title polling, an AI reply in flight or a
+    /// remote pane with something to do, otherwise `Off`.
+    ///
+    /// A toast alone asks for `Slow`: the tick only has to expire it, and 125 ms
+    /// is far finer than its 2.5 s life.
     pub fn tick_rate(&self) -> TickRate {
-        if self.toast.is_some() || (self.config.visual_wave && self.wave_energy > 0.15) {
+        if (self.config.visual_wave && self.wave_energy > 0.15) || self.has_visualizer() {
             TickRate::Fast
-        } else if self.has_visualizer() {
-            TickRate::Fast
-        } else if self.config.visual_wave {
-            TickRate::Slow
-        } else if self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off
+        } else if self.config.visual_wave
+            || self.toast.is_some()
+            || self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off
             || self.ai_pending()
             || self.remote_activity()
         {

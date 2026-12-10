@@ -308,6 +308,7 @@ impl RowOp {
     }
 
     /// Emits the op with its row's top-left at (`ox`, `top`).
+    #[allow(clippy::too_many_arguments)]
     fn draw<R>(
         &self,
         frame: &mut Frame<R>,
@@ -315,6 +316,7 @@ impl RowOp {
         top: f32,
         cell_h: f32,
         font_px: f32,
+        ascent: f32,
         stats: &mut PaintStats,
     ) where
         R: iced::advanced::graphics::geometry::Renderer,
@@ -340,6 +342,7 @@ impl RowOp {
                 top + baseline,
                 *color,
                 font_px,
+                ascent,
                 *font,
                 *shaping,
                 stats,
@@ -531,8 +534,8 @@ where
 {
     let mut stats = PaintStats::default();
     let pane_id = pane.id;
-    let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
-    let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
+    let debug = crate::debug_trace();
+    let debug_cursor = crate::debug_cursor();
     pane.refresh_search();
     let Pane { term, scratch, .. } = pane;
     let mut selected_cells = 0usize;
@@ -550,6 +553,7 @@ where
     let ch = cell.h;
     let ox = rect.x + padding;
     let oy = rect.y + padding;
+    let ascent = crate::measure::ascent(font_px);
 
     let snapshot = match render_state.update(&term.term) {
         Ok(s) => s,
@@ -667,7 +671,7 @@ where
             && let Some(cached) = row_cache.get(row_idx as usize, key, sel_range, cursor_here)
         {
             for op in &cached.ops {
-                op.draw(frame, ox, y, ch, font_px, &mut stats);
+                op.draw(frame, ox, y, ch, font_px, ascent, &mut stats);
             }
             stats.glyph_cells += cached.glyph_cells;
             stats.rows_reused += 1;
@@ -916,7 +920,7 @@ where
             op.shift(-ox, -y);
         }
         for op in &ops {
-            op.draw(frame, ox, y, ch, font_px, &mut stats);
+            op.draw(frame, ox, y, ch, font_px, ascent, &mut stats);
         }
         stats.glyph_cells += row_glyphs;
         stats.rows_decoded += 1;
@@ -1203,6 +1207,9 @@ fn near_subpixel_edge(device_x: f32) -> bool {
 }
 
 /// Draws one run (or cell) of text and counts the primitive.
+///
+/// `ascent` is the face's baseline-to-top distance at `font_px`, hoisted by the
+/// caller so a run does not take the metric cache's lock.
 #[allow(clippy::too_many_arguments)]
 fn emit_text<R>(
     frame: &mut Frame<R>,
@@ -1211,6 +1218,7 @@ fn emit_text<R>(
     baseline_y: f32,
     color: Color,
     font_px: f32,
+    ascent: f32,
     font: Font,
     shaping: text::Shaping,
     stats: &mut PaintStats,
@@ -1222,7 +1230,7 @@ fn emit_text<R>(
     }
     frame.fill_text(CanvasText {
         content,
-        position: Point::new(x, baseline_y - crate::measure::ascent(font_px)),
+        position: Point::new(x, baseline_y - ascent),
         color,
         size: Pixels(font_px),
         font,

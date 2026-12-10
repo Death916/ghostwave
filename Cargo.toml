@@ -22,7 +22,14 @@ libghostty-vt = { version = "0.2.2", features = ["png"] }
 # `arboard`, so this adds no dependency, only the feature.
 # `advanced` exposes `iced::advanced`, which the pane-frame painter needs to be
 # generic over the geometry renderer so it can be rasterised headlessly.
-iced = { version = "0.14", features = ["canvas", "image-without-codecs", "advanced"] }
+# `smol` gives iced its async executor, which is what `iced::time::every` — the
+# tick and autosave periodics — runs on.
+iced = { version = "0.14", features = [
+    "canvas",
+    "image-without-codecs",
+    "advanced",
+    "smol",
+] }
 # PTY handling (forkpty, winsize) — pty module lives under the "term" feature
 nix = { version = "0.31.2", features = ["term", "fs", "signal", "process", "user", "ioctl", "poll"] }
 # font glyph coverage checks for the fallback chain

@@ -38,6 +38,19 @@ pub mod visualizer;
 use app::AppState;
 use pane::PaneEntry;
 
+/// Whether `GHOST_ICED_DEBUG` is set, read once: the mouse, paint and visualizer
+/// paths all ask, and the flag cannot change under a running process.
+pub(crate) fn debug_trace() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("GHOST_ICED_DEBUG").is_some())
+}
+
+/// Whether `GHOSTWAVE_DEBUG_CURSOR` is set, read once, for the same reason.
+pub(crate) fn debug_cursor() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some())
+}
+
 /// Cell metrics are measured from it and the canvas draws text with it.
 pub const FONT_BYTES: &[u8] = ui_fonts::PRIMARY_BYTES;
 
@@ -188,7 +201,8 @@ impl App {
     /// painter can be exercised without a pointer at the window. Enabled by
     /// `GHOST_ICED_SELFTEST`.
     fn self_test_drag(&mut self) {
-        if std::env::var_os("GHOST_ICED_SELFTEST").is_none()
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("GHOST_ICED_SELFTEST").is_some())
             || SELF_TEST_DRAG_DONE.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return;
@@ -250,7 +264,8 @@ impl App {
     /// Opens the visualizer pane once, so its canvas can be exercised without a
     /// pointer or key injection at the window. Enabled by `GHOST_ICED_VIZ`.
     fn open_visualizer_once(&mut self) {
-        if std::env::var_os("GHOST_ICED_VIZ").is_none()
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("GHOST_ICED_VIZ").is_some())
             || VIZ_OPENED.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             return;
@@ -320,7 +335,7 @@ impl App {
             } => {
                 if let Some(pane_ref) = self.state.pane_by_id(pane) {
                     let mut guard = pane_ref.lock().unwrap();
-                    if std::env::var_os("GHOST_ICED_DEBUG").is_some() {
+                    if debug_trace() {
                         eprintln!(
                             "[ghostwave] mouse tab {tab} pane {pane:?} {:?} x {:.1} y {:.1} button_down {:?}",
                             ev.kind, ev.x, ev.y, ev.button_down
@@ -785,14 +800,11 @@ impl App {
                 _ => None,
             }),
             iced::window::close_requests().map(Message::CloseRequested),
-            Subscription::run_with(autosave::Autosave, autosave::stream),
+            autosave::subscription(),
         ];
         match self.state.tick_rate() {
             app::TickRate::Off => {}
-            rate => subs.push(Subscription::run_with(
-                tick::TickSlot { rate },
-                tick::stream,
-            )),
+            rate => subs.push(tick::subscription(rate)),
         }
         // Compression has its own low-rate ticker: the animation tick above is
         // not subscribed at all when the rate is `Off`, and an idle terminal is
