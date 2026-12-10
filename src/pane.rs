@@ -220,6 +220,14 @@ fn into_pane(mut term: TermPane) -> Result<Pane> {
     })
 }
 
+/// Drops the pane's recorded spawn metadata with the pane itself, so the session
+/// format's map cannot outlive the panes it describes.
+impl Drop for Pane {
+    fn drop(&mut self) {
+        forget_meta(self.id);
+    }
+}
+
 impl Pane {
     /// Forks a pty running the user's login shell and starts its reader thread,
     /// priming the shell's startup terminal probes; the pty receiver moves to a bridge

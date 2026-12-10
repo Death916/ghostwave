@@ -201,9 +201,18 @@ impl Tab {
     }
 
     /// Focuses the pane with identity `id`, when the tab still holds it.
+    ///
+    /// A pane inside a stack also becomes the member its cell shows.
     fn focus_id(&mut self, id: PaneId) {
-        if let Some(index) = self.index_of(id) {
-            self.active = index;
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        self.active = index;
+        let Some(cell) = self.handle(index).and_then(|cell| self.grid.get_mut(cell)) else {
+            return;
+        };
+        if let Some(pos) = cell.panes.iter().position(|pane| *pane == id) {
+            cell.active = pos;
         }
     }
 
@@ -923,10 +932,38 @@ impl AppState {
     }
 
     /// Closes the focused pane; the last pane in a tab is never closed.
+    ///
+    /// A focused floating pane is closed here as well: it holds no grid cell, so
+    /// the grid's own close path cannot reach it.
     pub fn close_active(&mut self) {
+        let focused_float = self
+            .focused_entry()
+            .map(PaneEntry::id)
+            .filter(|id| self.scratchpad.is_floating(*id));
+        if let Some(id) = focused_float {
+            self.close_float(id);
+            return;
+        }
         if self.tabs[self.active_tab].close_focused() {
             self.relayout();
         }
+    }
+
+    /// Closes a floating pane: drops its slot, forgets the float, and puts the
+    /// tab's focus on the first pane left. The last pane of a tab is kept.
+    fn close_float(&mut self, id: PaneId) {
+        let live = self.tabs[self.active_tab].panes.iter().flatten().count();
+        if live <= 1 {
+            self.toast("cannot close the only pane in a tab");
+            return;
+        }
+        self.scratchpad.forget_panes(&[id]);
+        let tab = &mut self.tabs[self.active_tab];
+        tab.tombstone(id);
+        if let Some(next) = tab.panes.iter().position(Option::is_some) {
+            tab.active = next;
+        }
+        self.relayout();
     }
 
     pub fn pane_mut(&self, tab: usize, pane: usize) -> Option<SharedPane> {
@@ -986,10 +1023,17 @@ impl AppState {
     }
 
     /// Closes the active tab; the last tab is never removed, it is reset to a single
-    /// fresh pane instead.
+    /// fresh pane instead. The tab's floating panes go with it.
     pub fn close_tab(&mut self) {
         if self.tabs.len() > 1 {
+            let closed: Vec<PaneId> = self.tabs[self.active_tab]
+                .panes
+                .iter()
+                .flatten()
+                .map(PaneEntry::id)
+                .collect();
             self.tabs.remove(self.active_tab);
+            self.scratchpad.forget_panes(&closed);
             if self.active_tab >= self.tabs.len() {
                 self.active_tab = self.tabs.len() - 1;
             }
@@ -1004,6 +1048,13 @@ impl AppState {
                 return;
             }
         };
+        let closed: Vec<PaneId> = self.tabs[self.active_tab]
+            .panes
+            .iter()
+            .flatten()
+            .map(PaneEntry::id)
+            .collect();
+        self.scratchpad.forget_panes(&closed);
         let tab = &mut self.tabs[self.active_tab];
         tab.panes.clear();
         tab.panes.push(Some(PaneEntry::Term(pane)));
@@ -1139,9 +1190,14 @@ impl AppState {
     /// The pane keeps its own `Arc` — and with it its pty, its scrollback log and
     /// its bridge receiver, tagged with the pane's own [`PaneId`] — so moving it
     /// between tabs cannot misroute its output. The vacated slot is left as a
-    /// tombstone: indices inside a tab are never reused.
+    /// tombstone: indices inside a tab are never reused. A tab holding a single
+    /// live pane is left alone, since breaking it would leave a tab with no pane.
     pub fn break_pane(&mut self) {
         let old_tab = self.active_tab;
+        if self.tabs[old_tab].panes.iter().flatten().count() <= 1 {
+            self.toast("cannot break the only pane");
+            return;
+        }
         let taken = self.tabs[old_tab].take_focused();
         let Some((_, entry)) = taken else { return };
 
@@ -1732,6 +1788,7 @@ fn layout_order(state: &pane_grid::State<GridPane>) -> Vec<pane_grid::Pane> {
 /// that side.
 fn split_toward(node: &pane_grid::Node, pane: pane_grid::Pane, dir: Dir) -> Option<(Split, f32)> {
     let axis: Axis = panes_grid::axis(dir.axis());
+    let mut best = None;
     let mut node = node;
     loop {
         let pane_grid::Node::Split {
@@ -1742,10 +1799,10 @@ fn split_toward(node: &pane_grid::Node, pane: pane_grid::Pane, dir: Dir) -> Opti
             b,
         } = node
         else {
-            return None;
+            return best;
         };
         if *split_axis == axis {
-            return Some((*id, *ratio));
+            best = Some((*id, *ratio));
         }
         node = if holds(a, pane) {
             a
@@ -2463,5 +2520,31 @@ mod tests {
             state.toast.as_ref().map(|(message, _)| message.as_str()),
             Some("no remote sessions in no-such-session")
         );
+    }
+
+    #[test]
+    fn split_toward_picks_nearest_ancestor_in_three_column_layout() {
+        let (mut grid, left) = pane_grid::State::new(GridPane::single(PaneId(0)));
+        let (middle, root) = grid
+            .split(
+                panes_grid::axis(SplitDir::Horizontal),
+                left,
+                GridPane::single(PaneId(1)),
+            )
+            .expect("the root split");
+        let (_, inner) = grid
+            .split(
+                panes_grid::axis(SplitDir::Horizontal),
+                middle,
+                GridPane::single(PaneId(2)),
+            )
+            .expect("the inner split");
+        let (split, _) =
+            split_toward(grid.layout(), middle, Dir::Right).expect("B has a split on its right");
+        assert_eq!(
+            split, inner,
+            "the split right of B is the inner B|C one, not the root A|(B|C) one"
+        );
+        assert_ne!(split, root, "the root split is a whole column away");
     }
 }

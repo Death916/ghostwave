@@ -98,6 +98,7 @@ pub enum Action {
     PageDown,
     HalfPageUp,
     HalfPageDown,
+    ScrollToTop,
     ScrollToBottom,
     EditScrollback,
     // search
@@ -283,7 +284,7 @@ pub fn global_binds(k: Key, m: Mods) -> Option<Action> {
         _ if alt(k, m, Equal) => Action::ResizeAll(true),
         _ if alt(k, m, Minus) => Action::ResizeAll(false),
         // scroll helpers
-        _ if shift(k, m, Home) => Action::ScrollToBottom,
+        _ if shift(k, m, Home) => Action::ScrollToTop,
         _ if shift(k, m, End) => Action::ScrollToBottom,
         _ if shift(k, m, PageUp) => Action::PageUp,
         _ if shift(k, m, PageDown) => Action::PageDown,
