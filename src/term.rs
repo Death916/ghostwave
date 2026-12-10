@@ -742,11 +742,8 @@ fn widen_rgba(format: graphics::ImageFormat, data: &[u8], w: u32, h: u32) -> Opt
     Some(out)
 }
 
-/// Copy `(sx, sy, sw, sh)` out of a full `w × h` RGBA buffer.
-///
-/// `None` if the rectangle is empty, does not fit inside `w × h` (including a
-/// `u32` overflow of `sx + sw` or `sy + sh`), or `full` is shorter than
-/// `w * h * 4`.
+/// Copy `(sx, sy, sw, sh)` out of a full `w × h` RGBA buffer, or `None` if the
+/// rectangle does not fit (including a `u32` overflow) or `full` is too short.
 fn crop_rgba(full: &[u8], w: u32, h: u32, source: (u32, u32, u32, u32)) -> Option<Vec<u8>> {
     let (sx, sy, sw, sh) = source;
     if sw == 0
@@ -2005,9 +2002,6 @@ impl graphics::DecodePng for PngDecoder {
         use std::io::Cursor;
 
         let mut decoder = Decoder::new(Cursor::new(data));
-        // libghostty stores RGBA8 only. Expanding palette/1-bit grey and
-        // stripping 16-bit leaves one byte per channel; the match below widens
-        // whatever channel count survives into RGBA.
         decoder.set_transformations(Transformations::ALPHA | Transformations::STRIP_16);
 
         let mut frame = decoder.read_info().ok()?;
@@ -2023,12 +2017,12 @@ impl graphics::DecodePng for PngDecoder {
         match info.color_type {
             ColorType::Rgba => rgba.extend_from_slice(src),
             ColorType::Rgb => {
-                for c in src.chunks_exact(3) {
+                for c in src.as_chunks::<3>().0 {
                     rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
                 }
             }
             ColorType::GrayscaleAlpha => {
-                for c in src.chunks_exact(2) {
+                for c in src.as_chunks::<2>().0 {
                     rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
                 }
             }
