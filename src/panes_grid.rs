@@ -564,6 +564,7 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
                     padding,
                     scale,
                     tracking: index.is_some_and(|index| mouse_tracking.contains(&index)),
+                    focused,
                     theme,
                 })
                 .width(Fill)
@@ -736,6 +737,8 @@ pub struct PaneCanvas {
     /// The pane's application currently tracks the mouse; cursor motion is
     /// delivered to it continuously and only to it.
     pub tracking: bool,
+    /// Whether this is the tab's focused pane, which decides the cursor's shape.
+    pub focused: bool,
     pub theme: GhostTheme,
 }
 
@@ -871,6 +874,7 @@ where
             self.font_px,
             ui_fonts::primary(),
             &self.theme,
+            self.focused,
         );
         guard.dirty = false;
         vec![frame.into_geometry()]
@@ -1844,6 +1848,7 @@ mod pixel_probe {
             padding: PAD,
             scale,
             tracking: false,
+            focused: true,
             theme: theme(),
         })
         .width(Fill)
