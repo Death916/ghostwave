@@ -72,6 +72,8 @@ pub struct SessionsOverlay {
     /// The entries that hold a remote pane, and whether it is durable (badged
     /// `ds`) or a plain ssh one (badged `ssh`).
     pub kinds: HashMap<String, RemoteKind>,
+    /// The list's scrollable identity, which keyboard navigation scrolls by.
+    pub list_id: iced::widget::Id,
 }
 
 impl SessionsOverlay {
@@ -100,6 +102,7 @@ impl SessionsOverlay {
             current,
             selected,
             kinds,
+            list_id: iced::widget::Id::unique(),
         }
     }
 
@@ -266,6 +269,7 @@ pub fn view<'a>(overlay: &'a SessionsOverlay, theme: &GhostTheme) -> Element<'a,
             .font(font)
             .color(rgb(theme.search_match)),
         scrollable(column(rows).spacing(1.0).width(Length::Fill))
+            .id(overlay.list_id.clone())
             .width(Length::Fill)
             .height(Length::Fill),
         text(hint).size(12.0).font(font).color(rgb(theme.status_fg)),
@@ -304,7 +308,7 @@ pub fn view<'a>(overlay: &'a SessionsOverlay, theme: &GhostTheme) -> Element<'a,
     )
     .on_press(SessionsMessage::Close);
 
-    let centered = container(mouse_area(modal))
+    let centered = container(iced::widget::opaque(modal))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Horizontal::Center)

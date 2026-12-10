@@ -41,6 +41,11 @@ pub struct RenderScratch {
     /// Virtual (unicode-placeholder) placement geometry, see
     /// [`ghostwave::term::VirtualPlacementCache`].
     pub placements: VirtualPlacementCache,
+    /// The search pass's own render state and row iterator: a `RenderState`
+    /// consumes the terminal's dirty flags, so sharing the painter's would hide
+    /// rows from it.
+    search_state: RenderState<'static>,
+    search_rows: RowIterator<'static>,
 }
 
 impl RenderScratch {
@@ -52,6 +57,8 @@ impl RenderScratch {
             images: ImageCache::default(),
             rows: crate::pane_canvas::RowPaintCache::default(),
             placements: VirtualPlacementCache::default(),
+            search_state: RenderState::new()?,
+            search_rows: RowIterator::new()?,
         })
     }
 }
@@ -474,6 +481,7 @@ impl Pane {
         self.term.flush_response();
         self.term.force_repaint = true;
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     /// Records that the child exited or the pty errored, reaping it for an exit code.
@@ -516,34 +524,40 @@ impl Pane {
     pub fn resize(&mut self, cols: u16, rows: u16, cell: CellDims) {
         let _ = self.term.set_grid(cols, rows, cell);
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     /// Scrolls the viewport by `lines` and leaves the pane in scrolled state.
     pub fn scroll(&mut self, lines: i32) {
         self.term.scroll(lines);
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     /// Scrolls the viewport by whole pages, a page being the grid's row count.
     pub fn scroll_page(&mut self, pages: i32) {
         self.term.scroll_page(pages);
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     pub fn scroll_half_page(&mut self, pages: i32) {
         self.term.scroll_half_page(pages);
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     pub fn scroll_to_bottom(&mut self) {
         self.term.scroll_to_bottom();
         self.dirty = true;
+        self.mark_search_dirty();
     }
 
     /// Resets the terminal, clearing the screen and the scrollback.
     pub fn clear_terminal(&mut self) -> Result<()> {
         let r = self.term.clear_terminal();
         self.dirty = true;
+        self.mark_search_dirty();
         r
     }
 
@@ -577,9 +591,22 @@ impl Pane {
         ev: ghostwave::term::MouseEv,
         mods: Mods,
     ) {
+        let wheel = matches!(ev.kind, ghostwave::term::MouseEvKind::Wheel(_));
         let _ = self.term.handle_mouse(rect, cell, padding, ev, mods);
         self.term.flush_response();
         self.dirty = true;
+        if wheel {
+            self.mark_search_dirty();
+        }
+    }
+
+    /// Marks the search pass stale when a viewport-scoped search is live; every
+    /// path that rewrites or moves the viewport calls it and the next paint
+    /// recomputes.
+    fn mark_search_dirty(&mut self) {
+        if self.term.search.active() {
+            self.term.search.dirty = true;
+        }
     }
 
     /// Recomputes this pane's search matches for the current viewport.
@@ -594,10 +621,10 @@ impl Pane {
         let ghostwave::term::TermPane {
             search, term: vt, ..
         } = term;
-        let Ok(snapshot) = scratch.render_state.update(vt) else {
+        let Ok(snapshot) = scratch.search_state.update(vt) else {
             return;
         };
-        let Ok(mut rows) = scratch.row_it.update(&snapshot) else {
+        let Ok(mut rows) = scratch.search_rows.update(&snapshot) else {
             return;
         };
         search.matches.clear();
@@ -958,6 +985,53 @@ fn dims_from(font_bytes: &[u8], font_px: f32, row_gap: f32) -> Option<CellDims> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pane with a terminal and no child process — the restored-remote shape,
+    /// which is the only one that needs no pty.
+    fn headless_pane() -> Pane {
+        let term = TermPane::new(
+            80,
+            24,
+            CellDims {
+                w: 8.0,
+                h: 16.0,
+                baseline: 12.0,
+            },
+            None,
+            &[],
+            None,
+            1000,
+            1024 * 1024,
+            false,
+            None,
+        )
+        .expect("a terminal without a child is built headless");
+        into_pane(term).expect("render scratch")
+    }
+
+    /// Output that arrives while a search is live must be searched: `ingest`
+    /// marks the pass stale, so the next `refresh_search` sees the new line.
+    #[test]
+    fn pane_ingest_marks_active_search_dirty() {
+        let mut pane = headless_pane();
+        pane.term.search.start();
+        pane.term.search.set_query("needle".to_string());
+        pane.refresh_search();
+        assert!(
+            pane.term.search.matches.is_empty(),
+            "the screen is empty, so there is nothing to match"
+        );
+
+        pane.ingest(b"needle\r\n");
+        pane.refresh_search();
+
+        assert_eq!(
+            pane.term.search.matches.len(),
+            1,
+            "the line that just arrived is a match: {:?}",
+            pane.term.search.matches
+        );
+    }
 
     /// A font signature is only a claim. Cell metrics must survive bytes that
     /// pass the magic check and cannot be parsed — they come from Fontconfig.

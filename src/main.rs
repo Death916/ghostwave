@@ -6,17 +6,15 @@ use ghostwave::config::Config;
 use ghostwave::keymap::Action;
 use ghostwave::ui_fonts;
 use iced::{
-    keyboard,
-    widget::{pane_grid, Stack},
-    Background, Element, Fill, Length, Padding, Point, Size, Subscription, Task,
+    Background, Element, Fill, Length, Padding, Point, Size, Subscription, Task, keyboard,
+    widget::{Stack, pane_grid},
 };
 use libghostty_vt::key;
 
-mod app;
 pub mod ai;
+mod app;
 mod autosave;
 pub mod chrome_widgets;
-mod ui_config;
 #[allow(dead_code)]
 mod grid_session;
 mod input;
@@ -31,9 +29,10 @@ mod pty_bridge;
 mod remote;
 pub mod scratchpad;
 pub mod search_overlay;
-mod ui_session;
 pub mod sessions_overlay;
 mod tick;
+mod ui_config;
+mod ui_session;
 pub mod visualizer;
 
 use app::AppState;
@@ -55,10 +54,7 @@ pub enum Message {
         data: Vec<u8>,
     },
     /// Signals that a pane's child exited or its pty errored out.
-    Exited {
-        id: pane::PaneId,
-        reason: String,
-    },
+    Exited { id: pane::PaneId, reason: String },
     /// Carries the new window size; every pane's grid follows from it.
     Resized(Size),
     /// The window's device-pixel ratio, from the compositor.
@@ -76,6 +72,10 @@ pub enum Message {
     CloseRequested(iced::window::Id),
     /// Focuses the tab whose chip was clicked in the tab bar.
     FocusTab(usize),
+    /// The inline tab-rename field's text changed.
+    RenameInput(String),
+    /// The inline tab-rename field was submitted.
+    RenameConfirm,
     /// Focuses a pane by its tab-local index.
     FocusPane(usize),
     /// Takes the keyboard for the scratchpad overlay without touching the layout's
@@ -111,10 +111,7 @@ pub enum Message {
         modifiers: keyboard::Modifiers,
     },
     /// The pane-grid layer's split drag: the split's new ratio, in `[0, 1]`.
-    GridResize {
-        split: pane_grid::Split,
-        ratio: f32,
-    },
+    GridResize { split: pane_grid::Split, ratio: f32 },
     /// The pane-grid layer's pane drag: picked, dropped or cancelled.
     GridDrag(pane_grid::DragEvent),
     /// A message from the command palette overlay.
@@ -208,17 +205,19 @@ impl App {
                       x: f32,
                       y: f32,
                       any_pressed: bool,
-                      button_down: Option<libghostty_vt::mouse::Button>| Message::Mouse {
-                tab,
-                pane,
-                ev: ghostwave::term::MouseEv {
-                    kind,
-                    x,
-                    y,
-                    any_pressed,
-                    button_down,
-                },
-                mods,
+                      button_down: Option<libghostty_vt::mouse::Button>| {
+                Message::Mouse {
+                    tab,
+                    pane,
+                    ev: ghostwave::term::MouseEv {
+                        kind,
+                        x,
+                        y,
+                        any_pressed,
+                        button_down,
+                    },
+                    mods,
+                }
             };
             let _ = self.update(ev(
                 ghostwave::term::MouseEvKind::Press(button),
@@ -261,13 +260,21 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let mut follow = Task::none();
         match message {
             Message::Output { id, data } => {
                 if let Some(pane) = self.state.pane_by_id(id) {
-                    let mut guard = pane.lock().unwrap();
-                    guard.ingest(&data);
-                    guard.refresh_search();
+                    let (total, current) = {
+                        let mut guard = pane.lock().unwrap();
+                        guard.ingest(&data);
+                        guard.refresh_search();
+                        (guard.term.search.matches.len(), guard.term.search.current)
+                    };
                     self.state.pty_activity = true;
+                    if let Some(search) = self.state.search.as_mut() {
+                        search.set_total_matches(total);
+                        search.set_match_index(current);
+                    }
                 }
             }
             Message::Exited { id, reason } => {
@@ -291,6 +298,12 @@ impl App {
                     self.state.relayout();
                 }
             }
+            Message::RenameInput(text) => {
+                if self.state.mode == ghostwave::keymap::Mode::RenameTab {
+                    self.state.rename_buf = text;
+                }
+            }
+            Message::RenameConfirm => input::execute(&mut self.state, Action::ConfirmRename),
             Message::FocusPane(index) => self.state.focus(index),
             Message::FocusScratchpad => {
                 if self.state.scratchpad.is_open() {
@@ -326,13 +339,7 @@ impl App {
                         w,
                         h,
                     };
-                    guard.mouse_event(
-                        rect,
-                        self.state.cell,
-                        self.state.config.padding,
-                        ev,
-                        mods,
-                    );
+                    guard.mouse_event(rect, self.state.cell, self.state.config.padding, ev, mods);
                 }
             }
             Message::KeyDown {
@@ -343,6 +350,7 @@ impl App {
                 repeat,
             } => {
                 keys::note_modifiers(modifiers);
+                let before = self.overlay_selection();
                 if !self.overlay_key(&key, modifiers, text.as_deref()) {
                     if let Some(kp) = keys::keypress(&key, physical, modifiers, text.as_deref()) {
                         if repeat {
@@ -351,6 +359,9 @@ impl App {
                             input::key_press(&mut self.state, kp, key::Action::Press);
                         }
                     }
+                }
+                if before != self.overlay_selection() {
+                    follow = self.follow_overlay_selection();
                 }
             }
             Message::KeyUp {
@@ -397,6 +408,7 @@ impl App {
                 }
                 if closing {
                     self.state.search = None;
+                    self.state.mode = ghostwave::keymap::Mode::Normal;
                 }
             }
             Message::Ai { id, msg } => {
@@ -414,7 +426,50 @@ impl App {
             ui_session::save(&self.state);
             return iced::exit();
         }
-        Task::none()
+        follow
+    }
+
+    /// The open list overlay's selected row and list length.
+    fn overlay_selection(&self) -> Option<(usize, usize)> {
+        if let Some(palette) = self.state.palette.as_ref() {
+            return Some((palette.selected, palette.filtered_items().len()));
+        }
+        self.state
+            .session_picker
+            .as_ref()
+            .map(|picker| (picker.selected, picker.entries.len()))
+    }
+
+    /// Scrolls the open list overlay so the row the keyboard just moved to stays
+    /// in view. The offset is relative: a row's height is the widget's business.
+    fn follow_overlay_selection(&self) -> Task<Message> {
+        let (id, selected, len) = match &self.state.palette {
+            Some(palette) => (
+                palette.list_id.clone(),
+                palette.selected,
+                palette.filtered_items().len(),
+            ),
+            None => match &self.state.session_picker {
+                Some(picker) => (
+                    picker.list_id.clone(),
+                    picker.selected,
+                    picker.entries.len(),
+                ),
+                None => return Task::none(),
+            },
+        };
+        let y = if len <= 1 {
+            0.0
+        } else {
+            selected as f32 / (len - 1) as f32
+        };
+        iced::widget::operation::snap_to(
+            id,
+            iced::widget::operation::RelativeOffset {
+                x: None,
+                y: Some(y),
+            },
+        )
     }
 
     /// Whether an overlay currently owns the keyboard.
@@ -491,7 +546,10 @@ impl App {
         text: Option<&str>,
     ) {
         match search_overlay::handle_key(key, modifiers) {
-            Some(search_overlay::SearchMessage::Close) => input::close_search(&mut self.state),
+            Some(search_overlay::SearchMessage::Close) => {
+                input::close_search(&mut self.state);
+                self.state.mode = ghostwave::keymap::Mode::Normal;
+            }
             Some(search_overlay::SearchMessage::NextMatch) => {
                 input::execute(&mut self.state, Action::SearchNext)
             }
@@ -500,11 +558,6 @@ impl App {
             }
             Some(search_overlay::SearchMessage::ToggleCaseSensitive) => {
                 input::execute(&mut self.state, Action::SearchToggleCase)
-            }
-            Some(search_overlay::SearchMessage::ToggleRegex) => {
-                if let Some(search) = self.state.search.as_mut() {
-                    search.toggle_regex();
-                }
             }
             Some(search_overlay::SearchMessage::QueryChanged(_)) => {}
             None => {
@@ -782,13 +835,17 @@ fn typed_char(text: Option<&str>) -> Option<char> {
     }
 }
 
-/// Key events are the only runtime events this front-end listens for. Mouse input
-/// goes through the canvas ([`pane_canvas::TerminalCanvas`]), which knows the rects.
+/// Key events are the only runtime events this front-end listens for; mouse input
+/// goes through the canvas. An event a focused widget already consumed is dropped,
+/// or a text field's character would arrive twice.
 fn key_listener(
     event: iced::Event,
-    _status: iced::event::Status,
+    status: iced::event::Status,
     _window: iced::window::Id,
 ) -> Option<Message> {
+    if status == iced::event::Status::Captured {
+        return None;
+    }
     match event {
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
             key,

@@ -100,6 +100,8 @@ pub struct PaletteState {
     /// passes `[remote] durable_ssh_placement` in, and `ds`/`durable` obey it
     /// while `dsp`/`dss` force their own.
     pub default_placement: DurablePlacement,
+    /// The list's scrollable identity, which keyboard navigation scrolls by.
+    pub list_id: iced::widget::Id,
 }
 
 impl Default for PaletteState {
@@ -129,6 +131,7 @@ impl PaletteState {
             items,
             durables,
             default_placement,
+            list_id: iced::widget::Id::unique(),
         }
     }
 
@@ -740,6 +743,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
     };
 
     let scrollable_list = scrollable(list_content)
+        .id(state.list_id.clone())
         .width(Length::Fill)
         .height(Length::Fill);
 
@@ -767,7 +771,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
             ..Default::default()
         });
 
-    let modal_absorber = mouse_area(modal_box);
+    let modal_absorber = iced::widget::opaque(modal_box);
 
     let backdrop = mouse_area(
         container(Space::new())

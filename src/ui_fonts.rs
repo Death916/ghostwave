@@ -156,29 +156,42 @@ pub fn custom_bytes() -> Option<&'static [u8]> {
 }
 
 /// Resolves a font family name against `fc-list` output, matching case-insensitively.
-/// A match that fontdue cannot parse is skipped, so it can never become the
-/// primary face or the cell metrics.
+/// Italic and oblique faces are never the primary face, and a regular/medium file
+/// wins over any other style. A match fontdue cannot parse is skipped.
 pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
     let target_lower = target.to_lowercase();
     let fonts = discover_fonts();
-    // Try exact case-insensitive match first
-    for (path, family) in &fonts {
-        if family.to_lowercase() == target_lower {
-            if let Some(bytes) = usable_font_bytes(path) {
-                return Some((family.clone(), bytes));
-            }
-        }
-    }
-    // Try substring/prefix match second
-    for (path, family) in &fonts {
-        let fam_lower = family.to_lowercase();
-        if fam_lower.starts_with(&target_lower) || fam_lower.contains(&target_lower) {
-            if let Some(bytes) = usable_font_bytes(path) {
-                return Some((family.clone(), bytes));
-            }
+    for exact in [true, false] {
+        let Some((path, family)) = pick_family_candidate(&fonts, &target_lower, exact) else {
+            continue;
+        };
+        if let Some(bytes) = usable_font_bytes(path) {
+            return Some((family.clone(), bytes));
         }
     }
     None
+}
+
+/// The face to load for one tier of matches: italic/oblique files are dropped, and
+/// a regular or medium one is preferred over any other style of the same family.
+fn pick_family_candidate<'a>(
+    fonts: &'a [(String, String)],
+    target_lower: &str,
+    exact: bool,
+) -> Option<&'a (String, String)> {
+    fonts
+        .iter()
+        .filter(|(path, family)| {
+            let fam = family.to_lowercase();
+            let hit = if exact {
+                fam == target_lower
+            } else {
+                fam.starts_with(target_lower) || fam.contains(target_lower)
+            };
+            let path = path.to_lowercase();
+            hit && !path.contains("italic") && !path.contains("oblique")
+        })
+        .min_by_key(|(path, _)| !regularish(path))
 }
 
 /// Caps one file's size, bounding memory and parse time. A large variable or
@@ -365,10 +378,10 @@ fn primary_face() -> Option<&'static fontdue::Font> {
     FACE.get_or_init(|| parse_primary(primary_bytes())).as_ref()
 }
 
-/// Parses the primary face from `bytes`, falling back to the bundled face.
-/// The bytes can be a Fontconfig file that only claims a font signature, so a
-/// parse failure must fall back rather than panic.
-fn parse_primary(bytes: &[u8]) -> Option<fontdue::Font> {
+/// Parses the primary face from `bytes`, falling back to the bundled face. Both
+/// callers that need a face — the painter's glyph coverage and the metric cache —
+/// go through here, so neither has a panic path.
+pub fn parse_primary(bytes: &[u8]) -> Option<fontdue::Font> {
     parse_face(bytes).or_else(|| parse_face(PRIMARY_BYTES))
 }
 
