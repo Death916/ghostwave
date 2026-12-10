@@ -7,6 +7,7 @@
 use ghostwave::config::DurablePlacement;
 use ghostwave::keymap::Action;
 use ghostwave::theme::Theme as GhostTheme;
+use ghostwave::theme::Rgb;
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::{self, Border};
 use iced::widget::{column, container, mouse_area, row, scrollable, text, text_input, Space};
@@ -563,6 +564,12 @@ fn rgba(c: ghostwave::theme::Rgb, a: f32) -> Color {
     Color::from_rgba8(c.0, c.1, c.2, a)
 }
 
+/// Text and fill colour of the selected palette row, the pair every label on
+/// the row is measured on.
+pub(crate) fn selected_row_colors(theme: &GhostTheme) -> (Rgb, Rgb) {
+    (theme.palette_fg, theme.palette_sel)
+}
+
 /// Renders the command palette overlay as an iced widget element.
 pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, PaletteMessage> {
     let theme = *theme;
@@ -611,6 +618,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
         .width(Length::Fill)
     } else {
         let mut col = column![].spacing(2.0).width(Length::Fill);
+        let (selected_fg, selected_bg) = selected_row_colors(&theme);
 
         for (i, item) in filtered.iter().enumerate() {
             let is_selected = i == clamped_selected;
@@ -619,7 +627,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
                 .size(14.0)
                 .font(crate::ui_fonts::primary())
                 .color(if is_selected {
-                    rgb(theme.bg)
+                    rgb(selected_fg)
                 } else {
                     rgb(theme.palette_fg)
                 });
@@ -629,7 +637,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
                     .size(11.0)
                     .font(crate::ui_fonts::primary())
                     .color(if is_selected {
-                        rgb(theme.bg)
+                        rgb(selected_fg)
                     } else {
                         rgb(theme.tab_inactive_text)
                     }),
@@ -668,7 +676,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
                         .size(11.0)
                         .font(crate::ui_fonts::primary())
                         .color(if is_selected {
-                            rgb(theme.bg)
+                            rgb(selected_fg)
                         } else {
                             rgb(theme.palette_fg)
                         }),
@@ -705,7 +713,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
                 .style(move |_| {
                     if is_selected {
                         container::Style {
-                            background: Some(Background::Color(rgb(theme.palette_sel))),
+                            background: Some(Background::Color(rgb(selected_bg))),
                             border: Border {
                                 color: rgb(theme.frame_active),
                                 width: 1.0,
