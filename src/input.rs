@@ -158,12 +158,8 @@ fn scrollback_page_key(state: &AppState, kp: &KeyPress) -> Option<Action> {
     primary.then_some(action)
 }
 
-/// Repeats a held key: the same action the press took, or the key to the pane.
-///
-/// In the modal modes the repeat runs through the mode's own table, so holding a
-/// resize or scroll key keeps moving; a text prompt repeats its character. In
-/// Normal it repeats the press's own dispatch, guards included, so a held key
-/// the app consumed can never reach the shell.
+/// Repeats a held key through the table the press used: a held modal key keeps
+/// acting, and a key the app consumed on press never reaches the shell.
 pub fn repeat(state: &mut AppState, kp: KeyPress) {
     match state.mode {
         Mode::Normal => {
@@ -212,12 +208,9 @@ pub fn repeat(state: &mut AppState, kp: KeyPress) {
     send(state, &kp, key::Action::Repeat);
 }
 
-/// Forwards a key release to the pane unless a bind consumed the press.
-///
-/// A key the app consumed on press must not have its release reach the terminal,
-/// or a modal bind leaks stray releases into the shell. The release goes through
-/// [`send`] — the path the press took — so every terminal that saw the press
-/// also sees its release.
+/// Forwards a key release to the pane unless a bind consumed the press: one
+/// delivered through [`send`], the path the press took, keeps synchronised
+/// input balanced.
 pub fn key_release(state: &mut AppState, kp: KeyPress) {
     if state.remote_pane_disconnected() {
         return;
