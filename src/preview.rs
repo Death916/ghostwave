@@ -1045,6 +1045,20 @@ pub fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("ghostwave-{tag}-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
 
     #[test]
     fn test_detect_kind_by_path() {
@@ -1220,5 +1234,81 @@ mod tests {
         assert_eq!(format_size(2048), "2.0 KiB");
         assert_eq!(format_size(5 * 1024 * 1024), "5.0 MiB");
         assert_eq!(format_size(3 * 1024 * 1024 * 1024), "3.0 GiB");
+    }
+
+    #[test]
+    fn preview_oversized_file_reads_only_prefix_and_does_not_oom() {
+        let dir = unique_temp_dir("oversized");
+        let path = dir.join("big.bin");
+        let chunk = vec![b'a'; 64 * 1024];
+        {
+            let mut f = fs::File::create(&path).unwrap();
+            for _ in 0..80 {
+                f.write_all(&chunk).unwrap();
+            }
+        }
+
+        let pane = PreviewPane::open(&path);
+
+        assert_eq!(pane.file_size, 5 * 1024 * 1024);
+        assert_eq!(pane.kind, PreviewKind::Binary);
+        assert!(
+            pane.error.is_none(),
+            "oversized file produced a fatal preview error: {:?}",
+            pane.error
+        );
+        assert_eq!(
+            pane.hex_rows.len(),
+            MAX_HEX_BYTES / 16,
+            "hex preview should cover exactly the truncated prefix"
+        );
+        assert!(
+            pane.lines.len() <= MAX_HEX_BYTES / 16,
+            "text lines must stay bounded by the hex prefix, got {}",
+            pane.lines.len()
+        );
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn preview_wrap_line_handles_multibyte_utf8() {
+        let crabs = "🦀".repeat(50);
+        let chunks = wrap_line(&crabs, 10);
+        assert_eq!(chunks.len(), 5);
+        assert!(chunks.iter().all(|c| c.chars().count() == 10));
+        assert_eq!(chunks.concat(), crabs);
+
+        let mixed = "aé€🦀".repeat(7);
+        let mixed_chunks = wrap_line(&mixed, 3);
+        assert!(mixed_chunks.iter().all(|c| c.chars().count() <= 3));
+        assert_eq!(mixed_chunks.concat(), mixed);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preview_fifo_is_rejected_without_blocking() {
+        let dir = unique_temp_dir("fifo");
+        let fifo = dir.join("pipe");
+        if nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).is_err() {
+            let _ = fs::remove_dir(&dir);
+            return;
+        }
+
+        let (tx, rx) = channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let pane = PreviewPane::open(path);
+            let _ = tx.send(pane.error);
+        });
+
+        let err = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("load() blocked reading a FIFO");
+        assert_eq!(err.as_deref(), Some("not a regular file"));
+
+        let _ = fs::remove_file(&fifo);
+        let _ = fs::remove_dir(&dir);
     }
 }

@@ -653,6 +653,39 @@ mod tests {
         pane.backspace();
         assert_eq!(pane.input, "ab");
     }
+
+    #[test]
+    fn ai_poll_recovers_from_disconnected_worker() {
+        let mut pane = AiPane::new(test_config());
+        let (tx, rx) = channel();
+        pane.set_rx(rx);
+        drop(tx);
+        pane.busy = true;
+
+        pane.poll();
+
+        assert!(!pane.busy, "busy stayed true after the worker disconnected");
+        assert_eq!(
+            pane.error.as_deref(),
+            Some("AI worker terminated unexpectedly")
+        );
+    }
+
+    #[test]
+    fn ai_clear_detaches_inflight_request() {
+        let mut pane = AiPane::new(test_config());
+        let (tx, rx) = channel();
+        pane.set_rx(rx);
+        pane.busy = true;
+
+        pane.clear();
+        tx.send(Ok("late reply".into())).unwrap();
+        pane.poll();
+
+        assert!(!pane.busy);
+        assert_eq!(pane.msgs.len(), 1, "late reply was appended after clear()");
+        assert!(pane.error.is_none());
+    }
 }
 fn request_chat(config: &AiConfig, history: &[(String, String)]) -> Result<String, String> {
     let key = std::env::var(&config.api_key_env).map_err(|_| {
