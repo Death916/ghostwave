@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, Once,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -705,18 +705,13 @@ pub fn placement_rgba(term: &Terminal<'_, '_>, b: &PlacementBox) -> Option<Place
 }
 
 /// Widen a stored image's pixels to RGBA8 (`w * h * 4` bytes).
-fn widen_rgba(
-    format: graphics::ImageFormat,
-    data: &[u8],
-    w: u32,
-    h: u32,
-) -> Option<Vec<u8>> {
+fn widen_rgba(format: graphics::ImageFormat, data: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
     use graphics::ImageFormat;
     let px = (w as usize).checked_mul(h as usize)?;
     let need = match format {
-        ImageFormat::Rgba => px * 4,
-        ImageFormat::Rgb => px * 3,
-        ImageFormat::GrayAlpha => px * 2,
+        ImageFormat::Rgba => px.checked_mul(4)?,
+        ImageFormat::Rgb => px.checked_mul(3)?,
+        ImageFormat::GrayAlpha => px.checked_mul(2)?,
         ImageFormat::Gray => px,
         // PNG is decoded at ingest, so it is never what storage reports.
         _ => return None,
@@ -724,7 +719,7 @@ fn widen_rgba(
     if data.len() < need {
         return None;
     }
-    let mut out = Vec::with_capacity(px * 4);
+    let mut out = Vec::with_capacity(px.checked_mul(4)?);
     match format {
         ImageFormat::Rgba => out.extend_from_slice(&data[..need]),
         ImageFormat::Rgb => {
@@ -748,17 +743,32 @@ fn widen_rgba(
 }
 
 /// Copy `(sx, sy, sw, sh)` out of a full `w × h` RGBA buffer.
+///
+/// `None` if the rectangle is empty, does not fit inside `w × h` (including a
+/// `u32` overflow of `sx + sw` or `sy + sh`), or `full` is shorter than
+/// `w * h * 4`.
 fn crop_rgba(full: &[u8], w: u32, h: u32, source: (u32, u32, u32, u32)) -> Option<Vec<u8>> {
     let (sx, sy, sw, sh) = source;
-    if sw == 0 || sh == 0 || sx + sw > w || sy + sh > h {
+    if sw == 0
+        || sh == 0
+        || sx.checked_add(sw).is_none_or(|end| end > w)
+        || sy.checked_add(sh).is_none_or(|end| end > h)
+    {
         return None;
     }
-    let stride = w as usize * 4;
-    let row_len = sw as usize * 4;
-    let mut out = Vec::with_capacity(row_len * sh as usize);
+    if full.len() < (w as usize).checked_mul(h as usize)?.checked_mul(4)? {
+        return None;
+    }
+    let stride = (w as usize).checked_mul(4)?;
+    let row_len = (sw as usize).checked_mul(4)?;
+    let base = (sy as usize)
+        .checked_mul(stride)?
+        .checked_add((sx as usize).checked_mul(4)?)?;
+    let mut out = Vec::with_capacity(row_len.checked_mul(sh as usize)?);
     for row in 0..sh as usize {
-        let start = (sy as usize + row) * stride + sx as usize * 4;
-        out.extend_from_slice(&full[start..start + row_len]);
+        let start = base.checked_add(row.checked_mul(stride)?)?;
+        let end = start.checked_add(row_len)?;
+        out.extend_from_slice(&full[start..end]);
     }
     Some(out)
 }
@@ -1952,38 +1962,32 @@ impl SelectionState<'_> {
     }
 }
 
-/// Runs the one process-wide PNG decoder install; see [`install_png_decoder`].
-static PNG_DECODER_ONCE: Once = Once::new();
+thread_local! {
+    /// This thread's one PNG-decoder install attempt: `None` until tried, then
+    /// the outcome every later call on the thread repeats.
+    static PNG_DECODER_STATE: std::cell::RefCell<Option<std::result::Result<(), String>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
-/// Outcome of that one install attempt, so every later pane sees the same
-/// result instead of registering a second decoder.
-static PNG_DECODER_INSTALL_ERROR: Mutex<Option<String>> = Mutex::new(None);
-
-/// Install the PNG decoder on this thread, at most once per process.
+/// Install the PNG decoder on this thread, at most once per thread.
 ///
-/// Fails if the first attempt failed, so a pane is never built believing PNG
-/// payloads will be accepted when they will be rejected.
+/// Fails if this thread's first attempt failed, so a pane is never built
+/// believing PNG payloads will be accepted when they will be rejected.
 fn install_png_decoder_once() -> Result<()> {
-    PNG_DECODER_ONCE.call_once(|| {
-        if let Err(e) = install_png_decoder() {
-            *PNG_DECODER_INSTALL_ERROR.lock().unwrap() = Some(e.to_string());
+    PNG_DECODER_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if let Some(outcome) = state.as_ref() {
+            return outcome.clone().map_err(Into::into);
         }
-    });
-    match PNG_DECODER_INSTALL_ERROR.lock().unwrap().clone() {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
-    }
+        let result = install_png_decoder();
+        *state = Some(result.as_ref().map(|_| ()).map_err(ToString::to_string));
+        result
+    })
 }
 
 /// Install the kitty graphics PNG decoder for the calling thread.
 ///
-/// The crate's own `RustPngDecoder` has no public constructor at 0.2.2 (the
-/// docs still mention one), so we implement `DecodePng` ourselves with the
-/// `png` crate. Registration is thread-local and one-way: it may only be done
-/// on the thread that owns the terminals, and it is what decides whether a PNG
-/// payload is stored or rejected at ingest. [`TermPane::new`] installs it once
-/// per process on the pane thread; a decoder that is never installed is
-/// indistinguishable from a decoder that does not work.
+/// Thread-local and one-way; it must run on the thread that owns the terminals.
 pub fn install_png_decoder() -> Result<()> {
     graphics::set_png_decoder(Some(Box::new(PngDecoder)))?;
     Ok(())
@@ -1997,12 +2001,13 @@ impl graphics::DecodePng for PngDecoder {
         alloc: &'alloc libghostty_vt::alloc::Allocator<'_>,
         data: &[u8],
     ) -> Option<graphics::DecodedImage<'alloc>> {
-        use png::{Decoder, Transformations};
+        use png::{ColorType, Decoder, Transformations};
         use std::io::Cursor;
 
         let mut decoder = Decoder::new(Cursor::new(data));
-        // libghostty only accepts RGBA8: expand palette/grayscale to RGBA,
-        // strip 16-bit depth to 8-bit.
+        // libghostty stores RGBA8 only. Expanding palette/1-bit grey and
+        // stripping 16-bit leaves one byte per channel; the match below widens
+        // whatever channel count survives into RGBA.
         decoder.set_transformations(Transformations::ALPHA | Transformations::STRIP_16);
 
         let mut frame = decoder.read_info().ok()?;
@@ -2010,9 +2015,36 @@ impl graphics::DecodePng for PngDecoder {
         // (checked arithmetic), which is an image we cannot decode either.
         let mut buf = vec![0u8; frame.output_buffer_size()?];
         let info = frame.next_frame(&mut buf).ok()?;
+        let src = &buf[..info.buffer_size()];
 
-        let mut bytes = Bytes::new_with_alloc(alloc, info.buffer_size()).ok()?;
-        bytes.copy_from_slice(&buf[..info.buffer_size()]);
+        let px = (info.width as usize).checked_mul(info.height as usize)?;
+        let out_len = px.checked_mul(4)?;
+        let mut rgba = Vec::with_capacity(out_len);
+        match info.color_type {
+            ColorType::Rgba => rgba.extend_from_slice(src),
+            ColorType::Rgb => {
+                for c in src.chunks_exact(3) {
+                    rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+            }
+            ColorType::GrayscaleAlpha => {
+                for c in src.chunks_exact(2) {
+                    rgba.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
+                }
+            }
+            ColorType::Grayscale => {
+                for &g in src {
+                    rgba.extend_from_slice(&[g, g, g, 255]);
+                }
+            }
+            _ => return None,
+        }
+        if rgba.len() != out_len {
+            return None;
+        }
+
+        let mut bytes = Bytes::new_with_alloc(alloc, rgba.len()).ok()?;
+        bytes.copy_from_slice(&rgba);
 
         Some(graphics::DecodedImage {
             width: info.width,
@@ -2255,6 +2287,112 @@ mod tests {
             vec![0, 255, 0, 255, 255, 255, 0, 255],
             "the crop takes the source rectangle, one pixel column"
         );
+    }
+
+    /// RED-first (C7): a source rectangle whose end coordinate wraps `u32` must
+    /// be refused, not accepted and then indexed out of bounds.
+    #[test]
+    fn crop_rgba_rejects_u32_overflow() {
+        let full = vec![0u8; 16];
+        assert_eq!(
+            crop_rgba(&full, 2, 2, (u32::MAX, 0, 1, 1)),
+            None,
+            "sx + sw overflows u32; the crop must be refused, not panic"
+        );
+        assert_eq!(
+            crop_rgba(&full, 2, 2, (0, u32::MAX, 1, 1)),
+            None,
+            "sy + sh overflows u32; the crop must be refused, not panic"
+        );
+        assert_eq!(
+            crop_rgba(&full[..15], 2, 2, (0, 0, 2, 2)),
+            None,
+            "a buffer shorter than w * h * 4 cannot be cropped"
+        );
+    }
+
+    /// A `2×2` 8-bit grayscale PNG, rows `[0, 85]` and `[170, 255]`.
+    fn grayscale_two_pixel_png_b64() -> String {
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 2, 2);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().expect("png header");
+            writer
+                .write_image_data(&[0, 85, 170, 255])
+                .expect("png data");
+        }
+        base64(&png)
+    }
+
+    /// RED-first (H9): a grayscale PNG decodes to one byte per pixel, but
+    /// libghostty stores RGBA8 only, so the decoder must widen it. A child
+    /// process keeps the thread-local decoder install out of this process.
+    #[test]
+    fn png_decoder_widens_grayscale_png_to_rgba8() {
+        const CHILD_ENV: &str = "GHOSTWAVE_KITTY_GRAY_CHILD";
+        let cell = CellDims {
+            w: 10.0,
+            h: 26.0,
+            baseline: 20.0,
+        };
+
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current_exe");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "term::tests::png_decoder_widens_grayscale_png_to_rgba8",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn child test process");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "a fresh process could not read a grayscale PNG as RGBA8\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+
+        let mut pane = TermPane::new(80, 24, cell, None, &[], None, 0, 0, false, None)
+            .expect("child: TermPane::new");
+        let apc = format!(
+            "\x1b_Gi=3,a=T,f=100;{}\x1b\\",
+            grayscale_two_pixel_png_b64()
+        );
+        pane.term.vt_write(apc.as_bytes());
+
+        let image = pane
+            .term
+            .kitty_graphics()
+            .expect("child: kitty_graphics")
+            .image(3)
+            .expect("child: the grayscale PNG was not stored");
+        assert_eq!(
+            (
+                image.width().expect("width"),
+                image.height().expect("height")
+            ),
+            (2, 2),
+            "the stored image keeps the PNG's pixel size"
+        );
+
+        let boxes = placement_boxes(&pane.term, cell);
+        assert_eq!(boxes.len(), 1, "one stored placement must become one box");
+        let rgba = placement_rgba(&pane.term, &boxes[0]).expect("the stored image is readable");
+        assert_eq!((rgba.width, rgba.height), (2, 2));
+        assert_eq!(
+            rgba.pixels,
+            vec![
+                0, 0, 0, 255, 85, 85, 85, 255, 170, 170, 170, 255, 255, 255, 255, 255
+            ],
+            "each gray sample widened to [g, g, g, 255]"
+        );
+        println!("CHILD-GRAY-RGBA={:?}", rgba.pixels);
     }
 
     /// Does the terminal core generate responses for the standard startup
