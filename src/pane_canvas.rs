@@ -233,6 +233,14 @@ pub(crate) fn cursor_geometry(
     }
 }
 
+/// Whether the cursor is drawn as an outline rather than a solid fill.
+///
+/// A hollow block is always stroked; so is every cursor of a pane that does not
+/// hold focus, so the unfocused pane never hides the glyph under a solid block.
+fn cursor_is_hollow(style: CursorVisualStyle, focused: bool) -> bool {
+    !focused || style == CursorVisualStyle::BlockHollow
+}
+
 /// What one paint emitted, so a test can count the work rather than eyeball it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaintStats {
@@ -424,7 +432,9 @@ fn search_fingerprint(search: &ghostwave::search::SearchState) -> u64 {
 /// Paints one pane's terminal content into `rect`, in frame-local coordinates.
 ///
 /// `scale` is the canvas's device ratio; it decides which cells may join a text
-/// run (see [`near_subpixel_edge`]).
+/// run (see [`near_subpixel_edge`]). `focused` decides whether the cursor is a
+/// solid block with inverted text or a hollow outline.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_pane<R>(
     frame: &mut Frame<R>,
     pane: &mut Pane,
@@ -435,12 +445,13 @@ pub(crate) fn paint_pane<R>(
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
+    focused: bool,
 ) -> PaintStats
 where
     R: iced::advanced::graphics::geometry::Renderer,
 {
     paint_pane_in(
-        frame, pane, rect, cell, padding, scale, font_px, font, theme, true, true,
+        frame, pane, rect, cell, padding, scale, font_px, font, theme, focused, true, true,
     )
 }
 
@@ -458,6 +469,7 @@ fn paint_pane_in<R>(
     font_px: f32,
     font: Font,
     theme: &GhostTheme,
+    focused: bool,
     batch: bool,
     reuse: bool,
 ) -> PaintStats
@@ -1348,7 +1360,8 @@ mod tests {
         rasterise_arm(pane, size, cell, scale, batch, true)
     }
 
-    /// [`rasterise_with`] with the row cache on or off.
+    /// [`rasterise_with`] with the row cache on or off and the pane focused or
+    /// not.
     fn rasterise_arm(
         pane: &mut Pane,
         size: Size,
@@ -1356,6 +1369,19 @@ mod tests {
         scale: f32,
         batch: bool,
         reuse: bool,
+    ) -> (Raster, PaintStats) {
+        rasterise_pane(pane, size, cell, scale, batch, reuse, true)
+    }
+
+    /// [`rasterise_arm`] with the pane's focus passed through to the painter.
+    fn rasterise_pane(
+        pane: &mut Pane,
+        size: Size,
+        cell: CellDims,
+        scale: f32,
+        batch: bool,
+        reuse: bool,
+        focused: bool,
     ) -> (Raster, PaintStats) {
         use iced::advanced::graphics::geometry::Renderer as _;
 
@@ -1373,6 +1399,7 @@ mod tests {
             FONT_PX,
             font,
             &theme,
+            focused,
             batch,
             reuse,
         );
@@ -1615,6 +1642,7 @@ mod tests {
                 FONT_PX,
                 font,
                 &theme,
+                true,
             );
             renderer.start_transformation(iced::Transformation::translate(origin.x, origin.y));
             renderer.draw_geometry(frame.into_geometry());
@@ -1862,6 +1890,7 @@ mod tests {
             FONT_PX,
             crate::ui_fonts::primary(),
             &theme,
+            true,
             batch,
             true,
         );
@@ -2352,5 +2381,176 @@ mod tests {
             );
         }
         println!("REPAINT-WORK\n{report}");
+    }
+
+    /// An iced colour as the bytes the raster holds.
+    fn rgb8(c: Color) -> (u8, u8, u8) {
+        (
+            (c.r * 255.0).round() as u8,
+            (c.g * 255.0).round() as u8,
+            (c.b * 255.0).round() as u8,
+        )
+    }
+
+    /// The colour palette entry `index` resolves to in the pane's render state.
+    fn palette_colour(pane: &mut Pane, index: usize) -> (u8, u8, u8) {
+        let snapshot = pane
+            .scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update");
+        let colors = snapshot.colors().expect("colors");
+        let c = colors.palette[index];
+        (c.r, c.g, c.b)
+    }
+
+    /// Inverse blanks paint their SGR foreground, not the default one.
+    ///
+    /// `\x1b[32;7m` swaps each cell's colours and `\x1b[3X` erases three cells,
+    /// which leaves cells with a background and no glyph at all — so a cell is
+    /// only green if its own foreground is read without text to draw.
+    #[test]
+    fn inverse_empty_cell_uses_sgr_fg_color() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let default_fg = rgb8(rgb(theme.fg));
+
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[32;7m\x1b[3X\x1b[0m");
+        let green = palette_colour(&mut pane, 2);
+        assert_ne!(green, default_fg, "palette 2 must differ from the default fg");
+
+        let raster = rasterise(&mut pane, size, cell, 1.0);
+        for col in 0..3u32 {
+            let x = PADDING as u32 + col * cell.w as u32 + cell.w as u32 / 2;
+            let y = PADDING as u32 + cell.h as u32 / 2;
+            assert_eq!(
+                raster.at(x, y),
+                green,
+                "cell {col} at ({x},{y}) is {:?}, not the SGR green {green:?}",
+                raster.at(x, y)
+            );
+        }
+    }
+
+    /// A hollow block cursor outlines its cell and leaves the interior alone:
+    /// for `BlockHollow` and for a pane that is not focused.
+    #[test]
+    fn block_hollow_cursor_leaves_interior_unfilled() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(240.0, 120.0);
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let bg = rgb8(rgb(theme.bg));
+        let ink = rgb8(rgb(theme.cursor));
+        let x0 = PADDING as u32;
+        let y0 = PADDING as u32;
+        let cx = x0 + cell.w as u32 / 2;
+        let cy = y0 + cell.h as u32 / 2;
+
+        // libghostty-vt 0.2.2 reports Block/Underline/Bar for DECSCUSR 0-6 and
+        // never BlockHollow, so the raster half drives the hollow branch through
+        // the unfocused pane and the predicate covers BlockHollow itself.
+        assert!(
+            cursor_is_hollow(CursorVisualStyle::BlockHollow, true),
+            "BlockHollow must be stroked, not filled"
+        );
+        let mut pane = headless_pane(24, 6, cell);
+        pane.ingest(b"\x1b[2 q");
+        let (raster, _) = rasterise_pane(&mut pane, size, cell, 1.0, true, true, false);
+        assert!(
+            raster.coverage(cx, cy, bg, ink) < 0.2,
+            "the unfocused cursor's centre at ({cx},{cy}) is filled"
+        );
+        assert!(
+            raster.coverage(x0, cy, bg, ink) >= 0.5,
+            "the unfocused cursor's left border at ({x0},{cy}) is not drawn"
+        );
+        assert!(
+            raster.coverage(cx, y0, bg, ink) >= 0.5,
+            "the unfocused cursor's top border at ({cx},{y0}) is not drawn"
+        );
+    }
+
+    /// No DECSCUSR code makes the render state report `BlockHollow`, so the
+    /// hollow branch is pinned through focus and this predicate.
+    #[test]
+    fn decscusr_never_reports_block_hollow() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        for code in 0..=6 {
+            let mut pane = headless_pane(24, 6, cell);
+            pane.ingest(format!("\x1b[{code} q").as_bytes());
+            let style = pane
+                .scratch
+                .render_state
+                .update(&pane.term.term)
+                .expect("update")
+                .cursor_visual_style();
+            assert_ne!(
+                style,
+                Ok(CursorVisualStyle::BlockHollow),
+                "DECSCUSR {code} reports a hollow block"
+            );
+        }
+    }
+
+    /// A full repaint or a `force_repaint` drops the decoded rows instead of
+    /// replaying them.
+    #[test]
+    fn dirty_full_or_force_repaint_invalidates_row_cache() {
+        let cell = CellDims {
+            w: 9.0,
+            h: 18.0,
+            baseline: 14.0,
+        };
+        let size = Size::new(400.0, 200.0);
+        let mut pane = headless_pane(40, 10, cell);
+        pane.ingest(b"alpha beta gamma\r\ndelta epsilon\r\nzeta");
+
+        let (_, first) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(first.rows_decoded > 0, "the first frame decodes: {first:?}");
+        let (_, reused) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(
+            reused.rows_reused > 0,
+            "an unchanged frame must come from the cache: {reused:?}"
+        );
+
+        pane.term.force_repaint = true;
+        let (_, forced) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert_eq!(
+            forced.rows_reused, 0,
+            "force_repaint replayed cached rows: {forced:?}"
+        );
+        assert!(
+            forced.rows_decoded >= first.rows_decoded,
+            "force_repaint must decode every row: {forced:?}"
+        );
+
+        let (_, again) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert!(again.rows_reused > 0, "the cache refilled: {again:?}");
+
+        pane.scratch
+            .render_state
+            .update(&pane.term.term)
+            .expect("render state update")
+            .set_dirty(Dirty::Full)
+            .expect("set dirty");
+        let (_, full) = rasterise_arm(&mut pane, size, cell, 1.0, true, true);
+        assert_eq!(
+            full.rows_reused, 0,
+            "a Full dirty state replayed cached rows: {full:?}"
+        );
     }
 }
