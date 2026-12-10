@@ -306,6 +306,128 @@ pub enum PtyError {
 mod tests {
     use super::*;
 
+    fn size() -> WinSize {
+        WinSize {
+            cols: 80,
+            rows: 24,
+            xpixel: 800,
+            ypixel: 600,
+        }
+    }
+
+    /// Reads the master until the child closes its end (EOF/EIO), or 5s elapse.
+    fn read_to_eof(pty: &Pty) -> Vec<u8> {
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match pty.read_into(&mut out) {
+                Ok(()) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                Err(_) => break,
+            }
+        }
+        out
+    }
+
+    fn fd_flags(fd: std::os::fd::BorrowedFd<'_>) -> i32 {
+        fcntl::fcntl(fd, fcntl::FcntlArg::F_GETFD).expect("F_GETFD")
+    }
+
+    #[test]
+    fn master_pty_has_cloexec_flag() {
+        let (pty, child) = Pty::new(size(), Some("/bin/sh"), &["-c", "exit 0"], None)
+            .expect("spawn shell should succeed");
+        let master = fd_flags(pty.0.as_fd());
+        assert_ne!(
+            master & nix::libc::FD_CLOEXEC,
+            0,
+            "master pty fd must carry FD_CLOEXEC so children cannot inherit it"
+        );
+        let dup = pty.dup_raw().expect("dup_raw should succeed");
+        let dup_flags = fd_flags(unsafe { std::os::fd::BorrowedFd::borrow_raw(dup) });
+        unsafe { nix::libc::close(dup) };
+        assert_ne!(
+            dup_flags & nix::libc::FD_CLOEXEC,
+            0,
+            "dup_raw fd must carry FD_CLOEXEC so children cannot inherit it"
+        );
+        drop(child);
+    }
+
+    #[test]
+    fn dropping_child_ignoring_sighup_does_not_block_caller() {
+        let (pty, child) = Pty::new(
+            size(),
+            Some("/bin/sh"),
+            &["-c", "trap '' HUP; echo ready; sleep 30"],
+            None,
+        )
+        .expect("spawn shell should succeed");
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !out.windows(5).any(|w| w == b"ready") && std::time::Instant::now() < deadline {
+            let _ = pty.read_into(&mut out);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            out.windows(5).any(|w| w == b"ready"),
+            "child never reported that the SIGHUP trap was installed: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        let start = std::time::Instant::now();
+        drop(child);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "Child::drop blocked the caller for {elapsed:?}; must return in under 100ms"
+        );
+        drop(pty);
+    }
+
+    #[test]
+    fn child_gets_term_and_inherited_environment() {
+        let (pty, mut child) = Pty::new(
+            size(),
+            Some("/bin/sh"),
+            &["-c", "printf 'TERM=%s\\nPATH=%s\\n' \"$TERM\" \"$PATH\""],
+            None,
+        )
+        .expect("spawn shell should succeed");
+        let out = read_to_eof(&pty);
+        let _ = child.poll_reap();
+        let text = String::from_utf8_lossy(&out);
+        let term = text
+            .lines()
+            .find_map(|l| l.strip_prefix("TERM="))
+            .unwrap_or_default();
+        let path = text
+            .lines()
+            .find_map(|l| l.strip_prefix("PATH="))
+            .unwrap_or_default();
+        assert_eq!(term, "xterm-256color", "child TERM was {text:?}");
+        assert!(
+            !path.is_empty(),
+            "child PATH was empty; the environment was not inherited: {text:?}"
+        );
+    }
+
+    #[test]
+    fn child_starts_in_requested_cwd() {
+        let (pty, child) = Pty::new(size(), Some("/bin/sh"), &["-c", "pwd"], Some("/tmp"))
+            .expect("spawn shell should succeed");
+        let out = read_to_eof(&pty);
+        drop(child);
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.trim().ends_with("/tmp"),
+            "child cwd output was {text:?}"
+        );
+    }
+
     #[test]
     fn child_poll_reap_captures_exit_code() {
         let size = WinSize {
