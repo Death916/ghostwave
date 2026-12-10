@@ -508,12 +508,9 @@ impl ScratchpadState {
         app.toast("floating pane (the same bind embeds it again)");
     }
 
-    /// Puts a floating pane back into the active tab's grid and drops its float.
-    ///
-    /// The float has no cell of its own, so `tab.focused()` is `None` while it
-    /// holds the keys: the pane then splits beside any cell, and a grid left
-    /// without one is rebuilt around it. The pane is focused afterwards, so the
-    /// keys stay in it.
+    /// Puts a floating pane back into the active tab's grid and drops its float:
+    /// the pane splits beside any cell (a float has no cell of its own) and a
+    /// grid left without one is rebuilt around it.
     fn embed_into_grid(&mut self, pane: PaneId, app: &mut AppState) {
         self.floating.retain(|float| float.pane != pane);
         self.focused_float = None;
@@ -566,11 +563,9 @@ impl ScratchpadState {
         });
     }
 
-    /// Focuses the next floating pane of the active tab, showing it if it was hidden.
-    ///
-    /// Only floats whose pane the active tab still holds are candidates, so a
-    /// float left behind by another tab never takes the keys. The chosen float
-    /// is raised above every other float.
+    /// Focuses the next floating pane of the active tab, showing it if it was
+    /// hidden and raising it above the others. Floats the tab no longer holds are
+    /// not candidates.
     pub fn cycle_float(&mut self, app: &mut AppState) {
         let candidates: Vec<usize> = {
             let tab = &app.tabs[app.active_tab];
