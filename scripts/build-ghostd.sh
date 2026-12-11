@@ -14,8 +14,9 @@
 # NixOS path: nixpkgs rustc can't add targets, so this script falls back
 # to the official prebuilt rustc + rust-std components + patchelf (the
 # same components rustup uses). The components are the HOST's own arch
-# (`uname -m`), since this path cannot cross-build. Requires: curl, tar,
-# patchelf.
+# (`uname -m`), since this path cannot cross-build. Needs one cold run to
+# download ~190MB into ghostd/.toolchain and populate the sysroot; later
+# runs reuse that cache. Requires: curl, tar, patchelf.
 #
 # Usage: bash scripts/build-ghostd.sh [x86_64|aarch64|both]  (default: both)
 set -euo pipefail
@@ -89,23 +90,27 @@ nixos_setup() { # sets SYSROOT, CARGO_DIR
   local tc="$WORK/toolchain"
   local host
   host="$(host_triple)"
+  local std="rust-std-${RUST_VERSION}-${host}"
   mkdir -p "$tc"
   SYSROOT="$tc/rustc-${RUST_VERSION}-${host}/rustc"
   CARGO_DIR="$tc/cargo-${RUST_VERSION}-${host}/cargo"
   # Toolchain already extracted + patchelf'd → reuse (skips the download
   # and the ~1min patchelf pass over hundreds of binaries). The guard is
-  # a REAL run test: rustc --version fails if the rpath is broken.
+  # a REAL run test: rustc --version fails if the rpath is broken. Host
+  # std must be present too: rustc + cargo extract fine without it, but
+  # then every crate fails with E0463 "can't find crate for `std`".
   if [ -x "$SYSROOT/bin/rustc" ] && [ -x "$CARGO_DIR/bin/cargo" ] \
+     && [ -d "$SYSROOT/lib/rustlib/$host/lib" ] \
      && "$SYSROOT/bin/rustc" --version >/dev/null 2>&1; then
     echo "toolchain cached at $WORK — skipping extract/patchelf"
     return
   fi
   fetch "rustc-${RUST_VERSION}-${host}"
   fetch "cargo-${RUST_VERSION}-${host}"
-  fetch "rust-std-${RUST_VERSION}-${host}"
+  fetch "$std"
   tar -xf "$WORK/rustc-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
   tar -xf "$WORK/cargo-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
-  tar -xf "$WORK/rust-std-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
+  tar -xf "$WORK/$std.tar.xz" -C "$tc"
   chmod -R u+w "$SYSROOT" "$CARGO_DIR"
   local interp rpath loader
   case "$host" in
@@ -131,6 +136,11 @@ nixos_setup() { # sets SYSROOT, CARGO_DIR
     patchelf --set-interpreter "$interp" "$f" 2>/dev/null || true
     patchelf --add-rpath "$rpath" "$f" 2>/dev/null || true
   done
+  # rustc only looks for std inside its own sysroot; the rust-std component
+  # extracts as a sibling package, so copy its host rustlib in (same shape
+  # as the musl targets below) or the first crate fails with E0463.
+  cp -rL "$tc/$std/rust-std-$host/lib/rustlib/$host" "$SYSROOT/lib/rustlib/"
+  chmod -R u+w "$SYSROOT/lib/rustlib/$host"
 }
 
 nixos_build() { # target
