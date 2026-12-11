@@ -28,6 +28,15 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// canvas painter (reads the screen).
 pub type SharedPane = Arc<Mutex<Pane>>;
 
+/// Live terminal colors captured from the painter's render snapshot:
+/// `(bg, fg, cursor, ANSI 0..16)`.
+pub type TerminalColors = (
+    ghostwave::theme::Rgb,
+    ghostwave::theme::Rgb,
+    Option<ghostwave::theme::Rgb>,
+    [ghostwave::theme::Rgb; 16],
+);
+
 /// Reusable libghostty render state and iterators, kept across draws.
 pub struct RenderScratch {
     pub render_state: RenderState<'static>,
@@ -41,6 +50,8 @@ pub struct RenderScratch {
     /// Virtual (unicode-placeholder) placement geometry, see
     /// [`ghostwave::term::VirtualPlacementCache`].
     pub placements: VirtualPlacementCache,
+    /// Most recent primary-screen terminal colors read by the painter.
+    pub last_terminal_colors: Option<TerminalColors>,
     /// The search pass's own render state and row iterator: a `RenderState`
     /// consumes the terminal's dirty flags, so sharing the painter's would hide
     /// rows from it.
@@ -57,6 +68,7 @@ impl RenderScratch {
             images: ImageCache::default(),
             rows: crate::pane_canvas::RowPaintCache::default(),
             placements: VirtualPlacementCache::default(),
+            last_terminal_colors: None,
             search_state: RenderState::new()?,
             search_rows: RowIterator::new()?,
         })
@@ -472,6 +484,12 @@ impl Pane {
             .set_default_cursor_color(Some(to_rgb(theme.cursor)));
         self.term.force_repaint = true;
         self.dirty = true;
+    }
+
+    /// Returns the most recent primary-screen terminal colors captured by the
+    /// painter, without touching any `RenderState` or terminal dirty flags.
+    pub fn terminal_colors(&self) -> Option<TerminalColors> {
+        self.scratch.last_terminal_colors
     }
 
     /// Writes pty output to the pane log first, then to the VT. Answers a font

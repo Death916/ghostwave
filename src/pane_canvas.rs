@@ -4,10 +4,14 @@
 
 use ghostwave::term::{CellDims, PlacementBox, ReconnectState, pane_placement_boxes};
 use ghostwave::theme::Theme as GhostTheme;
+use iced::advanced::image::{self, Image as IcedImage};
+use iced::advanced::renderer::{Quad};
+use iced::advanced::text::{self as adv_text, Text as AdvText};
 use iced::font::{Style as FontStyle, Weight};
-use iced::widget::canvas::{Frame, Stroke, Text as CanvasText};
 use iced::widget::text;
-use iced::{Color, Font, Pixels, Point, Rectangle, Size, alignment, mouse};
+use iced::{
+    Background, Border, Color, Font, Pixels, Point, Rectangle, Shadow, Size, alignment, mouse,
+};
 
 use libghostty_vt::kitty::graphics;
 use libghostty_vt::render::{CursorViewport, CursorVisualStyle, Dirty};
@@ -186,30 +190,51 @@ impl PaneBody {
     }
 }
 
+/// Fills a solid rectangle using `Renderer::fill_quad`.
+fn fill_rect<R: iced::advanced::Renderer>(renderer: &mut R, bounds: Rectangle, color: Color) {
+    renderer.fill_quad(
+        Quad {
+            bounds,
+            border: Border::default(),
+            shadow: Shadow::default(),
+            snap: false,
+        },
+        Background::Color(color),
+    );
+}
+
 /// Paints the placements one layer at a time, clipped to the pane body.
 ///
 /// Kitty puts a placement either below the background, between background and
 /// text, or above text, and the pane has to paint the matching group before or
 /// after its cells to preserve that order.
 fn paint_placement_layer<R>(
-    frame: &mut Frame<R>,
+    renderer: &mut R,
     images: &mut crate::pane::ImageCache,
     term: &libghostty_vt::Terminal<'_, '_>,
     boxes: &[PlacementBox],
     body: PaneBody,
     layer: graphics::Layer,
 ) where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer + image::Renderer<Handle = iced::widget::image::Handle>,
 {
+    let mut layer_boxes = boxes.iter().filter(|b| b.layer == layer).peekable();
+    if layer_boxes.peek().is_none() {
+        return;
+    }
     let clip = body.clip();
     let origin = (body.bounds.x, body.bounds.y);
-    frame.with_clip(clip, |f| {
-        for b in boxes.iter().filter(|b| b.layer == layer) {
+    renderer.with_layer(clip, |r| {
+        for b in layer_boxes {
             let Some(handle) = images.handle(term, b) else {
                 continue;
             };
             let (x, y, w, h) = placement_rect(b, origin, body.padding);
-            f.draw_image(Rectangle::new(Point::new(x, y), Size::new(w, h)), &handle);
+            r.draw_image(
+                IcedImage::new(handle),
+                Rectangle::new(Point::new(x, y), Size::new(w, h)),
+                clip,
+            );
         }
     });
 }
@@ -311,22 +336,31 @@ impl RowOp {
     #[allow(clippy::too_many_arguments)]
     fn draw<R>(
         &self,
-        frame: &mut Frame<R>,
+        renderer: &mut R,
         ox: f32,
         top: f32,
         cell_h: f32,
         font_px: f32,
         ascent: f32,
+        clip_bounds: Rectangle,
         stats: &mut PaintStats,
     ) where
-        R: iced::advanced::graphics::geometry::Renderer,
+        R: iced::advanced::Renderer + adv_text::Renderer<Font = Font>,
     {
         match self {
             RowOp::Fill { x, w, color } => {
-                frame.fill_rectangle(Point::new(ox + x, top), Size::new(*w, cell_h), *color);
+                fill_rect(
+                    renderer,
+                    Rectangle::new(Point::new(ox + x, top), Size::new(*w, cell_h)),
+                    *color,
+                );
             }
             RowOp::Rule { x, y, w, h, color } => {
-                frame.fill_rectangle(Point::new(ox + x, top + y), Size::new(*w, *h), *color);
+                fill_rect(
+                    renderer,
+                    Rectangle::new(Point::new(ox + x, top + y), Size::new(*w, *h)),
+                    *color,
+                );
             }
             RowOp::Text {
                 content,
@@ -336,7 +370,7 @@ impl RowOp {
                 font,
                 shaping,
             } => emit_text(
-                frame,
+                renderer,
                 content.clone(),
                 ox + x,
                 top + baseline,
@@ -345,6 +379,7 @@ impl RowOp {
                 ascent,
                 *font,
                 *shaping,
+                clip_bounds,
                 stats,
             ),
         }
@@ -485,14 +520,14 @@ fn palette_fingerprint(palette: &[RgbColor; 256]) -> u64 {
     hasher.finish()
 }
 
-/// Paints one pane's terminal content into `rect`, in frame-local coordinates.
+/// Paints one pane's terminal content into `rect`, in window coordinates.
 ///
-/// `scale` is the canvas's device ratio; it decides which cells may join a text
+/// `scale` is the device ratio; it decides which cells may join a text
 /// run (see [`near_subpixel_edge`]). `focused` decides whether the cursor is a
 /// solid block with inverted text or a hollow outline.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_pane<R>(
-    frame: &mut Frame<R>,
+    renderer: &mut R,
     pane: &mut Pane,
     rect: Rectangle,
     cell: CellDims,
@@ -504,10 +539,12 @@ pub(crate) fn paint_pane<R>(
     focused: bool,
 ) -> PaintStats
 where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer
+        + adv_text::Renderer<Font = Font>
+        + image::Renderer<Handle = iced::widget::image::Handle>,
 {
     paint_pane_in(
-        frame, pane, rect, cell, padding, scale, font_px, font, theme, focused, true, true,
+        renderer, pane, rect, cell, padding, scale, font_px, font, theme, focused, true, true,
     )
 }
 
@@ -516,7 +553,7 @@ where
 /// test to diff the arms pixel for pixel. Production passes both `true`.
 #[allow(clippy::too_many_arguments)]
 fn paint_pane_in<R>(
-    frame: &mut Frame<R>,
+    renderer: &mut R,
     pane: &mut Pane,
     rect: Rectangle,
     cell: CellDims,
@@ -530,7 +567,9 @@ fn paint_pane_in<R>(
     reuse: bool,
 ) -> PaintStats
 where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer
+        + adv_text::Renderer<Font = Font>
+        + image::Renderer<Handle = iced::widget::image::Handle>,
 {
     let mut stats = PaintStats::default();
     let pane_id = pane.id;
@@ -546,6 +585,7 @@ where
         images,
         rows: row_cache,
         placements,
+        last_terminal_colors,
         ..
     } = scratch;
 
@@ -563,9 +603,25 @@ where
         Ok(c) => c,
         Err(_) => return stats,
     };
+    if term.on_primary_screen() {
+        let to_rgb = |c: RgbColor| ghostwave::theme::Rgb(c.r, c.g, c.b);
+        let mut pal = [ghostwave::theme::Rgb(0, 0, 0); 16];
+        for (slot, c) in pal.iter_mut().zip(colors.palette.iter()) {
+            *slot = to_rgb(*c);
+        }
+        *last_terminal_colors = Some((
+            to_rgb(colors.background),
+            to_rgb(colors.foreground),
+            colors.cursor.map(to_rgb),
+            pal,
+        ));
+    }
 
-    let default_bg = to_color(colors.background);
-    let default_fg = to_color(colors.foreground);
+    let (default_bg, default_fg) = if ghostwave::theme::is_auto(theme.name) {
+        (to_color(colors.background), to_color(colors.foreground))
+    } else {
+        (rgb(theme.bg), rgb(theme.fg))
+    };
     let cursor_color = colors
         .cursor
         .map(to_color)
@@ -587,14 +643,10 @@ where
         .flatten();
     let mut cursor_wide = false;
     let mut cursor_cell_fill: Option<Color> = None;
-    frame.fill_rectangle(
-        Point::new(rect.x, rect.y),
-        Size::new(rect.width, rect.height),
-        default_bg,
-    );
-
-    // Kitty images: the two lower layers go under the cells, AboveText goes over
-    // them. Everything is clipped to the pane body, so a placement can never
+    // Kitty images: BelowBg goes before the pane background quad, BelowText goes
+    // after the pane background quad and before cell fills/text, and AboveText
+    // goes in its own layer after all rows and cursor so it composites above
+    // text. Everything is clipped to the pane body, so a placement can never
     // paint on the pane's frame stroke. Virtual (unicode-placeholder) placements
     // are not in the explicit list — their position lives in the placeholder
     // cells, so they are reconstructed from this frame's snapshot.
@@ -610,9 +662,23 @@ where
         bounds: rect,
         padding,
     };
-    for layer in [graphics::Layer::BelowBg, graphics::Layer::BelowText] {
-        paint_placement_layer(frame, images, &term.term, &boxes, body, layer);
-    }
+    paint_placement_layer(
+        renderer,
+        images,
+        &term.term,
+        &boxes,
+        body,
+        graphics::Layer::BelowBg,
+    );
+    fill_rect(renderer, rect, default_bg);
+    paint_placement_layer(
+        renderer,
+        images,
+        &term.term,
+        &boxes,
+        body,
+        graphics::Layer::BelowText,
+    );
 
     // A full repaint means the terminal's own row flags are no longer a
     // trustworthy account of what changed, so nothing may be replayed.
@@ -672,7 +738,7 @@ where
             && let Some(cached) = row_cache.get(row_idx as usize, key, sel_range, cursor_here)
         {
             for op in &cached.ops {
-                op.draw(frame, ox, y, ch, font_px, ascent, &mut stats);
+                op.draw(renderer, ox, y, ch, font_px, ascent, rect, &mut stats);
             }
             stats.glyph_cells += cached.glyph_cells;
             stats.rows_reused += 1;
@@ -921,7 +987,7 @@ where
             op.shift(-ox, -y);
         }
         for op in &ops {
-            op.draw(frame, ox, y, ch, font_px, ascent, &mut stats);
+            op.draw(renderer, ox, y, ch, font_px, ascent, rect, &mut stats);
         }
         stats.glyph_cells += row_glyphs;
         stats.rows_decoded += 1;
@@ -952,20 +1018,21 @@ where
         };
         let (at, extent) = cursor_geometry(cell_origin, Size::new(span, ch), cursor_style);
         if cursor_is_hollow(cursor_style, focused) {
-            let outline = Rectangle::new(
-                Point::new(at.x + 0.5, at.y + 0.5),
-                Size::new(
-                    (extent.width - 1.0).max(1.0),
-                    (extent.height - 1.0).max(1.0),
-                ),
-            );
-            frame.stroke_rectangle(
-                outline.position(),
-                outline.size(),
-                Stroke::default().with_color(cursor_color).with_width(1.0),
+            renderer.fill_quad(
+                Quad {
+                    bounds: Rectangle::new(at, extent),
+                    border: Border {
+                        color: cursor_color,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    shadow: Shadow::default(),
+                    snap: false,
+                },
+                Background::Color(Color::TRANSPARENT),
             );
         } else {
-            frame.fill_rectangle(at, extent, cursor_color);
+            fill_rect(renderer, Rectangle::new(at, extent), cursor_color);
         }
 
         if debug_cursor {
@@ -992,7 +1059,7 @@ where
     // Placements in the top layer belong over the cells; see the note on the
     // lower layers above.
     paint_placement_layer(
-        frame,
+        renderer,
         images,
         &term.term,
         &boxes,
@@ -1049,31 +1116,35 @@ fn fill_rects(fills: &[Option<Color>], x0: f32, cell_w: f32, out: &mut Vec<(f32,
 /// line of text.
 #[cfg(test)]
 pub(crate) fn fill_row_runs<R>(
-    frame: &mut Frame<R>,
+    renderer: &mut R,
     y: f32,
     cell_h: f32,
     x0: f32,
     cell_w: f32,
     fills: &[Option<Color>],
 ) where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer,
 {
     let mut rects = Vec::new();
     fill_rects(fills, x0, cell_w, &mut rects);
     for (x, w, color) in rects {
-        frame.fill_rectangle(Point::new(x0 + x, y), Size::new(w, cell_h), color);
+        fill_rect(
+            renderer,
+            Rectangle::new(Point::new(x0 + x, y), Size::new(w, cell_h)),
+            color,
+        );
     }
 }
 
 /// Paints a row's underline/strikethrough rects. Must run after
 /// [`fill_row_runs`]: a rect painted first is covered by the cell fills.
 #[cfg(test)]
-fn paint_rules<R>(frame: &mut Frame<R>, rules: &[(Rectangle, Color)])
+fn paint_rules<R>(renderer: &mut R, rules: &[(Rectangle, Color)])
 where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer,
 {
     for (rect, color) in rules {
-        frame.fill_rectangle(rect.position(), rect.size(), *color);
+        fill_rect(renderer, *rect, *color);
     }
 }
 
@@ -1213,7 +1284,7 @@ fn near_subpixel_edge(device_x: f32) -> bool {
 /// caller so a run does not take the metric cache's lock.
 #[allow(clippy::too_many_arguments)]
 fn emit_text<R>(
-    frame: &mut Frame<R>,
+    renderer: &mut R,
     content: String,
     x: f32,
     baseline_y: f32,
@@ -1222,24 +1293,30 @@ fn emit_text<R>(
     ascent: f32,
     font: Font,
     shaping: text::Shaping,
+    clip_bounds: Rectangle,
     stats: &mut PaintStats,
 ) where
-    R: iced::advanced::graphics::geometry::Renderer,
+    R: iced::advanced::Renderer + adv_text::Renderer<Font = Font>,
 {
     if content.is_empty() {
         return;
     }
-    frame.fill_text(CanvasText {
-        content,
-        position: Point::new(x, baseline_y - ascent),
+    renderer.fill_text(
+        AdvText {
+            content,
+            bounds: Size::new(1_000_000.0, 1_000_000.0),
+            size: Pixels(font_px),
+            line_height: adv_text::LineHeight::Relative(1.2),
+            font,
+            align_x: alignment::Horizontal::Left.into(),
+            align_y: alignment::Vertical::Top,
+            shaping,
+            wrapping: adv_text::Wrapping::default(),
+        },
+        Point::new(x, baseline_y - ascent),
         color,
-        size: Pixels(font_px),
-        font,
-        align_x: alignment::Horizontal::Left.into(),
-        align_y: alignment::Vertical::Top,
-        shaping,
-        ..CanvasText::default()
-    });
+        clip_bounds,
+    );
     stats.fill_text += 1;
 }
 
@@ -1382,8 +1459,6 @@ mod tests {
     /// bottom at 1.25x: the row pitch including `row_gap` is fully covered.
     #[test]
     fn filled_rows_leave_no_pane_background_between_them() {
-        use iced::advanced::graphics::geometry::Renderer as _;
-
         let theme = ghostwave::theme::by_name("tokyonight");
         let pane_bg = rgb(theme.bg);
         let (pw, ph) = (160u32, 100u32);
@@ -1391,14 +1466,15 @@ mod tests {
         let ink = Color::from_rgb(0.2, 0.6, 0.9);
 
         let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
-        let mut frame =
-            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
-        frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
+        fill_rect(
+            &mut renderer,
+            Rectangle::with_size(Size::new(pw as f32, ph as f32)),
+            pane_bg,
+        );
         let fills: Vec<Option<Color>> = vec![Some(ink); cols];
         for row in 0..rows {
-            fill_row_runs(&mut frame, row as f32 * cell_h, cell_h, 0.0, cell_w, &fills);
+            fill_row_runs(&mut renderer, row as f32 * cell_h, cell_h, 0.0, cell_w, &fills);
         }
-        renderer.draw_geometry(frame.into_geometry());
 
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
@@ -1542,14 +1618,11 @@ mod tests {
         reuse: bool,
         focused: bool,
     ) -> (Raster, PaintStats) {
-        use iced::advanced::graphics::geometry::Renderer as _;
-
         let theme = ghostwave::theme::by_name("tokyonight");
         let font = crate::ui_fonts::primary();
         let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
-        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
         let stats = paint_pane_in(
-            &mut frame,
+            &mut renderer,
             pane,
             Rectangle::with_size(size),
             cell,
@@ -1562,7 +1635,6 @@ mod tests {
             batch,
             reuse,
         );
-        renderer.draw_geometry(frame.into_geometry());
 
         let w = (size.width * scale).round() as u32;
         let h = (size.height * scale).round() as u32;
@@ -1587,8 +1659,8 @@ mod tests {
         (raster, stats)
     }
 
-    /// An OSC 11 background override is the pane's background: the body is
-    /// painted with the terminal's own colour, not the theme's.
+    /// Under `theme = "auto"`, an OSC 11 background override paints the pane body
+    /// with the terminal's own colour (e.g. Stylix).
     #[test]
     fn an_osc11_background_paints_the_pane_body() {
         let cell = CellDims {
@@ -1597,15 +1669,74 @@ mod tests {
             baseline: 15.0,
         };
         let want = (0x12u8, 0x34, 0x56);
+        let size = Size::new(200.0, 80.0);
         let mut pane = headless_pane(20, 4, cell);
         pane.ingest(b"\x1b]11;rgb:12/34/56\x07");
-        let raster = rasterise(&mut pane, Size::new(200.0, 80.0), cell, 1.0);
+
+        let auto_theme = ghostwave::theme::by_name("auto");
+        let font = crate::ui_fonts::primary();
+        let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
+        let _ = paint_pane_in(
+            &mut renderer,
+            &mut pane,
+            Rectangle::with_size(size),
+            cell,
+            PADDING,
+            1.0,
+            FONT_PX,
+            font,
+            &auto_theme,
+            true,
+            true,
+            true,
+        );
+        let (w, h) = (size.width as u32, size.height as u32);
+        let mut pixmap = tiny_skia::Pixmap::new(w, h).expect("pixmap");
+        let mut mask = tiny_skia::Mask::new(w, h).expect("mask");
+        let viewport =
+            iced_tiny_skia::graphics::Viewport::with_physical_size(Size::new(w, h), 1.0);
+        renderer.draw(
+            &mut pixmap.as_mut(),
+            &mut mask,
+            &viewport,
+            &[Rectangle::with_size(size)],
+            rgb(auto_theme.bg),
+        );
+        let raster = Raster {
+            data: pixmap.data().to_vec(),
+            w,
+            h,
+        };
 
         let (x, y) = (190, 70);
         assert_eq!(
             raster.at(x, y),
             want,
             "the pane body at ({x}, {y}) is {:?}, not the OSC 11 background {want:?}",
+            raster.at(x, y),
+        );
+    }
+
+    /// When a built-in theme is explicitly chosen, its background stays active
+    /// even if the shell emits an OSC 11 override (e.g. Stylix).
+    #[test]
+    fn a_builtin_theme_keeps_its_background_over_osc11() {
+        let cell = CellDims {
+            w: 10.0,
+            h: 20.0,
+            baseline: 15.0,
+        };
+        let theme = ghostwave::theme::by_name("tokyonight");
+        let want = (theme.bg.0, theme.bg.1, theme.bg.2);
+        let mut pane = headless_pane(20, 4, cell);
+        pane.ingest(b"\x1b]11;rgb:0f/0f/0f\x07");
+        let raster = rasterise(&mut pane, Size::new(200.0, 80.0), cell, 1.0);
+
+        let (x, y) = (190, 70);
+        assert_eq!(
+            raster.at(x, y),
+            want,
+            "the built-in theme background at ({x}, {y}) was overwritten by OSC 11: {:?}",
             raster.at(x, y),
         );
     }
@@ -1780,9 +1911,6 @@ mod tests {
     /// failure this app has hit before with canvas rectangles.
     #[test]
     fn the_cursor_reaches_the_window_at_the_panes_own_offset() {
-        use iced::advanced::Renderer as _;
-        use iced::advanced::graphics::geometry::Renderer as _;
-
         let cell = CellDims {
             w: 9.0,
             h: 18.0,
@@ -1809,26 +1937,23 @@ mod tests {
             let font = crate::ui_fonts::primary();
             let mut renderer = iced_tiny_skia::Renderer::new(font, Pixels(12.0));
             {
-                use iced::advanced::graphics::geometry::Renderer as _;
+                use iced::advanced::Renderer as _;
                 renderer.reset(Rectangle::with_size(window));
+                renderer.with_translation(iced::Vector::new(origin.x, origin.y), |r| {
+                    paint_pane(
+                        r,
+                        &mut pane,
+                        Rectangle::with_size(pane_size),
+                        cell,
+                        PADDING,
+                        scale,
+                        FONT_PX,
+                        font,
+                        &theme,
+                        true,
+                    );
+                });
             }
-
-            let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, pane_size);
-            paint_pane(
-                &mut frame,
-                &mut pane,
-                Rectangle::with_size(pane_size),
-                cell,
-                PADDING,
-                scale,
-                FONT_PX,
-                font,
-                &theme,
-                true,
-            );
-            renderer.start_transformation(iced::Transformation::translate(origin.x, origin.y));
-            renderer.draw_geometry(frame.into_geometry());
-            renderer.end_transformation();
 
             let (col, row) = reported_cursor(&mut pane)
                 .unwrap_or_else(|| panic!("at {scale}x the pane reports no cursor"));
@@ -1920,8 +2045,6 @@ mod tests {
     /// reads both pixels: the rule on the last row, the cell fill above it.
     #[test]
     fn underline_is_painted_above_the_cell_background() {
-        use iced::advanced::graphics::geometry::Renderer as _;
-
         let theme = ghostwave::theme::by_name("tokyonight");
         let pane_bg = rgb(theme.bg);
         let (pw, ph) = (40u32, 20u32);
@@ -1930,18 +2053,19 @@ mod tests {
         let rule = Color::from_rgb(1.0, 1.0, 1.0);
 
         let mut renderer = iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(12.0));
-        let mut frame =
-            Frame::<iced_tiny_skia::Renderer>::new(&renderer, Size::new(pw as f32, ph as f32));
-        frame.fill_rectangle(Point::ORIGIN, Size::new(pw as f32, ph as f32), pane_bg);
-        fill_row_runs(&mut frame, 0.0, cell_h, 0.0, cell_w, &[Some(cell_bg); 2]);
+        fill_rect(
+            &mut renderer,
+            Rectangle::with_size(Size::new(pw as f32, ph as f32)),
+            pane_bg,
+        );
+        fill_row_runs(&mut renderer, 0.0, cell_h, 0.0, cell_w, &[Some(cell_bg); 2]);
         paint_rules(
-            &mut frame,
+            &mut renderer,
             &[(
                 Rectangle::new(Point::new(0.0, cell_h - 1.0), Size::new(cell_w * 2.0, 1.0)),
                 rule,
             )],
         );
-        renderer.draw_geometry(frame.into_geometry());
 
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
@@ -2050,8 +2174,6 @@ mod tests {
         scale: f32,
         batch: bool,
     ) -> (Vec<u8>, u32, PaintStats) {
-        use iced::advanced::graphics::geometry::Renderer as _;
-
         let theme = ghostwave::theme::by_name("tokyonight");
         let size = Size::new(rect.x + rect.width, rect.y + rect.height);
         let (pw, ph) = (
@@ -2061,9 +2183,8 @@ mod tests {
 
         let mut renderer =
             iced_tiny_skia::Renderer::new(crate::ui_fonts::primary(), Pixels(FONT_PX));
-        let mut frame = Frame::<iced_tiny_skia::Renderer>::new(&renderer, size);
         let stats = paint_pane_in(
-            &mut frame,
+            &mut renderer,
             pane,
             rect,
             cell,
@@ -2076,7 +2197,6 @@ mod tests {
             batch,
             true,
         );
-        renderer.draw_geometry(frame.into_geometry());
 
         let mut pixmap = tiny_skia::Pixmap::new(pw, ph).expect("pixmap");
         {
@@ -2684,6 +2804,7 @@ mod tests {
     /// glyph over it in the pane background, which is what makes it readable.
     #[test]
     fn solid_block_cursor_inverts_the_glyph() {
+        load_primary_face();
         let cell = CellDims {
             w: 9.0,
             h: 18.0,

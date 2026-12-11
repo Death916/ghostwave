@@ -186,6 +186,7 @@ impl App {
         let cell = pane::cell_dims(ui_fonts::primary_bytes(), config.font_size, config.row_gap);
         let mut state = AppState::new(config, cell, START_WINDOW).expect("spawn the first pane");
         ui_session::restore_last(&mut state);
+        state.sync_auto_theme();
         eprintln!(
             "[ghostwave] cell {:.2}x{:.1} px, baseline {:.1}, theme {}, frames {}, session '{}', tab '{}' with {} pane(s)",
             cell.w,
@@ -328,6 +329,7 @@ impl App {
                         (guard.term.search.matches.len(), guard.term.search.current)
                     };
                     self.state.pty_activity = true;
+                    self.state.sync_auto_theme();
                     if let Some(search) = self.state.search.as_mut() {
                         search.set_total_matches(total);
                         search.set_match_index(current);
@@ -717,7 +719,7 @@ impl App {
         size: Size,
         on_press: Message,
     ) -> Element<'_, Message> {
-        use iced::widget::{Canvas, Column, container, mouse_area, text};
+        use iced::widget::{Column, container, mouse_area, text};
 
         let theme = self.state.theme;
         let tracking = handle.lock().unwrap().mouse_tracking();
@@ -730,7 +732,7 @@ impl App {
                 cached.to_string()
             }
         };
-        let canvas = Canvas::new(panes_grid::PaneCanvas {
+        let canvas = Element::new(panes_grid::PaneCanvas {
             tab: tab_index,
             pane: index,
             pane_id,
@@ -742,9 +744,7 @@ impl App {
             tracking,
             focused: true,
             theme,
-        })
-        .width(Fill)
-        .height(Fill);
+        });
         let window = Column::with_children(vec![
             container(text(title).size(12.0).font(ui_fonts::primary()))
                 .width(Fill)

@@ -533,6 +533,7 @@ impl AppState {
         }
 
         state.refresh_titles();
+        state.sync_auto_theme();
         Ok(state)
     }
 
@@ -696,6 +697,7 @@ impl AppState {
         );
         self.tick_content(dt);
         self.refresh_titles();
+        self.sync_auto_theme();
     }
 
     /// `Fast` while an energized wave or a live visualizer is on screen, `Slow` for
@@ -1246,6 +1248,13 @@ impl AppState {
     /// Switches the theme by name, re-pointing every live pane's terminal at the new
     /// palette and storing the choice in the config.
     pub fn apply_theme(&mut self, name: &str) {
+        if theme::is_auto(name) {
+            self.config.theme = theme::AUTO_THEME_NAME.to_string();
+            self.theme = theme::by_name(theme::AUTO_THEME_NAME);
+            self.sync_auto_theme();
+            self.toast("theme: auto (terminal)");
+            return;
+        }
         let theme = theme::by_name(name);
         for tab in self.tabs.iter_mut() {
             for handle in tab.term_handles() {
@@ -1258,6 +1267,29 @@ impl AppState {
         self.theme = theme;
         self.config.theme = name.to_string();
         self.toast(format!("theme: {name}"));
+    }
+
+    /// Updates `self.theme` from the active primary-screen terminal's OSC 10/11/12/4
+    /// colors when `config.theme == "auto"` (e.g. Stylix / pywal / wallust).
+    pub fn sync_auto_theme(&mut self) {
+        if !theme::is_auto(&self.config.theme) {
+            return;
+        }
+        let handle = self
+            .active_pane()
+            .or_else(|| self.current().term_handles().into_iter().next());
+        let Some(handle) = handle else {
+            return;
+        };
+        let Ok(guard) = handle.try_lock() else {
+            return;
+        };
+        if !guard.term.on_primary_screen() {
+            return;
+        }
+        if let Some((bg, fg, cursor, palette)) = guard.terminal_colors() {
+            self.theme = Theme::from_terminal_colors(bg, fg, cursor, &palette);
+        }
     }
 
     /// Re-applies the current theme colors across all live terminals, and the
