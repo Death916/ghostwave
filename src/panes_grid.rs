@@ -923,7 +923,7 @@ fn debug_mouse(
     bounds: Rectangle,
     point: Option<Point>,
 ) {
-    if std::env::var_os("GHOST_ICED_DEBUG").is_none() {
+    if !crate::debug_trace() {
         return;
     }
     eprintln!(

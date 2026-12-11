@@ -391,8 +391,12 @@ fn parse_face(bytes: &[u8]) -> Option<fontdue::Font> {
 }
 
 /// The font a cell's base codepoint must be drawn with: the primary when it
-/// has the codepoint, else the first registered fallback that does.
+/// has the codepoint, else the first registered fallback that does. Printable
+/// ASCII always takes the primary, without a cmap lookup.
 pub fn face_for(ch: char) -> iced::Font {
+    if matches!(ch, '\u{20}'..='\u{7e}') {
+        return primary();
+    }
     let (Some(faces), Some(primary_face)) = (FALLBACK_FACES.get(), primary_face()) else {
         return primary();
     };

@@ -408,7 +408,7 @@ impl VisualizerPane {
 
         for col_idx in 0..num_cols {
             let speed = 0.6 + ((col_idx as f32 * 5.13).fract()) * 0.8;
-            let head = (self.time * speed * self.speed_mult * 0.25 + (col_idx as f32 * 17.37).fract()) % 1.0;
+            let head = (self.time * speed * 0.25 + (col_idx as f32 * 17.37).fract()) % 1.0;
             let mut col_items: Vec<Element<'a, Message>> = Vec::with_capacity(num_rows);
             for row_idx in 0..num_rows {
                 let r_norm = row_idx as f32 / num_rows as f32;
@@ -469,7 +469,7 @@ impl VisualizerPane {
 
         // Lower Region: 3D Rolling Perspective Synthwave Grid (FillPortion 5)
         let num_bands = 7;
-        let scroll_phase = grid_scroll_phase(self.time, self.speed_mult);
+        let scroll_phase = grid_scroll_phase(self.time);
         let mut grid_bands: Vec<Element<'a, Message>> = Vec::with_capacity(num_bands);
 
         for b in 0..num_bands {
@@ -551,10 +551,11 @@ pub fn horizon_y(height: f32) -> f32 {
     height * HORIZON_RATIO
 }
 
-/// Computes the grid scrolling phase in `[0.0, 1.0)`.
+/// Computes the grid scrolling phase in `[0.0, 1.0)` from the visualizer clock,
+/// which [`VisualizerPane::tick`] has already scaled by the speed multiplier.
 #[inline]
-pub fn grid_scroll_phase(time: f32, speed_mult: f32) -> f32 {
-    let p = (time * 0.6 * speed_mult).fract();
+pub fn grid_scroll_phase(time: f32) -> f32 {
+    let p = (time * 0.6).fract();
     if p < 0.0 { p + 1.0 } else { p }
 }
 
@@ -596,15 +597,12 @@ pub fn mountain_height(prog: f32, time: f32) -> f32 {
 pub struct VisualizerState {
     /// Color mode override set via interactive canvas events.
     pub mode: Option<ColorMode>,
-    /// Speed multiplier override set via interactive canvas events.
-    pub speed_mult: Option<f32>,
 }
 
 impl VisualizerState {
     /// Clears any interactive overrides.
     pub fn reset(&mut self) {
         self.mode = None;
-        self.speed_mult = None;
     }
 }
 
@@ -627,16 +625,6 @@ impl<Message> canvas::Program<Message> for VisualizerPane {
                     state.mode = Some(current.next());
                     Some(Action::capture())
                 }
-                Key::Character(c) if c.as_ref() == "+" || c.as_ref() == "=" => {
-                    let current = state.speed_mult.unwrap_or(self.speed_mult);
-                    state.speed_mult = Some((current + SPEED_STEP).min(MAX_SPEED));
-                    Some(Action::capture())
-                }
-                Key::Character(c) if c.as_ref() == "-" || c.as_ref() == "_" => {
-                    let current = state.speed_mult.unwrap_or(self.speed_mult);
-                    state.speed_mult = Some((current - SPEED_STEP).max(MIN_SPEED));
-                    Some(Action::capture())
-                }
                 _ => None,
             },
             _ => None,
@@ -654,7 +642,7 @@ impl<Message> canvas::Program<Message> for VisualizerPane {
         let mut frame = Frame::new(renderer, bounds.size());
         let w = bounds.width;
         let h = bounds.height;
-        if std::env::var_os("GHOST_ICED_DEBUG").is_some() {
+        if crate::debug_trace() {
             eprintln!(
                 "[ghostwave] visualizer draw: bounds {}x{} at ({:.1},{:.1})",
                 w, h, bounds.x, bounds.y
@@ -665,7 +653,6 @@ impl<Message> canvas::Program<Message> for VisualizerPane {
         }
 
         let mode = state.mode.unwrap_or(self.mode);
-        let speed_mult = state.speed_mult.unwrap_or(self.speed_mult);
         let (c_prim, c_sec, c_glow, c_part) = mode.colors();
         let horizon = horizon_y(h);
 
@@ -774,7 +761,7 @@ impl<Message> canvas::Program<Message> for VisualizerPane {
 
         // 4. 3D Perspective Rolling Synthwave Grid (Bottom Half)
         let grid_h = h - horizon;
-        let speed = grid_scroll_phase(self.time, speed_mult);
+        let speed = grid_scroll_phase(self.time);
 
         // Transverse horizontal crossbars scrolling forward
         for i in 0..NUM_Z_LINES {
@@ -952,8 +939,8 @@ mod tests {
         let horiz = horizon_y(h);
         assert_eq!(horiz, 800.0 * 0.48);
 
-        assert_eq!(grid_scroll_phase(0.0, 1.0), 0.0);
-        let phase = grid_scroll_phase(1.5, 1.0);
+        assert_eq!(grid_scroll_phase(0.0), 0.0);
+        let phase = grid_scroll_phase(1.5);
         assert!(phase >= 0.0 && phase < 1.0);
 
         assert_eq!(project_z(0.0), 0.0);

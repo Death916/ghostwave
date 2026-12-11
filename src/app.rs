@@ -411,12 +411,19 @@ pub struct AppState {
     /// The ssh seam: `ssh` in a real run, a recorder in tests.
     pub ssh: std::sync::Arc<dyn crate::remote::SshRunner>,
     last_tick: std::time::Instant,
+    /// When the pane titles were last polled; `None` until the first pass, and
+    /// [`TITLE_REFRESH_PERIOD`] apart after that.
+    last_title_refresh: Option<std::time::Instant>,
     window: Size,
     /// The window's device-pixel ratio (1.25 on a fractionally scaled display);
     /// starts at 1.0 and is replaced once the front-end learns the real factor.
     /// Painters work in logical pixels and snap device-pixel strokes with this.
     pub scale: f32,
 }
+
+/// How often the pane titles are polled: a `/proc` walk per pane is far cheaper
+/// than it is useful, and a title that lags half a second reads as live.
+pub const TITLE_REFRESH_PERIOD: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How often the front-end needs to be ticked: iced redraws on state change, so a
 /// tick is only needed while something is animating.
@@ -501,6 +508,7 @@ impl AppState {
             uploads_pending: Default::default(),
             ssh: std::sync::Arc::new(crate::remote::SystemSsh),
             last_tick: std::time::Instant::now(),
+            last_title_refresh: None,
             window,
             scale: 1.0,
         };
@@ -531,16 +539,25 @@ impl AppState {
     /// Refreshes dynamic process and directory titles across all panes in all tabs.
     ///
     /// Terminals only: a content pane has no process and no working directory.
+    /// Polling a pane's process costs a `/proc` walk per pane, so the pass runs
+    /// at most once per [`TITLE_REFRESH_PERIOD`], whatever the tick rate.
     pub fn refresh_titles(&mut self) {
-        if self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off {
-            for tab in &self.tabs {
-                for entry in tab.panes.iter().flatten() {
-                    if let Some(pane) = entry.term() {
-                        pane.lock().unwrap().update_title(
-                            self.config.dynamic_title,
-                            self.config.pane_title_format,
-                        );
-                    }
+        if self.config.dynamic_title == crate::ui_config::DynamicTitleMode::Off {
+            return;
+        }
+        let due = self
+            .last_title_refresh
+            .is_none_or(|at| at.elapsed() >= TITLE_REFRESH_PERIOD);
+        if !due {
+            return;
+        }
+        self.last_title_refresh = Some(std::time::Instant::now());
+        for tab in &self.tabs {
+            for entry in tab.panes.iter().flatten() {
+                if let Some(pane) = entry.term() {
+                    pane.lock()
+                        .unwrap()
+                        .update_title(self.config.dynamic_title, self.config.pane_title_format);
                 }
             }
         }
@@ -564,15 +581,34 @@ impl AppState {
     /// starting in the focused pane's directory.
     pub(crate) fn spawn_pane(&self) -> Result<(PaneId, SharedPane)> {
         let cwd = self.spawn_cwd();
-        let mut pane = Pane::spawn(
-            SPAWN_COLS,
-            SPAWN_ROWS,
-            self.cell,
-            self.config.scrollback,
-            self.config.max_log_mb * 1024 * 1024,
-            cwd.as_deref(),
-        )?;
+        let log_cap = self.config.max_log_mb * 1024 * 1024;
+        let mut pane = match self.config.shell.as_deref() {
+            Some(shell) => Pane::spawn_program(
+                SPAWN_COLS,
+                SPAWN_ROWS,
+                self.cell,
+                self.config.scrollback,
+                log_cap,
+                Some(shell),
+                &[],
+                cwd.as_deref(),
+                None,
+            )?,
+            None => Pane::spawn(
+                SPAWN_COLS,
+                SPAWN_ROWS,
+                self.cell,
+                self.config.scrollback,
+                log_cap,
+                cwd.as_deref(),
+            )?,
+        };
         pane.apply_theme(&self.theme);
+        pane.term.cursor_style = self
+            .config
+            .cursor_style
+            .as_deref()
+            .and_then(ghostwave::term::TermPane::parse_cursor_style);
         let id = pane.id;
         Ok((id, Arc::new(Mutex::new(pane))))
     }
@@ -662,17 +698,15 @@ impl AppState {
         self.refresh_titles();
     }
 
-    /// `Fast` while a toast, an energized wave or a live visualizer is on
-    /// screen, `Slow` for an idle wave, dynamic title polling, an AI reply in
-    /// flight or a remote pane with something to do, otherwise `Off`.
+    /// `Fast` while an energized wave or a live visualizer is on screen, `Slow` for
+    /// an idle wave, a toast, dynamic title polling, an AI reply in flight or a
+    /// remote pane with work, otherwise `Off`; a lone toast only needs `Slow`.
     pub fn tick_rate(&self) -> TickRate {
-        if self.toast.is_some() || (self.config.visual_wave && self.wave_energy > 0.15) {
+        if (self.config.visual_wave && self.wave_energy > 0.15) || self.has_visualizer() {
             TickRate::Fast
-        } else if self.has_visualizer() {
-            TickRate::Fast
-        } else if self.config.visual_wave {
-            TickRate::Slow
-        } else if self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off
+        } else if self.config.visual_wave
+            || self.toast.is_some()
+            || self.config.dynamic_title != crate::ui_config::DynamicTitleMode::Off
             || self.ai_pending()
             || self.remote_activity()
         {
@@ -1226,15 +1260,25 @@ impl AppState {
         self.toast(format!("theme: {name}"));
     }
 
-    /// Re-applies the current theme colors across all live terminals.
+    /// Re-applies the current theme colors across all live terminals, and the
+    /// configured cursor style when `cursor_style` names one this build knows.
     pub fn apply_terminal_colors(&self) {
+        let cursor_style = self
+            .config
+            .cursor_style
+            .as_deref()
+            .and_then(ghostwave::term::TermPane::parse_cursor_style);
         for tab in &self.tabs {
             for handle in tab.term_handles() {
-                handle.lock().unwrap().apply_theme(&self.theme);
+                let mut guard = handle.lock().unwrap();
+                guard.apply_theme(&self.theme);
+                guard.term.cursor_style = cursor_style;
             }
         }
         if let Some(handle) = self.scratchpad.pane_handle() {
-            handle.lock().unwrap().apply_theme(&self.theme);
+            let mut guard = handle.lock().unwrap();
+            guard.apply_theme(&self.theme);
+            guard.term.cursor_style = cursor_style;
         }
     }
 

@@ -323,6 +323,8 @@ impl<Message> canvas::Program<Message> for WaveProgram {
         let x_at = |progress: f32| progress * wave_w;
 
         let h1_alpha0 = 0.20 + 0.50 * (self.params.energy / 2.0).min(1.0);
+        let mut h1_bands: [Vec<(Point, Point)>; WAVE_ALPHA_BANDS] =
+            std::array::from_fn(|_| Vec::with_capacity(num_points / WAVE_ALPHA_BANDS + 2));
         let mut prev = {
             let x = x_at(0.0);
             let y_off = ((x * 0.035 + self.params.phase).sin() * 0.7
@@ -344,21 +346,15 @@ impl<Message> canvas::Program<Message> for WaveProgram {
                 * envelope(next_progress);
             let next = Point::new(x, center_y + y_off);
             let alpha = h1_alpha0 * envelope(progress);
-            stroke_segment(
-                &mut frame,
-                prev,
-                next,
-                1.5,
-                Color {
-                    a: alpha,
-                    ..rgb(self.theme.frame_active)
-                },
-            );
+            h1_bands[alpha_band(alpha)].push((prev, next));
             prev = next;
         }
+        stroke_bands(&mut frame, &h1_bands, 1.5, rgb(self.theme.frame_active));
 
         let h2_alpha0 = 0.12 + 0.30 * (self.params.energy / 2.0).min(1.0);
         let amp_h2 = max_amp * 0.65;
+        let mut h2_bands: [Vec<(Point, Point)>; WAVE_ALPHA_BANDS] =
+            std::array::from_fn(|_| Vec::with_capacity(num_points / WAVE_ALPHA_BANDS + 2));
         let mut prev = {
             let x = x_at(0.0);
             let y_off = ((x * 0.022 * 1.3 - self.params.phase * 0.8).sin() * 0.8
@@ -380,30 +376,45 @@ impl<Message> canvas::Program<Message> for WaveProgram {
                 * envelope(next_progress);
             let next = Point::new(x, center_y + y_off);
             let alpha = h2_alpha0 * envelope(progress);
-            stroke_segment(
-                &mut frame,
-                prev,
-                next,
-                1.0,
-                Color {
-                    a: alpha,
-                    ..rgb(self.theme.palette_sel)
-                },
-            );
+            h2_bands[alpha_band(alpha)].push((prev, next));
             prev = next;
         }
+        stroke_bands(&mut frame, &h2_bands, 1.0, rgb(self.theme.palette_sel));
 
         vec![frame.into_geometry()]
     }
 }
 
-/// Strokes a straight line segment from `from` to `to` on the canvas frame.
-fn stroke_segment(frame: &mut Frame, from: Point, to: Point, width: f32, color: Color) {
-    let path = Path::new(|p| {
-        p.move_to(from);
-        p.line_to(to);
-    });
-    frame.stroke(&path, Stroke::default().with_color(color).with_width(width));
+/// Alpha buckets per harmonic: a wave of hundreds of segments becomes a handful
+/// of multi-segment paths, and an alpha step of a tenth is invisible on screen.
+const WAVE_ALPHA_BANDS: usize = 12;
+
+/// The alpha bucket a segment belongs to.
+fn alpha_band(alpha: f32) -> usize {
+    let scaled = alpha.clamp(0.0, 1.0) * (WAVE_ALPHA_BANDS - 1) as f32;
+    (scaled.round() as usize).min(WAVE_ALPHA_BANDS - 1)
+}
+
+/// Strokes every band as one path, with the band's own alpha.
+fn stroke_bands(frame: &mut Frame, bands: &[Vec<(Point, Point)>], width: f32, color: Color) {
+    for (band, segments) in bands.iter().enumerate() {
+        if segments.is_empty() {
+            continue;
+        }
+        let alpha = band as f32 / (WAVE_ALPHA_BANDS - 1) as f32;
+        let path = Path::new(|p| {
+            for (from, to) in segments {
+                p.move_to(*from);
+                p.line_to(*to);
+            }
+        });
+        frame.stroke(
+            &path,
+            Stroke::default()
+                .with_color(Color { a: alpha, ..color })
+                .with_width(width),
+        );
+    }
 }
 
 /// Constructs a live reactive wave canvas widget.
