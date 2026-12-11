@@ -2,7 +2,7 @@
 //! lines (always `sh -c '…'`), the ghostd bootstrap and bounded auto-reconnect.
 //! Hosts are argv to `ssh` only; session names are rederived and quoted as data.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,31 @@ pub const RECONNECT_DELAY_CAP_SECS: u64 = 15;
 
 /// Delay before the retry that waits for a ghostd upload to land, in ms.
 const UPLOAD_WAIT_MS: u64 = 500;
+
+/// The first [`UPLOAD_WAIT_MS`] hold each host's waiting panes have spent, so the
+/// hold can be bounded by [`SSH_UPLOAD_TIMEOUT`]: past that deadline no upload can
+/// still be in flight, and the pane goes to `Manual` instead of holding forever.
+fn upload_holds() -> &'static Mutex<HashMap<String, std::time::Instant>> {
+    static HOLDS: OnceLock<Mutex<HashMap<String, std::time::Instant>>> = OnceLock::new();
+    HOLDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Records a hold on `host` at `now` and returns when its first hold began.
+fn upload_hold_since(host: &str, now: std::time::Instant) -> std::time::Instant {
+    *upload_holds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(host.to_string())
+        .or_insert(now)
+}
+
+/// Forgets `host`'s holds: the binding is arming, resolved, or given up on.
+fn clear_upload_holds(host: &str) {
+    upload_holds()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(host);
+}
 
 /// How long an ssh command that is not a pane gets to connect, in seconds.
 const SSH_CONNECT_TIMEOUT: &str = "5";
@@ -124,9 +149,10 @@ pub fn binding_is_valid(host: &str, session: &str) -> bool {
     host_is_valid(host) && session == remote_session(host)
 }
 
-/// The `ssh` argv a plain `ssh <host>` pane runs.
+/// The `ssh` argv a plain `ssh <host>` pane runs; `--` keeps a host that starts
+/// with `-` a destination rather than an option.
 pub fn ssh_argv(host: &str) -> Vec<String> {
-    vec![host.to_string()]
+    vec!["--".to_string(), host.to_string()]
 }
 
 /// The local session a remote pane lives in: `ssh-<host>`.
@@ -158,6 +184,7 @@ fn attach_argv_with(host: &str, command: &str) -> Vec<String> {
         "-t".to_string(),
         "-o".to_string(),
         format!("ConnectTimeout={PANE_CONNECT_TIMEOUT}"),
+        "--".to_string(),
         host.to_string(),
         command.to_string(),
     ]
@@ -188,7 +215,7 @@ fn attach_script(session: &str, explicit: bool) -> String {
     };
     let script = format!(
         "BIN=\"$HOME/.cache/ghostwave/ghostd-$(uname -m)\"; \
-         if [ ! -x \"$BIN\" ] || [ \"$($BIN --version 2>/dev/null)\" != \"ghostd {ver}\" ]; then \
+         if [ ! -x \"$BIN\" ] || [ \"$(\"$BIN\" --version 2>/dev/null)\" != \"ghostd {ver}\" ]; then \
          echo \"ghostd missing/stale — reconnect to upload\"; exit 1; fi; \
          {unkill}\"$BIN\" attach {session} 2>/dev/null; rc=$?; \
          if [ $rc -eq 1 ] || [ $rc -eq 3 ]; then \
@@ -294,6 +321,7 @@ impl SshRunner for SystemSsh {
         command.args([
             "-o",
             &format!("ConnectTimeout={SSH_CONNECT_TIMEOUT}"),
+            "--",
             host,
             cmd,
         ]);
@@ -301,13 +329,9 @@ impl SshRunner for SystemSsh {
     }
 }
 
-/// Runs `command` to completion, killing it at `timeout`.
-///
-/// `ConnectTimeout` bounds only the connection: a reachable server can hold an
-/// exec channel open indefinitely, which is what retains a detached kill or
-/// upload thread. On expiry the child is SIGKILLed and reaped before this
-/// returns — it has not been reaped yet when the signal is sent, so its pid
-/// cannot be recycled under us.
+/// Runs `command` to completion, killing it at `timeout`. A stdin write that
+/// fails is a failed outcome, not the child's own status: the bytes it was handed
+/// never arrived. On expiry the child is SIGKILLed and reaped before this returns.
 fn run_bounded(command: &mut Command, stdin_bytes: Option<&[u8]>, timeout: Duration) -> SshOutcome {
     let mut child = match command
         .stdin(if stdin_bytes.is_some() {
@@ -336,13 +360,23 @@ fn run_bounded(command: &mut Command, stdin_bytes: Option<&[u8]>, timeout: Durat
     // command runs. Dropping the stdin handle is what gives the remote `cat` its
     // EOF, so the writer must not outlive this closure.
     std::thread::spawn(move || {
-        if let (Some(mut sink), Some(bytes)) = (sink, bytes) {
-            let _ = sink.write_all(&bytes);
-        }
-        let _ = tx.send(child.wait_with_output().map(|out| (out.status.code(), out.stdout)));
+        let delivered = match (sink, bytes) {
+            (Some(mut sink), Some(bytes)) => sink.write_all(&bytes).is_ok(),
+            _ => true,
+        };
+        let _ = tx.send(
+            child
+                .wait_with_output()
+                .map(|out| (out.status.code(), out.stdout, delivered)),
+        );
     });
     match rx.recv_timeout(timeout) {
-        Ok(Ok((status, stdout))) => SshOutcome {
+        Ok(Ok((_, _, false))) => SshOutcome {
+            status: None,
+            timed_out: false,
+            stdout: Vec::new(),
+        },
+        Ok(Ok((status, stdout, true))) => SshOutcome {
             status,
             timed_out: false,
             stdout,
@@ -448,22 +482,22 @@ fn unique_token() -> String {
 /// fixed string rather than remote text.
 fn version_check(arch: &str) -> String {
     format!(
-        "sh -c 'BIN=\"$HOME/.cache/ghostwave/ghostd-{arch}\"; [ -x \"$BIN\" ] && [ \"$($BIN --version 2>/dev/null)\" = \"ghostd {ver}\" ]'",
+        "sh -c 'BIN=\"$HOME/.cache/ghostwave/ghostd-{arch}\"; [ -x \"$BIN\" ] && [ \"$(\"$BIN\" --version 2>/dev/null)\" = \"ghostd {ver}\" ]'",
         ver = env!("CARGO_PKG_VERSION")
     )
 }
 
 /// The remote command that installs a streamed binary: write it to a temp path
-/// unique to this upload, then rename it over the cached one.
-///
-/// The rename is the only step that publishes the binary, so a dropped
-/// connection leaves the old binary in place and removes the partial temp file;
-/// a truncated upload can never look installed.
+/// unique to this upload, verify it reports `ghostd <version>`, then rename it
+/// over the cached one — a truncated upload is deleted and never published.
 fn install_cmd(arch: &str, temp: &str) -> String {
     format!(
         "sh -c 'D=\"$HOME/.cache/ghostwave\"; T=\"$D/{temp}\"; \
-         mkdir -p \"$D\" && cat > \"$T\" && chmod +x \"$T\" && mv -f \"$T\" \"$D/ghostd-{arch}\" \
-         || {{ rm -f \"$T\"; exit 1; }}'"
+         mkdir -p \"$D\" && cat > \"$T\" && chmod +x \"$T\" \
+         && [ \"$(\"$T\" --version 2>/dev/null)\" = \"ghostd {ver}\" ] \
+         && mv -f \"$T\" \"$D/ghostd-{arch}\" \
+         || {{ rm -f \"$T\"; exit 1; }}'",
+        ver = env!("CARGO_PKG_VERSION")
     )
 }
 
@@ -545,16 +579,16 @@ pub fn dedupe_hosts(specs: Vec<(String, String)>) -> Vec<(String, String)> {
 }
 
 /// Whether any pane in `tabs` is a remote pane that still has something to do on
-/// its own: about to reconnect, or freshly dead and not yet classified.
-///
-/// The front-end has to keep ticking while this is true — the reconnect pass is
-/// what advances those panes, and an idle front-end ticks at all only while it
-/// asks for.
+/// its own: about to reconnect, freshly dead and unclassified, or unlocked this
+/// tick — the front-end must keep ticking while any of those holds.
 pub fn pending(tabs: &[Tab]) -> bool {
     tabs.iter().any(|tab| {
         tab.panes.iter().flatten().any(|entry| {
             entry.term().is_some_and(|handle| {
-                handle.try_lock().map(|pane| remote_pending_pane(&pane)).unwrap_or(false)
+                handle
+                    .try_lock()
+                    .map(|pane| remote_pending_pane(&pane))
+                    .unwrap_or(true)
             })
         })
     })
@@ -572,15 +606,9 @@ fn remote_pending_pane(pane: &crate::pane::Pane) -> bool {
 }
 
 /// Advances every dead remote pane in `tabs` through the bounded auto-reconnect
-/// state machine, and respawns the ones that are due.
-///
-/// A pane that died with a non-zero code enters `Waiting` for attempt 1, waits
-/// [`reconnect_delay`] for its next attempt, and drops to `Manual` once
-/// `reconnect_attempts` is spent (or when the code was clean, or auto-reconnect
-/// is off) — the state `Enter` connects from. A waiting pane whose host is not
-/// uploaded yet re-arms 500 ms out instead of burning an attempt; a pane whose
-/// stored host is not an ssh destination goes straight to `Manual` rather than
-/// retrying a host that can never answer.
+/// state machine, and respawns the ones that are due. A pane that spends
+/// [`SSH_UPLOAD_TIMEOUT`] waiting for its host's binary goes to `Manual`, the
+/// state `Enter` connects from.
 pub fn reconnect_pass(
     config: &Config,
     ready: &HashSet<String>,
@@ -600,15 +628,20 @@ pub fn reconnect_pass(
             if pane.term.remote.is_none() {
                 continue;
             }
+            let Some(host) = pane.term.remote.as_ref().map(|remote| remote.host.clone()) else {
+                continue;
+            };
             // A killed binding is final: no attempt, no Waiting transition and no
             // respawn. Placed before the Idle→Waiting step so a kill cannot be
             // undone by the next tick.
             if pane.term.reconnect == ReconnectState::Off {
+                clear_upload_holds(&host);
                 continue;
             }
             if pane.term.exited.is_some() && pane.term.reconnect == ReconnectState::Idle {
                 let code = pane.term.last_exit_code.unwrap_or(255);
                 let auto = config.remote.auto_reconnect && code != 0;
+                clear_upload_holds(&host);
                 if auto && pane.term.reconnect_failures < config.remote.reconnect_attempts {
                     pane.term.reconnect_failures += 1;
                     let delay = reconnect_delay(pane.term.reconnect_failures, config.remote.reconnect_delay_secs);
@@ -628,21 +661,30 @@ pub fn reconnect_pass(
                 if now < next {
                     continue;
                 }
-                let Some(host) = pane.term.remote.as_ref().map(|remote| remote.host.clone()) else {
-                    continue;
-                };
                 if !host_is_valid(&host) {
+                    clear_upload_holds(&host);
                     pane.term.reconnect = ReconnectState::Manual;
                     continue;
                 }
                 if ready.contains(&host) {
+                    clear_upload_holds(&host);
                     to_respawn.push((tab_index, pane_index));
-                } else {
-                    pane.term.reconnect = ReconnectState::Waiting {
-                        attempt,
-                        next: now + Duration::from_millis(UPLOAD_WAIT_MS),
-                    };
+                    continue;
                 }
+                let held = now.saturating_duration_since(upload_hold_since(&host, now));
+                if held > SSH_UPLOAD_TIMEOUT {
+                    dbg(format!(
+                        "reconnect {}: no upload for {host} after {:?}, asking the user",
+                        pane.term.name, held
+                    ));
+                    clear_upload_holds(&host);
+                    pane.term.reconnect = ReconnectState::Manual;
+                    continue;
+                }
+                pane.term.reconnect = ReconnectState::Waiting {
+                    attempt,
+                    next: now + Duration::from_millis(UPLOAD_WAIT_MS),
+                };
             }
         }
     }
@@ -774,9 +816,9 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    //! The command lines, the naming, the upload sequence and the bounded child
-    //! — the pure half of the subsystem. The state machine over real panes is
-    //! exercised in [`crate::app`], where the panes live.
+    //! The command lines, the naming, the upload sequence, the bounded child and
+    //! the reconnect pass over a detached pane. The live-pty paths are exercised
+    //! in [`crate::app`], where the child processes are.
     //!
     //! No test here dials ssh or runs `pkill`: the ssh seam is either the
     //! recording [`testing::FakeSsh`] or a stub command run through a real POSIX
@@ -938,8 +980,8 @@ mod tests {
         let host = "prod'; rm -rf ~; '";
         let session = remote_session(host);
         let argv = attach_argv(host, &session);
-        assert_eq!(argv[3], host, "the destination is one argv element");
-        assert_eq!(argv[4], attach_cmd(&session));
+        assert_eq!(argv[4], host, "the destination is one argv element");
+        assert_eq!(argv[5], attach_cmd(&session));
         for cmd in [attach_cmd(&session), kill_cmd(&session)] {
             assert!(!cmd.contains("rm -rf"), "host text is not shell source: {cmd}");
             assert!(!cmd.contains(host), "the host is not interpolated at all: {cmd}");
@@ -1115,10 +1157,10 @@ mod tests {
     #[test]
     fn a_pane_attaches_over_a_tty_connection_with_a_bounded_timeout() {
         let argv = attach_argv("prod", "ghostwave-prod");
-        assert_eq!(&argv[..4], ["-t", "-o", "ConnectTimeout=10", "prod"]);
-        assert_eq!(argv.len(), 5);
-        assert_eq!(argv[4], attach_cmd("ghostwave-prod"));
-        assert_eq!(ssh_argv("prod"), vec!["prod".to_string()]);
+        assert_eq!(&argv[..5], ["-t", "-o", "ConnectTimeout=10", "--", "prod"]);
+        assert_eq!(argv.len(), 6);
+        assert_eq!(argv[5], attach_cmd("ghostwave-prod"));
+        assert_eq!(ssh_argv("prod"), vec!["--".to_string(), "prod".to_string()]);
     }
 
     /// A throwaway HOME with a stub `ghostd-<arch>` in it, so a real POSIX shell
@@ -1647,5 +1689,300 @@ mod tests {
                 ("b".to_string(), "ghostwave-b".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn version_check_and_attach_script_quote_bin_var() {
+        assert!(
+            version_check("aarch64").contains(r#""$("$BIN" --version 2>/dev/null)""#),
+            "the cached binary is run through a quoted word: {}",
+            version_check("aarch64")
+        );
+        for (label, cmd) in [
+            ("attach", attach_cmd("ghostwave-prod")),
+            ("explicit", attach_cmd_explicit("ghostwave-prod")),
+        ] {
+            assert!(
+                cmd.contains(r#""$("$BIN" --version 2>/dev/null)""#),
+                "{label}: the version check quotes the binary: {cmd}"
+            );
+            assert!(
+                !cmd.contains("$($BIN"),
+                "{label}: an unquoted replacement is subject to field splitting: {cmd}"
+            );
+        }
+    }
+
+    /// A throwaway HOME a generated install script runs against, the way a remote
+    /// login shell would.
+    struct InstallHome {
+        home: std::path::PathBuf,
+    }
+
+    impl InstallHome {
+        fn new() -> Self {
+            let home = std::env::temp_dir().join(format!("ghostwave-install-{}", unique_token()));
+            std::fs::create_dir_all(home.join(".cache/ghostwave")).expect("a temp HOME");
+            Self { home }
+        }
+
+        /// Runs `cmd` with `stdin` streamed in as the uploaded binary.
+        fn run(&self, cmd: &str, stdin: &[u8]) -> std::process::Output {
+            let mut child = Command::new("sh")
+                .args(["-c", cmd])
+                .env("HOME", &self.home)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("sh runs");
+            child
+                .stdin
+                .take()
+                .expect("stdin is piped")
+                .write_all(stdin)
+                .expect("the install script reads its whole stdin");
+            child.wait_with_output().expect("sh finishes")
+        }
+
+        fn installed(&self, arch: &str) -> std::path::PathBuf {
+            self.home.join(format!(".cache/ghostwave/ghostd-{arch}"))
+        }
+
+        /// Every temp file the install left behind.
+        fn leftovers(&self) -> Vec<String> {
+            let cache = self.home.join(".cache/ghostwave");
+            std::fs::read_dir(&cache)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                        .filter(|name| name.contains(".new."))
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for InstallHome {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
+    #[test]
+    fn install_cmd_checks_temp_binary_version_before_mv() {
+        let cmd = install_cmd("aarch64", "ghostd-aarch64.new.1.0");
+        let version_gate = format!(
+            r#"[ "$("$T" --version 2>/dev/null)" = "ghostd {}" ]"#,
+            env!("CARGO_PKG_VERSION")
+        );
+        let gate_at = cmd.find(&version_gate).unwrap_or_else(|| {
+            panic!("the temp binary is asked for its version before it is published: {cmd}")
+        });
+        let publish_at = cmd.find("mv -f").expect("the install publishes by rename");
+        assert!(
+            gate_at < publish_at,
+            "the version is checked before the rename: {cmd}"
+        );
+
+        let home = InstallHome::new();
+        let out = home.run(&cmd, b"#!/bin/sh\necho \"ghostd 0.0.0\"\n");
+        assert!(
+            !out.status.success(),
+            "a temp binary that is not this version is refused: {out:?}"
+        );
+        assert!(
+            !home.installed("aarch64").exists(),
+            "a truncated upload never clobbers the working binary"
+        );
+        assert!(
+            home.leftovers().is_empty(),
+            "the refused temp file is removed: {:?}",
+            home.leftovers()
+        );
+
+        let out = home.run(
+            &cmd,
+            format!("#!/bin/sh\necho \"ghostd {}\"\n", env!("CARGO_PKG_VERSION")).as_bytes(),
+        );
+        assert!(out.status.success(), "the right version installs: {out:?}");
+        assert!(
+            home.installed("aarch64").exists(),
+            "and lands on the arch's path"
+        );
+        assert!(
+            home.leftovers().is_empty(),
+            "the rename leaves no temp file: {:?}",
+            home.leftovers()
+        );
+    }
+
+    #[test]
+    fn a_failed_stdin_write_is_a_failed_command() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec 0<&-; sleep 1"]);
+        let payload = vec![b'x'; 1 << 20];
+
+        let outcome = run_bounded(&mut command, Some(&payload), Duration::from_secs(10));
+
+        assert!(
+            !outcome.ok(),
+            "stdin that could not be delivered is not a success: {outcome:?}"
+        );
+        assert!(
+            outcome.status.is_none(),
+            "the child's own status says nothing about bytes that never arrived: {outcome:?}"
+        );
+    }
+
+    /// Steps of 500 ms a test spends past the upload deadline: 150 s, longer than
+    /// [`SSH_UPLOAD_TIMEOUT`], so a budget that covers a real upload is spent.
+    const UPLOAD_HOLD_STEPS: u64 = 300;
+
+    fn reconnect_config() -> Config {
+        Config {
+            remote: ghostwave::config::RemoteConfig {
+                auto_reconnect: true,
+                reconnect_attempts: 5,
+                reconnect_delay_secs: 3,
+                ..Default::default()
+            },
+            ..Config::load()
+        }
+    }
+
+    /// A detached remote pane for `host`, parked in `Waiting` as the pass leaves a
+    /// pane whose retry is due but whose host is not uploaded yet.
+    fn waiting_remote_tab(host: &str, next: Instant) -> crate::app::Tab {
+        let config = Config::load();
+        let dims = crate::pane::cell_dims(crate::FONT_BYTES, config.font_size, config.row_gap);
+        let mut pane = crate::pane::Pane::restore_remote(
+            80,
+            24,
+            dims,
+            config.scrollback,
+            config.max_log_mb * 1024 * 1024,
+            Some("/bin/sh"),
+            &["-c", "true"],
+            None,
+            "no-such-log",
+            RemoteSpec {
+                host: host.to_string(),
+                session: remote_session(host),
+            },
+        )
+        .expect("a detached remote pane needs no connection");
+        pane.term.reconnect = ReconnectState::Waiting { attempt: 1, next };
+        let id = pane.id;
+        let grid = crate::grid_session::state_from_node(
+            &ghostwave::layout::Node::Leaf { pane: 0 },
+            |_| id,
+        );
+        crate::app::Tab::restored(
+            format!("ssh {host}"),
+            vec![crate::pane::PaneEntry::Term(Arc::new(Mutex::new(pane)))],
+            grid,
+        )
+    }
+
+    fn pane_reconnect(tab: &crate::app::Tab) -> ReconnectState {
+        let handle = tab.pane(0).cloned().expect("the tab's pane");
+        let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.term.reconnect.clone()
+    }
+
+    #[test]
+    fn reconnect_pass_stops_after_upload_failure() {
+        let now = Instant::now();
+        let mut tab = waiting_remote_tab("prod", now);
+        let config = reconnect_config();
+        let never_ready = HashSet::new();
+
+        reconnect_pass(&config, &never_ready, std::slice::from_mut(&mut tab), now);
+        assert!(
+            matches!(
+                pane_reconnect(&tab),
+                ReconnectState::Waiting { attempt: 1, .. }
+            ),
+            "one hold is a wait for the upload, not a failure: {:?}",
+            pane_reconnect(&tab)
+        );
+
+        for step in 1..=UPLOAD_HOLD_STEPS {
+            reconnect_pass(
+                &config,
+                &never_ready,
+                std::slice::from_mut(&mut tab),
+                now + Duration::from_millis(500 * step),
+            );
+        }
+
+        assert_eq!(
+            pane_reconnect(&tab),
+            ReconnectState::Manual,
+            "a host that never becomes ready hands the pane back to the user instead of \
+             holding it in the reconnect loop forever"
+        );
+    }
+
+    #[test]
+    fn an_upload_that_lands_inside_the_hold_budget_still_respawns_the_pane() {
+        let now = Instant::now();
+        let mut tab = waiting_remote_tab("staging", now);
+        let config = reconnect_config();
+        let never_ready = HashSet::new();
+
+        for step in 1..=10 {
+            reconnect_pass(
+                &config,
+                &never_ready,
+                std::slice::from_mut(&mut tab),
+                now + Duration::from_millis(500 * step),
+            );
+        }
+        assert!(
+            matches!(
+                pane_reconnect(&tab),
+                ReconnectState::Waiting { attempt: 1, .. }
+            ),
+            "ten holds leave the pane waiting, not manual: {:?}",
+            pane_reconnect(&tab)
+        );
+
+        let ready: HashSet<String> = ["staging".to_string()].into_iter().collect();
+        reconnect_pass(
+            &config,
+            &ready,
+            std::slice::from_mut(&mut tab),
+            now + Duration::from_millis(500 * 11),
+        );
+
+        let handle = tab.pane(0).cloned().expect("the tab's pane");
+        let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            guard.term.reconnect,
+            ReconnectState::Idle,
+            "the upload that lands inside the budget reconnects the pane"
+        );
+        assert!(guard.term.exited.is_none(), "and its command runs again");
+    }
+
+    #[test]
+    fn a_locked_remote_pane_keeps_the_front_end_ticking() {
+        let tab = waiting_remote_tab("ticking", Instant::now());
+        assert!(
+            pending(std::slice::from_ref(&tab)),
+            "a waiting pane owes the pass a step"
+        );
+
+        let handle = tab.pane(0).cloned().expect("the tab's pane");
+        let guard = handle.lock().unwrap_or_else(|e| e.into_inner());
+
+        assert!(
+            pending(std::slice::from_ref(&tab)),
+            "a pane the pass cannot lock this tick may still owe it one"
+        );
+        drop(guard);
     }
 }

@@ -13,7 +13,9 @@
 #
 # NixOS path: nixpkgs rustc can't add targets, so this script falls back
 # to the official prebuilt rustc + rust-std components + patchelf (the
-# same components rustup uses). Requires: curl, tar, patchelf.
+# same components rustup uses). The components are the HOST's own arch
+# (`uname -m`), since this path cannot cross-build. Requires: curl, tar,
+# patchelf.
 #
 # Usage: bash scripts/build-ghostd.sh [x86_64|aarch64|both]  (default: both)
 set -euo pipefail
@@ -32,10 +34,28 @@ declare -A HASHES=(
   ["rust-std-${RUST_VERSION}-x86_64-unknown-linux-musl"]="8313c108da105181d27a5a0190ab46d1ac5b3e32bb5b2e7e0a41b7b5d353cba6"
   ["rust-std-${RUST_VERSION}-aarch64-unknown-linux-musl"]="4ce6d1e5ec3678311e08d3104e61266ac4a129bbef8d3083fe6cda7d92934e58"
   ["rust-std-${RUST_VERSION}-x86_64-unknown-linux-gnu"]="67be7184ea388d8ce0feaf7fdea46f1775cfc2970930264343b3089898501d37"
+  ["rustc-${RUST_VERSION}-aarch64-unknown-linux-gnu"]="ccece9e59546d2e6ff3fc3b8f4b033aab21631c271eefbe814b3cbace6628c6e"
+  ["cargo-${RUST_VERSION}-aarch64-unknown-linux-gnu"]="37156542b702e8b4ffd1c5c75017632582343e93ca378285cdc92196c85c77e3"
+  ["rust-std-${RUST_VERSION}-aarch64-unknown-linux-gnu"]="176129577a5d560bbd94bcd2d24c0228bb495b73219df02556b4e4b4f0815bf7"
 )
+
+# The toolchain host triple is the machine this script runs on: the NixOS path
+# cannot cross-build, so hardcoding x86_64 handed an aarch64 host a toolchain it
+# could not execute.
+host_triple() {
+  case "$(uname -m)" in
+    x86_64) echo "x86_64-unknown-linux-gnu" ;;
+    aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;;
+    *) echo "unsupported host arch $(uname -m)" >&2; return 1 ;;
+  esac
+}
 
 fetch() { # name
   local f="$WORK/$1.tar.xz"
+  if [ -z "${HASHES[$1]:-}" ]; then
+    echo "no pinned sha256 for $1 — add it to HASHES in scripts/build-ghostd.sh" >&2
+    return 1
+  fi
   if [ ! -f "$f" ]; then
     mkdir -p "$WORK"
     # --retry + resume: a stalled connection used to hang the build forever.
@@ -48,8 +68,18 @@ fetch() { # name
 rustup_build() { # target
   local target="$1"
   rustup target add "$target"
-  RUSTFLAGS="-C linker=rust-lld -C relocation-model=static" \
-    cargo build --release --target "$target"
+  local lld
+  lld="$(command -v rust-lld || true)"
+  if [ -z "$lld" ]; then
+    lld="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/^host:/{print $2}')/bin/rust-lld"
+  fi
+  if [ ! -x "$lld" ]; then
+    echo "rust-lld not found on PATH or in the sysroot ($lld)" >&2
+    return 1
+  fi
+  (cd ghostd \
+    && RUSTFLAGS="-C linker=$lld -C relocation-model=static" \
+       cargo build --release --target "$target")
   local out="ghostd/target/$target/release/ghostd"
   cp "$out" "assets/ghostd-${target%%-*}"
   echo "built $out -> assets/ghostd-${target%%-*}"
@@ -57,9 +87,11 @@ rustup_build() { # target
 
 nixos_setup() { # sets SYSROOT, CARGO_DIR
   local tc="$WORK/toolchain"
+  local host
+  host="$(host_triple)"
   mkdir -p "$tc"
-  SYSROOT="$tc/rustc-${RUST_VERSION}-x86_64-unknown-linux-gnu/rustc"
-  CARGO_DIR="$tc/cargo-${RUST_VERSION}-x86_64-unknown-linux-gnu/cargo"
+  SYSROOT="$tc/rustc-${RUST_VERSION}-${host}/rustc"
+  CARGO_DIR="$tc/cargo-${RUST_VERSION}-${host}/cargo"
   # Toolchain already extracted + patchelf'd → reuse (skips the download
   # and the ~1min patchelf pass over hundreds of binaries). The guard is
   # a REAL run test: rustc --version fails if the rpath is broken.
@@ -68,15 +100,23 @@ nixos_setup() { # sets SYSROOT, CARGO_DIR
     echo "toolchain cached at $WORK — skipping extract/patchelf"
     return
   fi
-  fetch "rustc-${RUST_VERSION}-x86_64-unknown-linux-gnu"
-  fetch "cargo-${RUST_VERSION}-x86_64-unknown-linux-gnu"
-  fetch "rust-std-${RUST_VERSION}-x86_64-unknown-linux-gnu"
-  tar -xf "$WORK/rustc-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" -C "$tc"
-  tar -xf "$WORK/cargo-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" -C "$tc"
-  tar -xf "$WORK/rust-std-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" -C "$tc"
+  fetch "rustc-${RUST_VERSION}-${host}"
+  fetch "cargo-${RUST_VERSION}-${host}"
+  fetch "rust-std-${RUST_VERSION}-${host}"
+  tar -xf "$WORK/rustc-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
+  tar -xf "$WORK/cargo-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
+  tar -xf "$WORK/rust-std-${RUST_VERSION}-${host}.tar.xz" -C "$tc"
   chmod -R u+w "$SYSROOT" "$CARGO_DIR"
-  local interp rpath
-  interp=$(ls /nix/store/*glibc*/lib/ld-linux-x86-64.so.2 2>/dev/null | head -1)
+  local interp rpath loader
+  case "$host" in
+    aarch64-unknown-linux-gnu) loader="ld-linux-aarch64.so.1" ;;
+    *) loader="ld-linux-x86-64.so.2" ;;
+  esac
+  interp=$(ls /nix/store/*glibc*/lib/"$loader" 2>/dev/null | head -1)
+  if [ -z "$interp" ]; then
+    echo "no $loader in /nix/store — is this a NixOS box with glibc?" >&2
+    return 1
+  fi
   # rustc/cargo also dlopen zlib + libstdc++/libgcc_s, which live OUTSIDE
   # the glibc dir — without them the toolchain dies with
   # "libz.so.1: cannot open shared object file".
@@ -86,7 +126,7 @@ nixos_setup() { # sets SYSROOT, CARGO_DIR
   done
   rpath="$(dirname "$interp"):$SYSROOT/lib$extra"
   for f in $(find "$SYSROOT/bin" "$SYSROOT/lib" "$SYSROOT/libexec" \
-                  "$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin" \
+                  "$SYSROOT/lib/rustlib/$host/bin" \
                   "$CARGO_DIR" -type f); do
     patchelf --set-interpreter "$interp" "$f" 2>/dev/null || true
     patchelf --add-rpath "$rpath" "$f" 2>/dev/null || true
@@ -95,10 +135,13 @@ nixos_setup() { # sets SYSROOT, CARGO_DIR
 
 nixos_build() { # target
   local target="$1"
-  local std="rust-std-${RUST_VERSION}-$target"
+  local host std
+  host="$(host_triple)"
+  std="rust-std-${RUST_VERSION}-$target"
   fetch "$std"
   tar -xf "$WORK/$std.tar.xz" -C "$WORK"
   cp -rL "$WORK/$std/rust-std-$target/lib/rustlib/$target" "$SYSROOT/lib/rustlib/"
+  chmod -R u+w "$SYSROOT/lib/rustlib/$target"
   local sc="$SYSROOT/lib/rustlib/$target/lib/self-contained"
   for a in libpthread.a libm.a libdl.a libutil.a librt.a; do
     ln -sf libc.a "$sc/$a"
@@ -107,9 +150,13 @@ nixos_build() { # target
   export PATH="$SYSROOT/bin:$CARGO_DIR/bin:$PATH"
   export RUSTC="$SYSROOT/bin/rustc"
   export RUSTFLAGS="-C relocation-model=static \
--C linker=$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld \
+-C linker=$SYSROOT/lib/rustlib/$host/bin/rust-lld \
 -L native=$SYSROOT/lib/rustlib/$target/lib/self-contained"
-  (cd ghostd && cargo build --release --target "$target" --offline)
+  local offline=()
+  if [ "${GHOSTD_OFFLINE:-0}" = "1" ]; then
+    offline=(--offline)
+  fi
+  (cd ghostd && cargo build --release --target "$target" ${offline[@]+"${offline[@]}"})
   cp "ghostd/target/$target/release/ghostd" "assets/ghostd-${target%%-*}"
   echo "built -> assets/ghostd-${target%%-*}"
 }
