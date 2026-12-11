@@ -1,8 +1,6 @@
 //! Color themes for the UI chrome (tab bar, frames, status bar, palette).
 //!
-//! Terminal content colors come from libghostty's built-in palette; the theme
-//! controls default fg/bg (applied via terminal default color setters) and all
-//! application chrome.
+//! Terminal content colors come from libghostty's palette; the theme controls default fg/bg and all application chrome.
 
 /// Height of the tab bar, in logical pixels.
 pub const TAB_BAR_H: f32 = 30.0;

@@ -27,12 +27,9 @@ pub fn names() -> Vec<String> {
     core::list_sessions()
 }
 
-/// The saved sessions that hold a remote pane, with the kind of remote it is,
-/// which the picker badges `ds` or `ssh`.
+/// The saved sessions that hold a remote pane, with the kind of remote (`ds` or `ssh`) the picker badges.
 ///
-/// Read from the session files, as the reference did: the current session is
-/// written every two seconds, so a connection made in this run shows up in the
-/// list without the picker having to know about live panes.
+/// Read from the session files; the current session is written every two seconds, so a fresh connection still shows up.
 pub fn remote_kinds() -> HashMap<String, RemoteKind> {
     names()
         .into_iter()
@@ -62,14 +59,9 @@ pub fn next_name() -> String {
     }
 }
 
-/// The on-disk state of the workspace: every tab, its terminal panes, and the
-/// layout they sit in.
+/// The on-disk state of the workspace: every tab, its terminal panes, and their layout.
 ///
-/// Content panes (a preview, an AI chat, the visualizer) have no pty and are not
-/// saved; the cell one of them occupied is pruned out of the layout rather than
-/// folded onto a terminal, so a restore never puts one pane in two cells. A
-/// floating pane has no grid cell either, so it is not saved — sessions carry the
-/// tiled layout only.
+/// Content panes and floating panes are not saved — sessions carry the tiled terminal layout only.
 pub fn snapshot(state: &AppState) -> SessionState {
     SessionState {
         tabs: state.tabs.iter().map(tab_state).collect(),
@@ -161,13 +153,9 @@ fn prune_layout(node: ghostwave::layout::Node) -> Option<ghostwave::layout::Node
     }
 }
 
-/// Persists the workspace under the session it runs inside, and remembers that
-/// session as the last one used.
+/// Persists the workspace under the session it runs inside and remembers it as the last one used.
 ///
-/// A workspace with no terminal pane at all is not written: a deleted or
-/// never-populated session must not come back. On the quit path the pane logs are
-/// flushed to disk first, since a chunk still queued in a log worker is missing
-/// from the next launch's replay.
+/// A workspace with no terminal pane is not written; on quit the pane logs are flushed first so no queued chunk is lost from the next replay.
 pub fn save(state: &AppState) {
     let sess = snapshot(state);
     if sess.tabs.iter().all(|tab| tab.panes.is_empty()) {
@@ -196,11 +184,9 @@ fn flush_logs(state: &AppState) {
     }
 }
 
-/// Restores the session the front-end starts inside, when anything is saved
-/// under that name. Called once at launch, on the state [`AppState::new`] built.
+/// Restores the session the front-end starts inside, when anything is saved under that name. Called once at launch.
 ///
-/// Nothing is written for the placeholder tab the state was born with: it is
-/// replaced, not saved, so a launch cannot resurrect an empty session.
+/// Nothing is written for the placeholder tab the state was born with — it is replaced, not saved.
 pub fn restore_last(state: &mut AppState) {
     let name = state.current_session.clone();
     if let Some(sess) = core::load(&name) {
@@ -263,11 +249,9 @@ pub fn delete_current(state: &mut AppState) {
     state.toast(format!("deleted session: {name}"));
 }
 
-/// Renames the session the picker had selected — or the one the workspace runs
-/// inside — preserving its panes and their logs.
+/// Renames the session the picker had selected — or the one the workspace runs inside — preserving its panes and their logs.
 ///
-/// The name is sanitized first; a name that sanitizes to nothing, or that already
-/// belongs to another saved session, is refused with a toast and nothing moves.
+/// The name is sanitized first; one that sanitizes to nothing, or already belongs to another session, is refused with a toast.
 pub fn rename(state: &mut AppState, new_name: &str) {
     let old = std::mem::take(&mut state.rename_target);
     let old = if old.is_empty() {

@@ -77,9 +77,7 @@ impl RenderScratch {
 
 /// How many placement textures one pane may keep.
 ///
-/// The terminal stores up to 64 MiB of images per pane; mirroring that into GPU
-/// textures without a ceiling is not an option, so the cache holds a fixed
-/// number of the most recently drawn ones.
+/// The terminal can hold 64 MiB of images per pane, so the cache holds a fixed number of the most recently drawn to bound GPU memory.
 const IMAGE_CACHE_CAP: usize = 32;
 
 /// A cached texture is identified by the image and the crop it was built for:
@@ -99,9 +97,7 @@ struct ImageEntry {
 
 /// Least-recently-used cache of kitty placement textures.
 ///
-/// Keyed by image id and source rectangle, invalidated by the image's own
-/// generation stamp, so a retransmitted image re-uploads once and a scroll does
-/// not re-upload at all.
+/// Keyed by image id and source rect and invalidated by the image's generation stamp, so a retransmit re-uploads once and a scroll not at all.
 #[derive(Default)]
 pub struct ImageCache {
     /// Most recently used last.
@@ -109,11 +105,9 @@ pub struct ImageCache {
 }
 
 impl ImageCache {
-    /// The texture to draw `b` with, cropping the stored image when the
-    /// placement shows only part of it.
+    /// The texture to draw `b` with, cropping the stored image when the placement shows only part of it.
     ///
-    /// `None` means the image is no longer stored or cannot be read, and the
-    /// pane simply paints nothing for that placement.
+    /// `None` when the image is no longer stored or cannot be read; the pane then paints nothing for that placement.
     pub fn handle(&mut self, term: &Terminal<'_, '_>, b: &PlacementBox) -> Option<iced::widget::image::Handle> {
         let key = ImageKey {
             image_id: b.image_id,
@@ -174,11 +168,7 @@ pub struct Pane {
 
 /// What every live pane was spawned with, kept outside the pane's own lock.
 ///
-/// The session format saves a pane's program, arguments, cwd, remote target and
-/// log name. Those never change after the pane is built, so they are recorded
-/// here at construction instead of being read back through the pane's mutex:
-/// that lock is also taken by the pty path, and a session save must never wait
-/// on it.
+/// Recorded at construction so a session save never waits on the pane's mutex, which the pty path also takes.
 static PANE_META: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<PaneId, ghostwave::session::PaneState>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -241,13 +231,9 @@ impl Drop for Pane {
 }
 
 impl Pane {
-    /// Forks a pty running the user's login shell and starts its reader thread,
-    /// priming the shell's startup terminal probes; the pty receiver moves to a bridge
-    /// thread that turns its output into an iced event ([`crate::pty_bridge`]).
+    /// Forks a pty running the user's login shell, starts its reader thread and bridges its output.
     ///
-    /// `cwd` is the directory the shell starts in; `None` inherits the app's own.
-    ///
-    /// `GHOST_ICED_FIXTURE` runs `/bin/sh -c <cmd>` in place of a shell.
+    /// `cwd` is the start directory (`None` inherits the app's); `GHOST_ICED_FIXTURE` runs `/bin/sh -c <cmd>` instead.
     pub fn spawn(
         cols: u16,
         rows: u16,
@@ -288,11 +274,9 @@ impl Pane {
         into_pane(term)
     }
 
-    /// Forks a pty running `program` with `args` — the path a remote pane takes,
-    /// where the child is `ssh` and `remote` is the ghostd session it binds to.
+    /// Forks a pty running `program` with `args` — the path a remote pane takes, its child being `ssh`.
     ///
-    /// `remote` is recorded for the session format, so the pane comes back
-    /// disconnected rather than run at restore (see [`Self::restore_remote`]).
+    /// `remote` is recorded so the pane comes back disconnected, not run at restore (see [`Self::restore_remote`]).
     pub fn spawn_program(
         cols: u16,
         rows: u16,
@@ -390,12 +374,7 @@ impl Pane {
 
     /// Drops this pane's local attach child and marks the binding killed.
     ///
-    /// `ReconnectState::Off` is the guard that keeps every automatic path away
-    /// from the pane; the recorded exit status is only the honest status of the
-    /// child being dropped, not a guard — dropping the pty makes the reader report
-    /// EOF, and the reconnect pass reads a missing code as a failure. The pty is
-    /// dropped rather than signalled through `Pty::Child`'s own bounded
-    /// SIGHUP→SIGKILL reap, so this never blocks the UI thread.
+    /// Sets `ReconnectState::Off` so no automatic path touches the pane; the pty is dropped, not signalled.
     pub fn kill_remote_child(&mut self) {
         self.term.pty_rx = None;
         self.term.pty = None;
@@ -420,11 +399,9 @@ impl Pane {
         respawned
     }
 
-    /// Reconnects a disconnected remote pane: forks its stored command again and
-    /// bridges the new pty, leaving the terminal and its history alone.
+    /// Reconnects a disconnected remote pane: forks its stored command again and bridges the new pty, leaving the terminal and history alone.
     ///
-    /// False when the fork failed; the pane is then still disconnected, with the
-    /// reconnect state the caller decides.
+    /// False when the fork failed; the pane stays disconnected with the reconnect state the caller decides.
     pub fn respawn_remote(&mut self) -> bool {
         if !self.term.respawn() {
             return false;
@@ -619,8 +596,7 @@ impl Pane {
 
     /// Recomputes this pane's search matches for the current viewport.
     ///
-    /// The core runs this pass inside its own render function, which this
-    /// front-end does not call, so the same pass runs here.
+    /// The core runs this pass inside its own render function, which this front-end does not call, so it runs here instead.
     pub fn refresh_search(&mut self) {
         if !self.term.search.active() || !self.term.search.dirty {
             return;
@@ -813,11 +789,9 @@ impl PaneEntry {
     }
 }
 
-/// A cell's non-terminal pane: its own widget and state, plus the identity the
-/// grid payload and the message routing address it by.
+/// A cell's non-terminal pane: its own widget and state, plus the identity the grid payload and message routing address it by.
 ///
-/// A content pane's id comes from the same counter the terminals draw on, so the
-/// grid's payload and its cells are unchanged by the kind of pane they hold.
+/// Its id comes from the same counter terminals draw on, so the grid payload and cells are unchanged by pane kind.
 pub enum ContentPane {
     /// A file or directory preview.
     Preview {

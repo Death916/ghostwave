@@ -316,9 +316,7 @@ impl Child {
 
 /// Close out the child without blocking the caller.
 ///
-/// Signals the whole process group with `SIGHUP`, reaps once without waiting,
-/// and hands a surviving child to the background reaper (which escalates to
-/// `SIGKILL` on `-pid`). Never sleeps: this runs on the UI thread.
+/// Signals the process group with `SIGHUP`, reaps once without waiting, and hands a survivor to the background reaper. Never sleeps (UI thread).
 impl Drop for Child {
     fn drop(&mut self) {
         let pid = match *self {
@@ -355,11 +353,9 @@ fn hand_to_reaper(pid: Pid) {
     _ = tx.send(pid);
 }
 
-/// Poll-reap `pid` until it is collected or `budget` runs out.
+/// Poll-reap `pid` until collected or `budget` runs out.
 ///
-/// True once the child is gone (including the `ECHILD` case: something else
-/// already reaped it). Never blocks longer than `budget`, never sleeps in a
-/// tight loop.
+/// True once the child is gone (including `ECHILD`); never blocks past `budget` and never sleeps in a tight loop.
 fn reap_within(pid: Pid, budget: Duration) -> bool {
     let deadline = std::time::Instant::now() + budget;
     loop {

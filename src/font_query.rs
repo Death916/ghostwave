@@ -16,10 +16,7 @@ pub const MAX_BODY: usize = 64;
 
 /// Longest family name encoded into a reply, in bytes.
 ///
-/// Real families are far shorter — the longest on the dev box, a JetBrains Mono
-/// face, is 30 bytes — so the cap never bites on a normal set. It exists only
-/// to bound what a hostile or corrupt Fontconfig entry can push into the child
-/// pty: a reply is at most `5 + MAX_FAMILY + 2` = 135 bytes.
+/// Bounds what a hostile or corrupt Fontconfig entry can push into the child pty: a reply is at most `5 + MAX_FAMILY + 2` = 135 bytes.
 pub const MAX_FAMILY: usize = 128;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -57,13 +54,9 @@ impl Scanner {
         }
     }
 
-    /// Consumes one chunk of pty output and returns the replies to send back.
+    /// Consumes one chunk of pty output and returns the reply sequences to send back.
     ///
-    /// `family` is the answer to a query after [`encodable_family`] has stripped
-    /// its control characters and capped it; a normal family name reaches the
-    /// reply unchanged. The returned bytes are complete sequences (each with its
-    /// own terminator) suitable for writing to the pty as-is; the returned
-    /// vector is empty when the chunk contained no query.
+    /// Returned bytes are complete, each with its own terminator, safe to write to the pty as-is; empty when the chunk held no query.
     pub fn feed(&mut self, data: &[u8], family: &str) -> Vec<u8> {
         let mut out = Vec::new();
         for &b in data {
@@ -244,10 +237,7 @@ mod tests {
         }
     }
 
-    /// Fontconfig metadata says whatever an installed font says, and the reply
-    /// goes straight to the child pty. An ESC, BEL, NUL, DEL or C1 in the family
-    /// must not reach it: the only escape byte in the answer is the one that
-    /// opens the reply, and the only terminator is the query's own.
+    /// Fontconfig metadata is untrusted and goes straight to the child pty: an ESC, BEL, NUL, DEL or C1 in the family must not reach it, so the reply's own opening escape and terminator stay the only control bytes.
     #[test]
     fn hostile_family_cannot_inject_control_bytes() {
         let hostile = "Fira\x1b]52;c;ZWNobyBoaQ==\x07\x1b[2J\x00Code\x7f\u{9b}31m";

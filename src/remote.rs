@@ -72,10 +72,6 @@ const SSH_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const SSH_MAX_IN_FLIGHT: usize = 4;
 
 /// Emits a remote-subsystem trace when `GHOSTWAVE_DEBUG` is set.
-///
-/// These are the steps that are otherwise invisible until something is wrong
-/// (the ssh argv, the upload decisions, the reconnect transitions), which is why
-/// the reference kept them behind one switch as well.
 pub(crate) fn dbg(msg: impl AsRef<str>) {
     if std::env::var("GHOSTWAVE_DEBUG").map(|v| v == "0").unwrap_or(true) {
         return;
@@ -85,10 +81,7 @@ pub(crate) fn dbg(msg: impl AsRef<str>) {
 
 /// `s` as one double-quoted shell word, with `"`, `\`, `$` and `` ` `` escaped.
 ///
-/// A session name is quoted even though [`remote_session`] can only produce
-/// alphanumerics, `.`, `_` and `-`: these commands are the last stop before a
-/// remote login shell, so a name that somehow reached them still cannot expand
-/// or close the quoting.
+/// The last stop before a remote login shell, so a name that somehow reached it still cannot expand or close the quoting.
 fn dquoted(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -102,14 +95,9 @@ fn dquoted(s: &str) -> String {
     out
 }
 
-/// `s` as one single-quoted shell word, with every `'` closed, escaped and
-/// reopened (`'\''`).
+/// `s` as one single-quoted shell word, every `'` closed, escaped and reopened (`'\''`).
 ///
-/// Single quotes are the only form that leaves every character alone — `$`,
-/// `` ` ``, `\`, `"` and `'` itself — and the helper composes: quoting its own
-/// output quotes that *text* as one word for a second shell. That is how the
-/// script below is handed to `sh -c`, and it is what makes a session name that
-/// contains a `'` unable to end the script early.
+/// The only quoting that leaves `$`, `` ` ``, `\`, `"` and `'` alone, so a name containing `'` cannot end the script early.
 fn sq(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
@@ -142,9 +130,7 @@ fn regex_escape(s: &str) -> String {
 
 /// Whether `session` is the daemon session `host` owns.
 ///
-/// The gate for any binding that did not come from [`remote_session`] in this
-/// process — a saved session's `session` field, say. Failing it means the
-/// binding is not acted on at all rather than acted on with unvalidated text.
+/// The gate for any binding not produced by [`remote_session`] here; failing it means the binding is not acted on at all.
 pub fn binding_is_valid(host: &str, session: &str) -> bool {
     host_is_valid(host) && session == remote_session(host)
 }
@@ -157,17 +143,14 @@ pub fn ssh_argv(host: &str) -> Vec<String> {
 
 /// The local session a remote pane lives in: `ssh-<host>`.
 ///
-/// Both a plain `ssh <host>` and a durable `ds <host>` connection live under
-/// this one name, so the session list shows where the connection is and a
-/// repeated connect focuses it instead of stacking a duplicate.
+/// Both a plain `ssh <host>` and a durable `ds <host>` connection live under this one name, so a repeated connect focuses it.
 pub fn ssh_session(host: &str) -> String {
     format!("ssh-{}", sanitize_host(host))
 }
 
 /// The `ssh` argv a durable pane runs: `ssh -t -o ConnectTimeout=10 <host> <cmd>`.
 ///
-/// The destination is one argv element and nothing more — the local exec has no
-/// shell — and the command is [`attach_cmd`], which carries no host text.
+/// The destination is one argv element (the local exec has no shell) and the command is [`attach_cmd`], which carries no host text.
 pub fn attach_argv(host: &str, session: &str) -> Vec<String> {
     attach_argv_with(host, &attach_cmd(session))
 }
@@ -234,12 +217,9 @@ fn kill_pattern(session: &str) -> String {
     format!("(^|/)ghostd-[^ ]* new {}($| )", regex_escape(session))
 }
 
-/// The orphan sweep as `pkill -f` receives it: [`kill_pattern`] quoted as one
-/// shell word, so the shell that runs the sweep cannot take the anchor for a
-/// parameter expansion or split the regex.
+/// The orphan sweep as `pkill -f` receives it: [`kill_pattern`] quoted as one shell word, so the sweep's shell cannot expand or split the regex.
 ///
-/// Public so a test can assert on the pattern the shell will hand `pkill`,
-/// rather than on the quoting that carries it.
+/// Public so a test can assert on the pattern `pkill` gets, not the quoting that carries it.
 pub fn sweep_pattern(session: &str) -> String {
     dquoted(&kill_pattern(session))
 }
@@ -284,20 +264,15 @@ impl SshOutcome {
 
 /// The ssh seam: every remote operation goes through one of these.
 ///
-/// It exists so a unit test can exercise the remote logic — which host, which
-/// command, which bytes — without dialing a host or killing anything. The real
-/// implementation is [`SystemSsh`]; [`testing::FakeSsh`] is the recording double
-/// the front-end's tests use.
+/// Exists so a unit test can drive the remote logic without dialing a host; [`SystemSsh`] is the real one, [`testing::FakeSsh`] the recording double.
 pub trait SshRunner: Send + Sync + 'static {
     /// Runs `cmd` on `host`, feeding `stdin` when it is given, bounded by an
     /// overall `timeout` (not just a connection timeout).
     fn run(&self, host: &str, cmd: &str, stdin: Option<&[u8]>, timeout: Duration) -> SshOutcome;
 
-    /// The program and args a pane runs to open an ssh connection, given the
-    /// `ssh` argv the front-end would run.
+    /// The program and args a pane runs to open an ssh connection, given the `ssh` argv the front-end would run.
     ///
-    /// The system runner runs `ssh` itself; a test runner substitutes a local
-    /// stand-in, so no unit test starts a real connection.
+    /// The system runner runs `ssh` itself; a test runner substitutes a local stand-in so no unit test starts a real connection.
     fn pane_command(&self, argv: &[String]) -> (String, Vec<String>) {
         ("ssh".to_string(), argv.to_vec())
     }
@@ -442,10 +417,7 @@ fn slots() -> Arc<SlotPool> {
 
 /// Opens a fresh ssh connection to `host` and kills its `session` daemon.
 ///
-/// Fire and forget: the result is reported by the daemon itself, and the caller
-/// is a key press. Runs nothing, and returns `false`, for a binding that fails
-/// [`binding_is_valid`] — a host that is not an ssh destination, or a session
-/// name that is not the one its host owns.
+/// Fire and forget; runs nothing and returns `false` for a binding that fails [`binding_is_valid`].
 pub fn spawn_kill(ssh: Arc<dyn SshRunner>, host: &str, session: &str) -> bool {
     if !binding_is_valid(host, session) {
         dbg(format!("kill {session} on {host}: refused, not a validated binding"));
@@ -493,13 +465,9 @@ fn install_cmd(arch: &str, temp: &str) -> String {
     )
 }
 
-/// Makes sure the ghostd binary for `host` is present and current in
-/// `~/.cache/ghostwave` on the remote. True when it is, or became, ready.
+/// Makes sure the ghostd binary for `host` is present and current in `~/.cache/ghostwave` on the remote.
 ///
-/// Blocking: the caller runs it on the upload thread. False covers every way it
-/// cannot be ready — a host that is not an ssh destination, no ssh, an unknown
-/// architecture, a failed or timed-out upload, or an installed binary that does
-/// not report the version just sent.
+/// Blocking (call on the upload thread). False covers any way it cannot be ready: bad host, no ssh, unknown arch, failed upload, version mismatch.
 pub fn upload_ghostd(ssh: &dyn SshRunner, host: &str) -> bool {
     if !host_is_valid(host) {
         dbg(format!("upload {host}: not an ssh destination"));
@@ -588,19 +556,16 @@ pub fn pending(tabs: &[Tab]) -> bool {
 
 /// Whether one pane owes the reconnect pass a transition.
 ///
-/// A killed pane (`Off`) owes it nothing: no attempt is spent on it and it must
-/// not keep the front-end ticking, so it is excluded before the exit state is
-/// consulted at all.
+/// A killed pane (`Off`) owes none: it is excluded before the exit state is consulted, so no attempt is spent and it cannot keep the front-end ticking.
 fn remote_pending_pane(pane: &crate::pane::Pane) -> bool {
     pane.term.remote.is_some()
         && pane.term.reconnect != ReconnectState::Off
         && (pane.term.exited.is_some() || pane.term.reconnect != ReconnectState::Idle)
 }
 
-/// Advances every dead remote pane in `tabs` through the bounded auto-reconnect
-/// state machine, and respawns the ones that are due. A pane that spends
-/// [`SSH_UPLOAD_TIMEOUT`] waiting for its host's binary goes to `Manual`, the
-/// state `Enter` connects from.
+/// Advances every dead remote pane in `tabs` through the bounded auto-reconnect state machine and respawns the ones that are due.
+///
+/// A pane that spends [`SSH_UPLOAD_TIMEOUT`] waiting for its host's binary goes to `Manual`, the state `Enter` connects from.
 pub fn reconnect_pass(
     config: &Config,
     ready: &HashSet<String>,
@@ -716,10 +681,8 @@ pub mod testing {
     use super::*;
     use std::collections::VecDeque;
 
-    /// An [`SshRunner`] that records every call and answers it from `scripted`
-    /// (one outcome per call, in order) or, once that is empty, from the first
-    /// `replies` entry whose needle is a substring of the command. The default
-    /// answer is a clean exit 0 with no output.
+    /// An [`SshRunner`] that records every call and answers it from `scripted` (one per call, in order) or, once empty, the first `replies` entry whose needle is a substring of the command.
+    /// The default answer is a clean exit 0 with no output.
     #[derive(Default)]
     pub struct FakeSsh {
         /// Every (host, command, stdin length) in call order.
@@ -808,14 +771,9 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    //! The command lines, the naming, the upload sequence, the bounded child and
-    //! the reconnect pass over a detached pane. The live-pty paths are exercised
-    //! in [`crate::app`], where the child processes are.
+    //! Covers the command lines, naming, upload sequence, bounded child and reconnect pass.
     //!
-    //! No test here dials ssh or runs `pkill`: the ssh seam is either the
-    //! recording [`testing::FakeSsh`] or a stub command run through a real POSIX
-    //! shell, and the orphan sweep's regex is checked with `grep -E`, the same
-    //! regex family `pkill -f` matches with.
+    //! The ssh seam is the recording [`testing::FakeSsh`] or a stub run through a real POSIX shell — no test dials ssh or runs `pkill`.
 
     use super::*;
     use ghostwave::term::{RemoteSpec, HOST_MAX_LEN};
@@ -1162,10 +1120,8 @@ mod tests {
     }
 
     impl StubRemote {
-        /// `version` is what the stub's `--version` prints; the stub exits
-        /// `attach_rc` from `attach` and `new_rc` from `new`, and records its argv
-        /// in `<home>/record` (`attach`), `<home>/record.new` (`new`) and one line
-        /// per `attach` in `<home>/attach.count`.
+        /// A stub ghostd: `--version` prints `version`, `attach` exits `attach_rc`, `new` exits `new_rc`.
+        /// It records its argv in `<home>/record` (attach) and `<home>/record.new` (new), one attach count line per attach.
         fn new(version: &str, attach_rc: i32, new_rc: i32) -> Option<Self> {
             use std::os::unix::fs::PermissionsExt;
 
@@ -1289,10 +1245,8 @@ mod tests {
             stub.close();
         }
 
-        // The busy shape: attach says 1 (no session *and* attached elsewhere) and
-        // `new` refuses because its probe answered Healthy. The script must keep
-        // status 1 so the pane's auto-reconnect retries, and must never report a
-        // clean exit — that would leave a live session looking like a dead one.
+        // The busy shape: attach says 1 and `new` refuses (probe Healthy), so the script must
+        // keep status 1 or the pane stops retrying, and never report a clean exit.
         let stub = StubRemote::new(&version, 1, 1).expect("the stub remote is built");
         let out = stub.run(&attach_cmd("ghostwave-prod"));
         assert_eq!(

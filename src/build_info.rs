@@ -1,9 +1,6 @@
 //! What the running binary is: its crate version and the instant it was compiled.
 //!
-//! [`BUILD_EPOCH`] is stamped by `build.rs` from the compile clock, so it reports
-//! when this crate was last compiled. A rebuild that only relinks an unchanged
-//! crate keeps the previous stamp; that is the intended reading of "when was this
-//! built", not a bug.
+//! [`BUILD_EPOCH`] is stamped by `build.rs`; a relink of an unchanged crate keeps the previous stamp.
 
 /// The crate version from `Cargo.toml` (`0.1.3`).
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -23,13 +20,8 @@ pub fn format_utc(epoch_secs: u64) -> String {
     )
 }
 
-/// When this crate was compiled, `YYYY-MM-DD HH:MM UTC`.
-///
-/// # Panics
-///
-/// Panics when [`BUILD_EPOCH`] is not a unix timestamp, which can only happen if
-/// the crate is compiled without `build.rs` running. Failing loudly is deliberate:
-/// a silent `1970-01-01` would claim the wrong build date.
+/// When this crate was compiled, `YYYY-MM-DD HH:MM UTC`. Panics when [`BUILD_EPOCH`] is not a
+/// unix timestamp, which happens only if the crate compiled without `build.rs`.
 pub fn build_date() -> String {
     format_utc(
         BUILD_EPOCH

@@ -1,8 +1,6 @@
 //! Command palette overlay widget for ghostwave's iced front-end.
 //!
-//! Provides an interactive, fuzzy-searchable modal overlay displaying available actions,
-//! keybinding shortcuts, dynamic prefix commands (`open <path>`, `ssh <host>`,
-//! `ds <host>`, `dsp <host>`, `dss <host>`), and theme selection.
+//! A fuzzy-searchable modal over actions, keybindings, prefix commands (`open`, `ssh`, `ds`, `dsp`, `dss`) and theme selection.
 
 use ghostwave::config::DurablePlacement;
 use ghostwave::keymap::Action;
@@ -469,8 +467,7 @@ pub enum PaletteAction {
 
 /// Computes a fuzzy match score between a search query and a target string.
 ///
-/// Returns `Some(score)` if the query matches as a substring or subsequence,
-/// with bonuses for prefix matches, word boundaries, and consecutive characters.
+/// `Some(score)` when the query matches as a substring or subsequence, with bonuses for prefix, word boundaries and consecutive chars.
 pub fn fuzzy_match(pattern: &str, target: &str) -> Option<i32> {
     let p_lower: Vec<char> = pattern.to_lowercase().chars().collect();
     let t_lower: Vec<char> = target.to_lowercase().chars().collect();

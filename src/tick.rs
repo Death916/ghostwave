@@ -1,7 +1,6 @@
 //! Periodic animation tick: publishes a [`Message::Tick`] on a fixed period.
 //!
-//! The subscription is iced's own timer, keyed by the period, so a change of
-//! rate re-subscribes at the new one and no thread of ours is involved.
+//! The subscription is iced's own timer keyed by the period, so a rate change re-subscribes at the new one; no thread of ours is involved.
 
 use std::time::Duration;
 

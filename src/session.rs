@@ -140,10 +140,9 @@ pub fn pane_log_path(name: &str) -> PathBuf {
     dir().join("panes").join(name)
 }
 
-/// Migrate the legacy single session.json → sessions/default.json.
+/// Migrate the legacy single session.json -> sessions/default.json.
 ///
-/// The legacy file is removed only once the new one is durably in place, so a
-/// failed migration never loses the only copy of a session.
+/// The legacy file is removed only once the new one is durably in place, so a failed migration never loses the only copy.
 fn migrate_legacy() {
     let legacy = dir().join("session.json");
     if legacy.exists() && !session_path("default").exists() {
@@ -175,9 +174,7 @@ pub enum RemoteKind {
 
 /// The remote kind of the session saved under `name`.
 ///
-/// A durable pane wins over a plain one, so a session that holds both is
-/// `Durable`. `None` when no pane is either, and for a session that does not
-/// load.
+/// A durable pane wins over a plain one, so a session holding both is `Durable`; `None` when no pane is either, or the session does not load.
 pub fn remote_kind(name: &str) -> Option<RemoteKind> {
     let session = load(name)?;
     let mut plain = false;
@@ -219,11 +216,9 @@ pub fn remote_specs(name: &str) -> Vec<(String, String)> {
     v
 }
 
-/// Every durable remote (host, daemon-session) pair across ALL saved sessions,
-/// in session-name order — the palette's inventory of durable targets.
+/// Every durable remote (host, daemon-session) pair across ALL saved sessions, in session-name order.
 ///
-/// A host bound by several sessions appears once per session; the caller
-/// dedupes by host the way the session manager's kill path does.
+/// A host bound by several sessions appears once per session; the caller dedupes by host.
 pub fn all_remote_specs() -> Vec<(String, String)> {
     let mut specs = Vec::new();
     for name in list_sessions() {
@@ -232,14 +227,9 @@ pub fn all_remote_specs() -> Vec<(String, String)> {
     specs
 }
 
-/// The saved session whose pane list holds a durable binding for `host`, by
-/// session name.
+/// The saved session whose pane list holds a durable binding for `host`, by session name.
 ///
-/// Built on [`list_sessions`] + [`remote_specs`], so the evidence is the saved
-/// session file: a session that is parked or closed still counts as bound,
-/// because there is no cross-window live pane registry. When several saved
-/// sessions bind the same host, the first in name order wins — the same order
-/// [`all_remote_specs`] reports. `None` when no saved session binds `host`.
+/// When several sessions bind the same host the first in name order wins; `None` when none binds `host`.
 pub fn session_of_host(host: &str) -> Option<String> {
     list_sessions()
         .into_iter()
@@ -368,11 +358,9 @@ enum LogMsg {
     FlushSync(std::sync::mpsc::SyncSender<()>),
 }
 
-/// Asynchronous background worker for durable session logging.
-/// Eliminates all disk write and truncation latency from the terminal UI thread.
+/// Asynchronous background worker for durable session logging, off the UI thread.
 ///
-/// [`write`](Self::write) only enqueues: the worker owns the byte count and the
-/// size cap, and truncates the log itself once the file grows past the cap.
+/// [`write`](Self::write) only enqueues; the worker owns the byte count and size cap and truncates the log itself.
 pub struct AsyncPaneLog {
     pub name: String,
     tx: Option<std::sync::mpsc::Sender<LogMsg>>,
@@ -524,10 +512,9 @@ pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
     tail
 }
 
-/// Replay a pane's logged pty output into a fresh terminal (restores the
-/// screen AND scrollback). A log over `cap_bytes` is truncated at the front
-/// BEFORE it is read, so a capped log is never pulled into memory whole.
-/// Returns the replayed bytes (caller seeds the new pane's log with them).
+/// Replays a pane's logged pty output into a fresh terminal (screen and scrollback) and returns the bytes for the caller to seed the new log.
+///
+/// A log over `cap_bytes` is truncated at the front before it is read, so a capped log is never pulled into memory whole.
 pub fn replay_pane_log(
     name: &str,
     term: &mut libghostty_vt::Terminal<'_, '_>,

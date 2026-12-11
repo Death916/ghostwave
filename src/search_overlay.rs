@@ -1,8 +1,6 @@
 //! Scrollback search bar and overlay widget for the iced front-end.
 //!
-//! Provides a compact search overlay with query input, match navigation,
-//! a case-sensitivity toggle, a match counter, and synchronization with the
-//! terminal pane search state.
+//! A compact overlay with query input, match navigation, a case-sensitivity toggle, a match counter, synced to the terminal pane's search state.
 
 use ghostwave::theme::{Rgb, Theme as GhostTheme};
 use iced::alignment;

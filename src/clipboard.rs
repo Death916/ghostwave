@@ -1,8 +1,6 @@
-//! Native in-process clipboard access via arboard (Wayland + X11) with CLI tool fallback.
+//! Native in-process clipboard via arboard (Wayland + X11), with CLI tool fallback.
 //!
-//! All `arboard` calls run on one dedicated worker thread that owns the sole [`Clipboard`];
-//! callers hand work over a channel and wait at most [`READ_TIMEOUT`] for a read reply, so a
-//! stalled clipboard owner can neither block nor deadlock the UI thread.
+//! All arboard calls run on one dedicated worker owning the sole [`Clipboard`]; callers wait at most [`READ_TIMEOUT`] for a read reply.
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};

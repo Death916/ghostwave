@@ -1,11 +1,6 @@
 //! The input path: iced key events -> keymap modes -> `Action`s -> effects.
 //!
-//! The bind table belongs to the app crate, so there is no second copy here;
-//! actions whose feature is not implemented yet raise a toast instead of acting.
-//!
-//! The focused pane decides where a key goes: a terminal takes it through the
-//! pty, while a content pane (preview, AI chat, visualizer) takes it through its
-//! own state, and a terminal-only action skips a content pane entirely.
+//! A terminal takes a key through its pty, a content pane through its own state; a terminal-only action skips a content pane.
 
 use ghostwave::keymap::{self, Action, Dispatch, KeyPress, Mode};
 use ghostwave::layout::SplitDir;
@@ -26,8 +21,7 @@ const AI_PAGE: i32 = 10;
 
 /// Resolves a key press against the bind table and applies the resulting action.
 ///
-/// `action` is the platform's own action for the event: `Press`, or `Repeat`
-/// for a repeat generated because the key is held (see [`repeat`]).
+/// `action` is the platform's own action for the event: `Press`, or `Repeat` for a held-key repeat (see [`repeat`]).
 pub fn key_press(state: &mut AppState, kp: KeyPress, action: key::Action) {
     let k = kp.key;
     let m = kp.mods;
@@ -111,12 +105,9 @@ fn prompt_mode(mode: Mode) -> bool {
     )
 }
 
-/// Keys a DISCONNECTED remote pane takes: Enter connects it, `k` kills its remote
-/// session, Esc stops the auto-reconnect loop. Every other key is swallowed —
-/// there is no process in the pane to send it to.
+/// Keys a DISCONNECTED remote pane takes: Enter connects it, `k` kills its remote session, Esc stops the auto-reconnect loop.
 ///
-/// Reports whether the key belonged to that state, which is also how the keys
-/// that follow are kept away from a pane that cannot receive them.
+/// Every other key is swallowed — there is no process to send it to — and the return says whether the key belonged to that state.
 fn remote_dead_key(state: &mut AppState, kp: &KeyPress) -> bool {
     if !state.remote_pane_disconnected() {
         return false;
@@ -232,12 +223,9 @@ pub fn key_release(state: &mut AppState, kp: KeyPress) {
     }
 }
 
-/// Hands a key to the terminal: the scratchpad while it holds the keyboard, the
-/// active pane otherwise, or every terminal in the tab when synchronised input
-/// is on.
+/// Hands a key to the terminal: the scratchpad while it holds the keyboard, the active pane otherwise, or every terminal in the tab when sync input is on.
 ///
-/// Terminals only: a content pane is neither the active terminal nor part of the
-/// broadcast, so a key never reaches one through this path.
+/// Terminals only — a content pane is never reached through this path.
 fn send(state: &mut AppState, kp: &KeyPress, action: key::Action) {
     if state.scratchpad.has_keyboard_focus() {
         if let Some(pane) = state.scratchpad.pane_handle() {
@@ -258,10 +246,7 @@ fn send(state: &mut AppState, kp: &KeyPress, action: key::Action) {
 
 /// Routes a key to the focused content pane; returns whether one took it.
 ///
-/// A terminal returns `false` here, so the terminal path is untouched; a content
-/// pane returns whether the key is one of its own. While the scratchpad holds the
-/// keyboard no content pane may take a key, even if one is focused underneath the
-/// overlay.
+/// A terminal returns `false` here; no content pane takes a key while the scratchpad holds the keyboard.
 fn content_key(state: &mut AppState, kp: &KeyPress) -> bool {
     if state.scratchpad.has_keyboard_focus() {
         return false;
@@ -371,11 +356,9 @@ fn visualizer_key(pane: &mut crate::visualizer::VisualizerPane, kp: &KeyPress) -
     }
 }
 
-/// The durable targets the command palette lists: the live panes' bindings plus
-/// every saved session's, one per host, in host order.
+/// The durable targets the command palette lists: the live panes' bindings plus every saved session's, one per host.
 ///
-/// Action path only — `AppState::live_remote_specs` takes the pane mutexes, so
-/// this must never run from a render path.
+/// Action path only — takes the pane mutexes, so it must never run from a render path.
 fn durable_targets(state: &AppState) -> Vec<(String, String)> {
     let mut specs = AppState::live_remote_specs(&state.tabs);
     specs.extend(ghostwave::session::all_remote_specs());
@@ -386,8 +369,7 @@ fn durable_targets(state: &AppState) -> Vec<(String, String)> {
 
 /// Arms whose feature is not implemented yet raise a toast instead of acting.
 ///
-/// Shared with the overlay key path in [`crate::main`], so an action reached from
-/// the palette and the same action reached from a bind have one implementation.
+/// Shared with the overlay key path in [`crate::main`], so a palette action and the same bind have one implementation.
 pub(crate) fn execute(state: &mut AppState, action: Action) {
     match action {
         Action::NewPane | Action::NewPaneDown | Action::NewPaneRight => {
@@ -633,8 +615,7 @@ fn split(state: &mut AppState, dir: SplitDir) {
 
 /// Adds a content pane beside the focused one and reports what opened.
 ///
-/// The pane takes its own cell, as a split terminal does, so nothing is
-/// replaced; a preview, an AI chat and the visualizer all arrive this way.
+/// The new pane takes its own cell, as a split terminal does; a preview, an AI chat and the visualizer all arrive this way.
 fn new_content(state: &mut AppState, content: ContentPane) {
     let label = content.label();
     state.add_content(SplitDir::Horizontal, content);
@@ -643,10 +624,7 @@ fn new_content(state: &mut AppState, content: ContentPane) {
 
 /// Re-runs a pane's own match pass and mirrors the result into the open overlay.
 ///
-/// The core recomputes search matches only inside its own render function, which this
-/// front-end never calls, so every point where the query or its options change drives
-/// the pass itself ([`crate::pane::Pane::refresh_search`]) — and the overlay that shows
-/// the count reads it back from the pane.
+/// The core recomputes matches only inside its render function, which this front-end never calls, so each query/option change drives [`crate::pane::Pane::refresh_search`].
 fn pane_search_refresh(state: &mut AppState, pane: &SharedPane) {
     let (matches, current) = {
         let mut guard = pane.lock().unwrap();
@@ -659,11 +637,9 @@ fn pane_search_refresh(state: &mut AppState, pane: &SharedPane) {
     }
 }
 
-/// Opens the scrollback search overlay and arms the focused pane's search with
-/// the overlay's query.
+/// Opens the scrollback search overlay and arms the focused pane's search with the overlay's query.
 ///
-/// Re-opening with a query already typed keeps it: the overlay is the query's
-/// owner while it is up.
+/// Re-opening with a query already typed keeps it: the overlay owns the query while it is up.
 pub(crate) fn open_search(state: &mut AppState) {
     let pane = state.input_pane();
     let overlay = state.search.get_or_insert_with(SearchState::new);
@@ -734,8 +710,7 @@ pub(crate) fn search_backspace(state: &mut AppState) {
 
 /// Steps the overlay and the focused pane's search to the next or previous match.
 ///
-/// The core's matches are viewport rows, so there is no scroll to follow: the
-/// scan and the highlight both live in the painted viewport.
+/// The core's matches are viewport rows, so there is no scroll to follow — the scan and the highlight live in the painted viewport.
 fn step_search(state: &mut AppState, forward: bool) {
     let pane = state.input_pane();
     if let Some(pane) = &pane {
@@ -796,12 +771,9 @@ fn toggle_wrap(state: &mut AppState) {
     });
 }
 
-/// Routes a scroll to the focused terminal or content pane: a terminal moves its
-/// viewport, a preview pane its own scroll offset, and any other content pane
-/// ignores it.
+/// Routes a scroll to the focused terminal or content pane: a terminal moves its viewport, a preview its scroll offset, other content panes ignore it.
 ///
-/// While the scratchpad holds the keyboard, the scroll is its terminal's, even
-/// when the pane underneath the overlay is a content pane.
+/// While the scratchpad holds the keyboard the scroll is its terminal's.
 fn scroll(
     state: &mut AppState,
     term: impl FnOnce(&mut crate::pane::Pane),
@@ -1910,8 +1882,7 @@ mod tests {
 
     /// The selection ranges the painter would see for the pane at `index`.
     ///
-    /// With `mark_clean` this also does what [`pane_canvas::paint_pane`] does at
-    /// the end of a pass: mark every row clean and settle the snapshot.
+    /// With `mark_clean` this also marks every row clean and settles the snapshot, as [`pane_canvas::paint_pane`] does at the end of a pass.
     fn ranges_of(s: &mut AppState, index: usize, mark_clean: bool) -> Vec<(u16, u16)> {
         let pane = s.pane_mut(s.active_tab, index).expect("a pane");
         let mut guard = pane.lock().unwrap();
@@ -2744,10 +2715,8 @@ mod tests {
 
         execute(&mut s, Action::ConnectSsh(TEST_HOST.to_string()));
 
-        // A session left behind by another test in this process is restored on
-        // launch, so the action either starts this session or opens the pane
-        // beside the restored one. The pane it opened is the focused one either
-        // way, which is what the assertions below are about.
+        // Another test's session may be restored on launch, so this either starts
+        // this session or opens beside the restored one; the pane opened is focused either way.
         let (tab, pane) = (s.active_tab, s.current().active);
 
         assert_eq!(s.current_session, format!("ssh-{TEST_HOST}"));

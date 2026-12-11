@@ -549,9 +549,7 @@ impl App {
 
     /// Routes a key to the open overlay, if any; returns whether one consumed it.
     ///
-    /// Overlays are exclusive: while one is up the panes are sent no key at all,
-    /// and the terminal keymap is not consulted — a key an overlay does not want
-    /// is dropped rather than falling through to the shell.
+    /// Overlays are exclusive: panes get no key while one is up, and an unwanted key is dropped rather than falling through to the shell.
     fn overlay_key(
         &mut self,
         key: &keyboard::Key,
@@ -648,10 +646,7 @@ impl App {
 
     /// Every visible float, bottom-to-top, each positioned at its own rect.
     ///
-    /// A float's pane lives in the tab (so its pty, its identity and the mouse path all
-    /// work) but has no grid cell, which is why this layer paints it: iced has no
-    /// absolute positioning, so a full-size layer carries the float at `position()` via
-    /// padding.
+    /// A float's pane lives in the tab but has no grid cell; this full-size layer carries it at `position()` via padding (iced has no absolute positioning).
     fn float_layer(&self) -> Option<Element<'_, Message>> {
         let tab = self.state.current();
         let tab_index = self.state.active_tab;
@@ -682,8 +677,7 @@ impl App {
 
     /// The scratchpad overlay, painted for every tab while it is open.
     ///
-    /// The terminal is owned by the scratchpad state, not by a tab, so this layer
-    /// never resolves a tab's `panes` and does not care which panes are open.
+    /// The terminal is owned by the scratchpad state, not a tab, so this layer never resolves a tab's `panes`.
     fn scratchpad_layer(&self) -> Option<Element<'_, Message>> {
         let scratchpad = &self.state.scratchpad;
         if !scratchpad.is_open() {
@@ -707,8 +701,7 @@ impl App {
 
     /// One overlay pane — title bar plus terminal canvas — at `pos` and `size`.
     ///
-    /// `tab_index` and `index` are only what the canvas tags its mouse events with
-    /// and logs; pty messages are routed by `pane_id` instead.
+    /// `tab_index` and `index` only tag mouse events and logs; pty messages are routed by `pane_id`.
     fn pane_layer(
         &self,
         handle: pane::SharedPane,
@@ -886,8 +879,7 @@ fn is_backspace(key: &keyboard::Key) -> bool {
 
 /// The single printable character a key event produced, if it produced one.
 ///
-/// A composed sequence (a dead-key pair, an IME pre-edit run) or a control
-/// character — Ctrl+C hands over `\u{3}` — is not text to type.
+/// A composed sequence (dead-key pair, IME pre-edit run) or a control character — Ctrl+C hands over `\u{3}` — is not text to type.
 fn typed_char(text: Option<&str>) -> Option<char> {
     let mut chars = text?.chars();
     let c = chars.next()?;

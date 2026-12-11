@@ -1,8 +1,6 @@
 //! Pane layout: a binary split tree with zellij-style stacked panes.
 //!
-//! Each tab owns a `Node` tree. Leaves reference panes by index into the
-//! tab's `Vec<Pane>`. Stacked panes (zellij `s`) share one cell; the active
-//! one is rendered.
+//! Each tab owns a `Node` tree; leaves reference panes by index into the tab's `Vec<Pane>`, and a stack's active pane is the one rendered.
 
 use serde::{Deserialize, Serialize};
 
