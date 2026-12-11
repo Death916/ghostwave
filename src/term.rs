@@ -64,11 +64,7 @@ pub struct CellDims {
 
 /// Where one kitty placement puts its image on a pane's surface.
 ///
-/// Geometry is in pane-local CSS pixels: `x`/`y` start at the terminal's text
-/// origin (the pane rect plus its padding) and are negative when the placement
-/// has partly scrolled off the top or left. `w`/`h` are the placement's rendered
-/// pixel size, which is the image's own pixel size unless the client asked for a
-/// cell grid.
+/// `x`/`y`/`w`/`h` are pane-local CSS pixels from the text origin; `x`/`y` go negative when the placement scrolls off the top or left.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PlacementBox {
     pub image_id: u32,
@@ -334,8 +330,7 @@ pub fn placeholder_runs(snapshot: &libghostty_vt::render::Snapshot<'_, '_>) -> V
 
 /// A virtual placement's image, plus the grid it was declared over.
 ///
-/// Everything here is storage state, not screen state: it stays valid until the
-/// image store changes, which [`graphics::Graphics::generation`] reports.
+/// Storage state, not screen state: valid until the image store changes.
 #[derive(Clone, Copy, Debug)]
 struct VirtualPlacement {
     image_id: u32,
@@ -666,10 +661,8 @@ fn names_a_file(token: &str, pane_dir: &str) -> bool {
     !pane_dir.is_empty() && std::path::Path::new(pane_dir).join(token).exists()
 }
 
-/// The kitty z-layer a placement's index falls in.
-///
-/// The boundaries are the protocol's: below everything, between background and
-/// text, and above text.
+/// The kitty z-layer a placement's index falls in: below everything, between
+/// background and text, or above text.
 fn layer_of(z: i32) -> Layer {
     if z < i32::MIN / 2 {
         Layer::BelowBg
@@ -691,19 +684,15 @@ pub struct PlacementRgba {
 
 /// The content stamp of a stored image, or `None` if it is no longer stored.
 ///
-/// The stamp changes when the image is retransmitted under the same id, so a
-/// texture cache keyed on it never shows stale pixels.
+/// It changes when the image is retransmitted under the same id, so caches keyed on it stay fresh.
 pub fn image_generation(term: &Terminal<'_, '_>, image_id: u32) -> Option<u64> {
     let graphics = term.kitty_graphics().ok()?;
     graphics.image(image_id)?.generation().ok()
 }
 
-/// Copy one placement's image out as RGBA8, cropped to [`PlacementBox::source`].
+/// One placement's image as RGBA8, cropped to [`PlacementBox::source`].
 ///
-/// libghostty stores decoded PNGs as RGBA, but the protocol also allows raw RGB,
-/// gray and gray-alpha payloads, so every format is widened here. `None` means
-/// the image is gone or in a format we cannot read; the pane then simply paints
-/// no image for it.
+/// RGB, gray and gray-alpha payloads are widened. `None` = image gone or unreadable.
 pub fn placement_rgba(term: &Terminal<'_, '_>, b: &PlacementBox) -> Option<PlacementRgba> {
     let graphics = term.kitty_graphics().ok()?;
     let image = graphics.image(b.image_id)?;
@@ -822,19 +811,14 @@ pub fn sanitize_host(host: &str) -> String {
 
 /// The ghostd session a durable pane binds to on `host`: `ghostwave-<host>`.
 ///
-/// This is the only source of a session name — a name stored in a session file
-/// is rederived from its host ([`RemoteSpec::rederived`]) rather than trusted.
+/// The only source of a session name; a stored name is rederived, never trusted.
 pub fn remote_session(host: &str) -> String {
     format!("{REMOTE_SESSION_PREFIX}{}", sanitize_host(host))
 }
 
-/// A durable remote session binding (ghostd). Saved with the session so
-/// restore can re-show the pane in a disconnected state.
-///
-/// `session` is derived data: it is serialized for readability and backwards
-/// compatibility, but deserialization rederives it from `host`, so a crafted
-/// session file cannot choose the name that later reaches a remote command line
-/// or a `pkill` pattern.
+/// A durable remote session binding (ghostd), saved so restore can re-show the pane
+/// disconnected. `session` is rederived from `host` on deserialization — a stored name
+/// is never trusted.
 #[derive(Serialize, Clone, Debug)]
 pub struct RemoteSpec {
     pub host: String,
@@ -851,10 +835,9 @@ impl RemoteSpec {
         }
     }
 
-    /// This binding with the session name rederived from its host.
+    /// This binding with its session name rederived from `host`.
     ///
-    /// Used wherever a binding comes from outside the process — a session file,
-    /// a hand-edited config — so nothing downstream has to trust a stored name.
+    /// Use on any binding from outside the process; nothing downstream then trusts a stored name.
     pub fn rederived(&self) -> Self {
         Self::for_host(&self.host)
     }
@@ -957,8 +940,7 @@ const COMPRESSION_IDLE_DELAY: Duration = Duration::from_secs(2);
 
 /// Schedule state for one terminal's idle scrollback compression.
 ///
-/// The library's activity token is opaque: only equality is meaningful, and it
-/// may wrap, so nothing here orders two tokens.
+/// The activity token is opaque and may wrap: only equality is meaningful.
 struct IdleCompression {
     /// The token the idle delay is measured from; `None` until first observed.
     token: Option<CompressionActivity>,
@@ -1050,10 +1032,8 @@ impl TermPane {
             .set_kitty_image_from_file_allowed(true)?
             .set_kitty_image_from_temp_file_allowed(true)?
             .set_kitty_image_from_shared_mem_allowed(true)?;
-        // Storing a kitty image needs two independent prerequisites: storage
-        // (set just above) and a PNG decoder. The decoder is process-global and
-        // must live on the thread that owns the terminals, so it is installed
-        // here, where every pane — local, remote or restored — passes through.
+        // Storing a kitty image needs storage (set just above) *and* a PNG decoder,
+        // which is process-global and must be installed here, on the terminals' thread.
         install_png_decoder_once()?;
 
         term
@@ -1508,10 +1488,8 @@ impl TermPane {
             }
             MouseEvKind::Motion => {
                 let moved = (ev.x - self.last_mouse.0).abs() > 0.5 || (ev.y - self.last_mouse.1).abs() > 0.5;
-                // Only drag while the left button is physically held. ghostty's
-                // gesture keeps left_click_count > 0 after release (for
-                // double-click timing), so gating on click_count alone makes
-                // any hover after a click extend the selection.
+                // Only drag while the left button is physically held: ghostty keeps
+                // left_click_count > 0 after release, so click_count alone would extend.
                 let in_autoscroll = ev.y < padding || ev.y > rect.h - padding;
                 if (moved || in_autoscroll)
                     && ev.button_down == Some(mouse::Button::Left)
@@ -1673,14 +1651,9 @@ impl TermPane {
         Point::Viewport(PointCoordinate { x, y })
     }
 
-    /// Detect if the cell at (row_idx, col_idx) contains a clickable URL or file path.
-    /// Returns (target_string, start_col, end_col) if found.
-    ///
-    /// An OSC 8 hyperlink on the cell wins: its target is the URI the program
-    /// declared, which need not appear in the visible text at all (`ls
-    /// --hyperlink`, links whose label is a word) and is authoritative across
-    /// wide glyphs and grapheme clusters. Bare URLs and paths in the row text
-    /// are the fallback, so they stay clickable.
+    /// The clickable target of the cell at `(row_idx, col_idx)`: `(target, start_col, end_col)`.
+    /// An OSC 8 hyperlink on the cell wins; bare URLs and paths in the row text are
+    /// the fallback.
     pub fn link_at_cell(&mut self, row_idx: u32, col_idx: u16) -> Option<(String, u16, u16)> {
         if let Some(hit) = self.osc8_link_at(row_idx, col_idx) {
             return Some(hit);
@@ -1968,10 +1941,9 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Install the PNG decoder on this thread, at most once per thread.
+/// Installs the PNG decoder on this thread, at most once per thread.
 ///
-/// Fails if this thread's first attempt failed, so a pane is never built
-/// believing PNG payloads will be accepted when they will be rejected.
+/// Fails if this thread's first attempt failed, so no pane is built expecting PNG support.
 fn install_png_decoder_once() -> Result<()> {
     PNG_DECODER_STATE.with(|state| {
         let mut state = state.borrow_mut();
@@ -2094,10 +2066,9 @@ mod tests {
         apc
     }
 
-    /// Green control, not fix evidence: storage is enabled but this test thread
-    /// has no PNG decoder, so the payload is rejected and no image is stored.
-    /// It documents *where* an unwired decoder kills `kitten icat`; the
-    /// "accepted once wired" half is `a_fresh_process_accepts_a_kitty_png`.
+    /// Storage is enabled but this thread has no PNG decoder, so the payload is
+    /// rejected and no image is stored; the "accepted once wired" half is
+    /// `a_fresh_process_accepts_a_kitty_png`.
     #[test]
     fn png_payload_is_rejected_without_a_decoder() {
         let mut term =
@@ -2121,10 +2092,9 @@ mod tests {
         );
     }
 
-    /// The wiring test: a *fresh process* builds a pane through `TermPane::new`
-    /// and must end up with the PNG stored. The decoder is process-global and
-    /// one-way, so only a re-exec can tell "installed at pane construction"
-    /// from "some earlier test in this process installed it".
+    /// A fresh process builds a pane through `TermPane::new` and must end up with
+    /// the PNG stored: the decoder is process-global and one-way, so only a
+    /// re-exec can tell pane construction installed it.
     #[test]
     fn a_fresh_process_accepts_a_kitty_png() {
         const CHILD_ENV: &str = "GHOSTWAVE_KITTY_CHILD";
@@ -2182,13 +2152,9 @@ mod tests {
         base64(&png)
     }
 
-    /// RED-first: `placement_boxes` did not exist when this test was written.
-    ///
-    /// A stored `2×2` PNG must become exactly one pane-local box carrying the
-    /// image's own pixel size, and a second `a=p` placement for the same image
-    /// must add a second box. Runs in a child process because
-    /// `install_png_decoder` is a one-way thread-local: installing it on the
-    /// test thread would poison `png_payload_is_rejected_without_a_decoder`.
+    /// A stored `2×2` PNG becomes exactly one pane-local box carrying the image's
+    /// own pixel size; a second `a=p` placement for the same image adds a second box.
+    /// Runs in a child process because `install_png_decoder` is one-way per thread.
     #[test]
     fn a_stored_placement_becomes_one_box() {
         const CHILD_ENV: &str = "GHOSTWAVE_KITTY_PLACEMENT_CHILD";
@@ -2460,12 +2426,9 @@ mod tests {
         assert!(!resp.lock().unwrap().is_empty(), "bulk probes should produce responses");
     }
 
-    /// The prime drain must process the child's EARLY output synchronously
-    /// during construction — this is what answers fish 4's startup terminal
-    /// probes inside its read timeout. Probe with an OSC 0 title (a side
-    /// effect we can read back via on_title_changed): the child prints it
-    /// immediately, and if priming works the pane's title reflects it by
-    /// the time the constructor returns.
+    /// Construction must drain the child's early output synchronously: the child
+    /// prints an OSC 0 title immediately and the pane's title reflects it by the
+    /// time the constructor returns.
     #[test]
     fn prime_drains_early_child_output() {
         let cell = CellDims { w: 10.0, h: 26.0, baseline: 20.0 };
@@ -2490,14 +2453,8 @@ mod tests {
         );
     }
 
-    /// A child that is slow to write its FIRST byte must still be drained.
-    /// Under load a shell's fork/exec runs far longer than the 60ms idle
-    /// break, and a drain that starts counting idle time before any output
-    /// has arrived gives up there and loses exactly the startup burst the
-    /// prime exists to catch (that is what made
-    /// `prime_drains_early_child_output` fail on a loaded box). Deterministic
-    /// by construction: the child sleeps 200ms before printing, an order of
-    /// magnitude past the idle window whatever the box is doing.
+    /// A child that writes its first byte after the idle window must still be
+    /// drained: idle time may not be counted before any output has arrived.
     #[test]
     fn prime_drain_waits_out_a_slow_first_write() {
         let cell = CellDims { w: 10.0, h: 26.0, baseline: 20.0 };
@@ -2522,10 +2479,9 @@ mod tests {
         );
     }
 
-    /// A font query arriving on the pane's inbound path is answered with the
-    /// family the app is configured to use, in the terminator the query used.
-    /// Feeds the same `scan_queries` entry point both live hook points
-    /// (`TermPane::poll_pty`, `Pane::ingest`) call.
+    /// A font query on the pane's inbound path is answered with the app's
+    /// configured family, in the terminator the query used; drives the same
+    /// `scan_queries` entry both live hooks call.
     #[test]
     fn pane_answers_the_font_query() {
         let cell = CellDims { w: 10.0, h: 26.0, baseline: 20.0 };
@@ -2907,12 +2863,8 @@ mod tests {
         out
     }
 
-    /// The 0.2.2 shape: an OSC 52 write with an empty payload carries no
-    /// representations, and the crate must hand us an empty iterator instead of
-    /// a zero-length slice over a NULL pointer (the 0.2.1 UB, upstream #74).
-    ///
-    /// This pins the behaviour. It cannot demonstrate the absence of UB — that
-    /// needs Miri, which is not part of this toolchain.
+    /// An OSC 52 write with an empty payload yields an empty iterator, never a
+    /// zero-length slice over a NULL pointer (the 0.2.1 UB).
     #[test]
     fn paste_of_empty_osc52_payload_does_not_panic() {
         let mut term =
@@ -2956,10 +2908,9 @@ mod tests {
         assert_eq!(writes.lock().unwrap().as_slice(), ["hello".to_string()]);
     }
 
-    /// Compression is supported on this target and does not disturb the logical
-    /// contents: the oldest surviving scrollback row and the newest row both
-    /// read back unchanged after a full pass. This is the test that proves the
-    /// feature works on this build instead of being silently unsupported.
+    /// Compression is supported on this target and leaves the logical contents
+    /// intact: the oldest surviving scrollback row and the newest row read back
+    /// unchanged after a full pass.
     #[test]
     fn compression_returns_complete_and_keeps_scrollback() {
         let mut term = Terminal::new(TerminalOptions {
