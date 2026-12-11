@@ -569,7 +569,7 @@ pub(crate) fn execute(state: &mut AppState, action: Action) {
         }
         Action::OpenCommandBar => {
             state.palette = Some(crate::palette::PaletteState::with_durables(
-                crate::palette::default_items(&ghostwave::theme::names()),
+                crate::palette::default_items(&ghostwave::theme::palette_names()),
                 durable_targets(state),
                 state.config.remote.durable_ssh_placement,
             ));

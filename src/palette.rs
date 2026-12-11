@@ -795,7 +795,7 @@ pub fn view<'a>(state: &'a PaletteState, theme: &GhostTheme) -> Element<'a, Pale
 
 /// Builds the default action inventory for ghostwave, populated with theme choices.
 pub fn default_inventory() -> Vec<PaletteItem> {
-    default_items(&ghostwave::theme::names())
+    default_items(&ghostwave::theme::palette_names())
 }
 
 /// Builds the action inventory for ghostwave with explicitly configured theme choices.

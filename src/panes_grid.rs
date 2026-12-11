@@ -553,23 +553,19 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
         let metrics = cell_metrics(frames, focused);
         let (label_fg, band_bg) = label_band_colors(focused, &theme);
         let body: Element<'a, Message> = match entry {
-            Some(PaneEntry::Term(handle)) => container(
-                Canvas::new(PaneCanvas {
-                    tab: tab_index,
-                    pane: index.unwrap_or_default(),
-                    pane_id: entry.map(|entry| entry.id()).unwrap_or(PaneId(0)),
-                    handle: handle.clone(),
-                    cell,
-                    font_px,
-                    padding,
-                    scale,
-                    tracking: index.is_some_and(|index| mouse_tracking.contains(&index)),
-                    focused,
-                    theme,
-                })
-                .width(Fill)
-                .height(Fill),
-            )
+            Some(PaneEntry::Term(handle)) => container(Element::new(PaneCanvas {
+                tab: tab_index,
+                pane: index.unwrap_or_default(),
+                pane_id: entry.map(|entry| entry.id()).unwrap_or(PaneId(0)),
+                handle: handle.clone(),
+                cell,
+                font_px,
+                padding,
+                scale,
+                tracking: index.is_some_and(|index| mouse_tracking.contains(&index)),
+                focused,
+                theme,
+            }))
             .padding(metrics.padding)
             .into(),
             Some(PaneEntry::Content(content)) => content_body(content, metrics.padding, theme),
@@ -742,34 +738,65 @@ pub struct PaneCanvas {
     pub theme: GhostTheme,
 }
 
-impl<Renderer> canvas::Program<Message, Theme, Renderer> for PaneCanvas
+impl<Renderer> iced::advanced::Widget<Message, Theme, Renderer> for PaneCanvas
 where
-    Renderer: iced::advanced::graphics::geometry::Renderer,
+    Renderer: iced::advanced::Renderer
+        + iced::advanced::text::Renderer<Font = Font>
+        + iced::advanced::image::Renderer<Handle = iced::widget::image::Handle>,
 {
-    type State = CanvasState;
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(
+        &mut self,
+        _tree: &mut iced::advanced::widget::Tree,
+        _renderer: &Renderer,
+        limits: &iced::advanced::layout::Limits,
+    ) -> iced::advanced::layout::Node {
+        iced::advanced::layout::Node::new(limits.max())
+    }
+
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<CanvasState>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(CanvasState::default())
+    }
 
     fn update(
-        &self,
-        state: &mut Self::State,
-        event: &Event,
-        bounds: Rectangle,
+        &mut self,
+        tree: &mut iced::advanced::widget::Tree,
+        event: &iced::Event,
+        layout: iced::advanced::Layout<'_>,
         cursor: mouse::Cursor,
-    ) -> Option<Action<Message>> {
+        _renderer: &Renderer,
+        _clipboard: &mut dyn iced::advanced::Clipboard,
+        shell: &mut iced::advanced::Shell<'_, Message>,
+        _viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_mut::<CanvasState>();
+        let bounds = layout.bounds();
         match event {
-            Event::Mouse(mouse::Event::ButtonPressed(button)) => {
+            iced::Event::Mouse(mouse::Event::ButtonPressed(button)) => {
                 let point = cursor.position_over(bounds);
                 debug_mouse("press", self.pane, Some(*button), state, bounds, point);
-                let point = point?;
-                let pressed = pane_canvas::vt_button(*button)?;
+                let Some(point) = point else {
+                    return;
+                };
+                let Some(pressed) = pane_canvas::vt_button(*button) else {
+                    return;
+                };
                 state.press(*button);
-                Some(Action::publish(self.mouse_message(
+                shell.publish(self.mouse_message(
                     point,
                     bounds,
                     MouseEvKind::Press(pressed),
                     state,
-                )))
+                ));
             }
-            Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+            iced::Event::Mouse(mouse::Event::ButtonReleased(button)) => {
                 let owned = state.any_pressed();
                 state.release(*button);
                 let point = cursor.position();
@@ -782,42 +809,50 @@ where
                     point,
                 );
                 if !owned {
-                    return None;
+                    return;
                 }
-                let released = pane_canvas::vt_button(*button)?;
-                Some(Action::publish(self.mouse_message(
-                    clamp_into(bounds, point?),
+                let Some(released) = pane_canvas::vt_button(*button) else {
+                    return;
+                };
+                let Some(point) = point else {
+                    return;
+                };
+                shell.publish(self.mouse_message(
+                    clamp_into(bounds, point),
                     bounds,
                     MouseEvKind::Release(released),
                     state,
-                )))
+                ));
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. }) => {
+            iced::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let point = cursor.position();
                 if state.any_pressed() {
                     debug_mouse("motion:drag", self.pane, None, state, bounds, point);
-                    let point = clamp_into(bounds, point?);
-                    return Some(Action::publish(self.mouse_message(
-                        point,
+                    let Some(point) = point else {
+                        return;
+                    };
+                    shell.publish(self.mouse_message(
+                        clamp_into(bounds, point),
                         bounds,
                         MouseEvKind::Motion,
                         state,
-                    )));
+                    ));
+                    return;
                 }
                 if !self.tracking || cursor.position_over(bounds).is_none() {
                     debug_mouse("motion:dropped", self.pane, None, state, bounds, point);
-                    return None;
+                    return;
                 }
                 debug_mouse("motion", self.pane, None, state, bounds, point);
-                Some(Action::publish(self.mouse_message(
-                    point?,
-                    bounds,
-                    MouseEvKind::Motion,
-                    state,
-                )))
+                let Some(point) = point else {
+                    return;
+                };
+                shell.publish(self.mouse_message(point, bounds, MouseEvKind::Motion, state));
             }
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                let point = cursor.position_over(bounds)?;
+            iced::Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let Some(point) = cursor.position_over(bounds) else {
+                    return;
+                };
                 let line_step = (self.cell.h as f32).max(1.0);
                 let dy = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => *y,
@@ -831,28 +866,30 @@ where
                     }
                 };
                 if dy == 0.0 {
-                    return None;
+                    return;
                 }
-                Some(Action::publish(self.mouse_message(
+                shell.publish(self.mouse_message(
                     point,
                     bounds,
                     MouseEvKind::Wheel(dy),
                     state,
-                )))
+                ));
             }
-            _ => None,
+            _ => {}
         }
     }
 
     fn draw(
         &self,
-        _state: &Self::State,
-        renderer: &Renderer,
+        _tree: &iced::advanced::widget::Tree,
+        renderer: &mut Renderer,
         _theme: &Theme,
-        bounds: Rectangle,
+        _style: &iced::advanced::renderer::Style,
+        layout: iced::advanced::Layout<'_>,
         _cursor: mouse::Cursor,
-    ) -> Vec<<Renderer as iced::advanced::graphics::geometry::Renderer>::Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
+        _viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
         let mut guard = self.handle.lock().unwrap();
 
         guard.last_bounds = Some(bounds);
@@ -860,24 +897,29 @@ where
             bounds_to_cols_rows(bounds.width, bounds.height, self.cell, self.padding);
         guard.resize(cols, rows, self.cell);
 
-        let pane_rect = snap_to_device(bounds, self.scale);
+        let local_rect = snap_to_device(bounds, self.scale);
+        let pane_rect = Rectangle::new(
+            Point::new(bounds.x + local_rect.x, bounds.y + local_rect.y),
+            local_rect.size(),
+        );
 
         // The paint stats (fill_text per paint) are only read by the render
         // test; production drops them.
-        let _ = pane_canvas::paint_pane(
-            &mut frame,
-            &mut guard,
-            pane_rect,
-            self.cell,
-            self.padding,
-            self.scale,
-            self.font_px,
-            ui_fonts::primary(),
-            &self.theme,
-            self.focused,
-        );
+        renderer.with_layer(bounds, |r| {
+            let _ = pane_canvas::paint_pane(
+                r,
+                &mut guard,
+                pane_rect,
+                self.cell,
+                self.padding,
+                self.scale,
+                self.font_px,
+                ui_fonts::primary(),
+                &self.theme,
+                self.focused,
+            );
+        });
         guard.dirty = false;
-        vec![frame.into_geometry()]
     }
 }
 
@@ -1777,7 +1819,6 @@ mod pixel_probe {
     use ghostwave::term::TermPane;
     use iced::advanced::widget::Tree;
     use iced::advanced::{renderer, Layout};
-    use iced::widget::Canvas;
     use std::sync::{Arc, Mutex};
 
     /// The cell geometry the probe paints at: whole numbers, so one cell's
@@ -1838,7 +1879,7 @@ mod pixel_probe {
         scale: f32,
     ) -> Element<'a, Message, Theme, iced_tiny_skia::Renderer> {
         let pane_id = pane.lock().unwrap().id;
-        let canvas = Canvas::new(PaneCanvas {
+        let canvas = Element::new(PaneCanvas {
             tab: 0,
             pane: 0,
             pane_id,
@@ -1850,9 +1891,7 @@ mod pixel_probe {
             tracking: false,
             focused: true,
             theme: theme(),
-        })
-        .width(Fill)
-        .height(Fill);
+        });
         container(canvas)
             .padding(CELL_PAD)
             .width(Fill)
