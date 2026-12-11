@@ -97,6 +97,14 @@ impl SearchState {
         }
     }
 
+    /// Whether `(row, col)` lies in the active match — the one at [`Self::current`].
+    #[inline]
+    pub fn is_active_match(&self, row: u32, col: u16) -> bool {
+        self.matches
+            .get(self.current)
+            .is_some_and(|m| m.row == row && col >= m.col_start && col < m.col_end)
+    }
+
     /// Whether any match starts on `row`; matches are sorted by row, so one
     /// binary search answers it.
     #[inline]
@@ -126,11 +134,21 @@ impl SearchState {
             let mut col = 0u16;
             let mut chars: Vec<(char, u16)> = Vec::with_capacity(128);
             let mut it = cell_it.update(row)?;
+            let mut after_wide = false;
             while let Some(cell) = it.next() {
                 cell_text.clear();
                 cell.graphemes_utf8(&mut cell_text)?;
-                for c in cell_text.chars() {
-                    chars.push((c, col));
+                if cell_text.is_empty() {
+                    if !after_wide {
+                        chars.push((' ', col));
+                    }
+                    after_wide = false;
+                } else {
+                    let cps: Vec<char> = cell_text.chars().collect();
+                    for &c in &cps {
+                        chars.push((c, col));
+                    }
+                    after_wide = libghostty_vt::unicode::grapheme_width(&cps).1 == 2;
                 }
                 col += 1;
             }
@@ -201,6 +219,61 @@ fn is_word_boundary(text: &str, start: usize, end: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libghostty_vt::render::{RenderState, RowIterator};
+    use libghostty_vt::{Terminal, TerminalOptions};
+
+    /// Every match the engine finds in one viewport of `text`.
+    fn search_viewport(text: &str, query: &str, whole_word: bool) -> Vec<Match> {
+        let mut term = Terminal::new(TerminalOptions {
+            cols: 40,
+            rows: 4,
+            max_scrollback: 256,
+        })
+        .expect("a headless terminal");
+        term.vt_write(text.as_bytes());
+        let mut render_state = RenderState::new().expect("render state");
+        let snapshot = render_state.update(&term).expect("snapshot");
+        let mut row_it = RowIterator::new().expect("row iterator");
+        let mut rows = row_it.update(&snapshot).expect("rows");
+        let mut search = SearchState {
+            case_sensitive: true,
+            whole_word,
+            ..Default::default()
+        };
+        search.set_query(query.to_string());
+        search.run_on_rows(&mut rows).expect("search pass");
+        search.matches
+    }
+
+    /// A blank cell is one column, not zero: a query must not read across it, and
+    /// `whole_word` must see it as a separator.
+    #[test]
+    fn search_does_not_match_across_blank_cells() {
+        assert!(
+            search_viewport("foo     bar\r\n", "foobar", false).is_empty(),
+            "written spaces are cells of their own"
+        );
+
+        // A cursor jump leaves cells with no grapheme at all; the query must not
+        // read across those either.
+        let across = search_viewport("foo\x1b[10Gbar\r\n", "foobar", false);
+        assert!(
+            across.is_empty(),
+            "a query must not span the blank cells between foo and bar: {across:?}"
+        );
+
+        let word = search_viewport("foo\x1b[10Gbar\r\n", "foo", true);
+        assert_eq!(
+            word.len(),
+            1,
+            "whole-word `foo` is followed by a blank cell, so it is a match: {word:?}"
+        );
+        assert_eq!(
+            search_viewport("foo     bar\r\n", "foo", true).len(),
+            1,
+            "whole-word `foo` is followed by a written space"
+        );
+    }
 
     #[test]
     fn whole_word_boundary() {

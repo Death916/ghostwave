@@ -460,13 +460,14 @@ fn row_is_dirty(row: &libghostty_vt::render::RowIteration<'_, '_>) -> bool {
 
 /// A fingerprint of the state that decides which cells are highlighted: search
 /// repaints cells without touching the terminal, so a cached row must be thrown
-/// away when any of it changes.
+/// away when any of it changes — `current` included, since it moves the active match.
 fn search_fingerprint(search: &ghostwave::search::SearchState) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     search.active.hash(&mut hasher);
     search.query.hash(&mut hasher);
     search.matches.hash(&mut hasher);
+    search.current.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -532,6 +533,7 @@ where
     let pane_id = pane.id;
     let debug = std::env::var_os("GHOST_ICED_DEBUG").is_some();
     let debug_cursor = std::env::var_os("GHOSTWAVE_DEBUG_CURSOR").is_some();
+    pane.refresh_search();
     let Pane { term, scratch, .. } = pane;
     let mut selected_cells = 0usize;
     let crate::pane::RenderScratch {
@@ -541,6 +543,7 @@ where
         images,
         rows: row_cache,
         placements,
+        ..
     } = scratch;
 
     let cw = cell.w;
@@ -769,7 +772,8 @@ where
             }
 
             let selected = sel_range.is_some_and(|(c0, c1)| col_idx >= c0 && col_idx <= c1);
-            let matched = term.search.contains(row_idx, col_idx);
+            let active_match = term.search.is_active_match(row_idx, col_idx);
+            let matched = active_match || term.search.contains(row_idx, col_idx);
             if selected {
                 selected_cells += 1;
             }
@@ -777,7 +781,11 @@ where
             let baseline_y = y + cell.baseline;
             let fill = if matched {
                 fg = rgb(theme.bg);
-                Some(match_band)
+                Some(if active_match {
+                    rgb(theme.frame_active)
+                } else {
+                    match_band
+                })
             } else if selected {
                 Some(band)
             } else {

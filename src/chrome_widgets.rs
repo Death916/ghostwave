@@ -7,7 +7,7 @@
 use ghostwave::theme::{STATUS_BAR_H, TAB_BAR_H};
 use ghostwave::theme::{Rgb, Theme as GhostTheme};
 use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
-use iced::widget::{container, mouse_area, row, text, text_input, Canvas};
+use iced::widget::{container, mouse_area, row, scrollable, text, text_input, Canvas};
 use iced::{
     alignment, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Theme,
 };
@@ -127,8 +127,11 @@ pub fn tab_bar<'a>(
         if is_active && rename_target.is_some() {
             let draft = rename_target.unwrap_or_default();
             let input = text_input("Tab name", draft)
+                .id("tab_rename_input")
                 .size(TAB_LABEL_PX)
                 .font(ui_fonts::primary())
+                .on_input(Message::RenameInput)
+                .on_submit(Message::RenameConfirm)
                 .padding(Padding {
                     top: 2.0,
                     bottom: 2.0,
@@ -186,11 +189,13 @@ pub fn tab_bar<'a>(
             let chip_content = container(
                 text(display_text)
                     .size(TAB_LABEL_PX)
+                    .wrapping(iced::widget::text::Wrapping::None)
                     .color(text_color)
                     .font(ui_fonts::primary()),
             )
             .width(Length::Fixed(TAB_CHIP_W))
             .height(Length::Fixed(TAB_BAR_H))
+            .clip(true)
             .align_left(Length::Fill)
             .center_y(Length::Fill)
             .padding(Padding {
@@ -214,7 +219,9 @@ pub fn tab_bar<'a>(
         .height(Length::Fixed(TAB_BAR_H))
         .align_y(alignment::Vertical::Center);
 
-    container(chips_row)
+    let chips_scroll = scrollable(chips_row).horizontal();
+
+    container(chips_scroll)
         .width(Length::Fill)
         .height(Length::Fixed(TAB_BAR_H))
         .style(move |_| container::Style {

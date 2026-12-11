@@ -1,8 +1,8 @@
 //! Scrollback search bar and overlay widget for the iced front-end.
 //!
 //! Provides a compact search overlay with query input, match navigation,
-//! regular-expression and case-sensitivity toggles, match counters, and
-//! synchronization with the terminal pane search state.
+//! a case-sensitivity toggle, a match counter, and synchronization with the
+//! terminal pane search state.
 
 use ghostwave::theme::{Rgb, Theme as GhostTheme};
 use iced::alignment;
@@ -19,8 +19,6 @@ pub enum SearchMessage {
     QueryChanged(String),
     /// Toggles case-sensitivity for matching.
     ToggleCaseSensitive,
-    /// Toggles regular-expression matching mode.
-    ToggleRegex,
     /// Navigates to the previous match in the scrollback.
     PrevMatch,
     /// Navigates to the next match in the scrollback.
@@ -38,8 +36,6 @@ pub struct SearchState {
     pub match_index: usize,
     /// Total number of matches discovered.
     pub total_matches: usize,
-    /// Whether regular-expression matching is active.
-    pub regex: bool,
     /// Whether case-sensitive matching is active.
     pub case_sensitive: bool,
 }
@@ -50,7 +46,6 @@ impl Default for SearchState {
             query: String::new(),
             match_index: 0,
             total_matches: 0,
-            regex: false,
             case_sensitive: false,
         }
     }
@@ -79,11 +74,6 @@ impl SearchState {
             self.query = q;
             self.match_index = 0;
         }
-    }
-
-    /// Toggles the regular-expression search flag.
-    pub fn toggle_regex(&mut self) {
-        self.regex = !self.regex;
     }
 
     /// Toggles the case-sensitive search flag.
@@ -221,7 +211,6 @@ impl SearchState {
         match message {
             SearchMessage::QueryChanged(q) => self.set_query(q),
             SearchMessage::ToggleCaseSensitive => self.toggle_case_sensitive(),
-            SearchMessage::ToggleRegex => self.toggle_regex(),
             SearchMessage::NextMatch => self.next_match(),
             SearchMessage::PrevMatch => self.prev_match(),
             SearchMessage::Close => self.clear(),
@@ -243,12 +232,6 @@ impl SearchState {
             }
             SearchMessage::ToggleCaseSensitive => {
                 self.toggle_case_sensitive();
-                if let Some(t) = term {
-                    self.sync_to_term(t);
-                }
-            }
-            SearchMessage::ToggleRegex => {
-                self.toggle_regex();
                 if let Some(t) = term {
                     self.sync_to_term(t);
                 }
@@ -302,20 +285,10 @@ pub enum OverlayPosition {
     BottomRight,
 }
 
-/// Translates keyboard events into search actions when the search overlay is active.
-///
-/// Supported shortcuts:
-/// - `Esc`: closes the overlay ([`SearchMessage::Close`])
-/// - `Enter`: navigates to the next match ([`SearchMessage::NextMatch`])
-/// - `Shift + Enter`: navigates to the previous match ([`SearchMessage::PrevMatch`])
-/// - `Up Arrow`: navigates to the previous match ([`SearchMessage::PrevMatch`])
-/// - `Down Arrow`: navigates to the next match ([`SearchMessage::NextMatch`])
-/// - `Alt + c` or `Ctrl + c`: toggles case sensitivity ([`SearchMessage::ToggleCaseSensitive`])
-/// - `Alt + r` or `Ctrl + r`: toggles regex mode ([`SearchMessage::ToggleRegex`])
-pub fn handle_key(
-    key: &Key,
-    modifiers: Modifiers,
-) -> Option<SearchMessage> {
+/// Translates a key pressed while the overlay owns the keyboard: `Esc` closes,
+/// `Enter`/`Down` step forward, `Shift+Enter`/`Up` step back, `Alt+C` toggles case.
+/// `Ctrl+C` is left unbound so it still reaches the pane's copy.
+pub fn handle_key(key: &Key, modifiers: Modifiers) -> Option<SearchMessage> {
     match key.as_ref() {
         Key::Named(Named::Escape) => Some(SearchMessage::Close),
         Key::Named(Named::Enter) => {
@@ -327,15 +300,8 @@ pub fn handle_key(
         }
         Key::Named(Named::ArrowUp) => Some(SearchMessage::PrevMatch),
         Key::Named(Named::ArrowDown) => Some(SearchMessage::NextMatch),
-        Key::Character(c) => {
-            let is_alt_or_ctrl = modifiers.alt() || modifiers.control();
-            if is_alt_or_ctrl && (c == "c" || c == "C") {
-                Some(SearchMessage::ToggleCaseSensitive)
-            } else if is_alt_or_ctrl && (c == "r" || c == "R") {
-                Some(SearchMessage::ToggleRegex)
-            } else {
-                None
-            }
+        Key::Character(c) if modifiers.alt() && (c == "c" || c == "C") => {
+            Some(SearchMessage::ToggleCaseSensitive)
         }
         _ => None,
     }
@@ -356,7 +322,7 @@ pub fn search_bar<'a>(state: &'a SearchState, theme: &GhostTheme) -> Element<'a,
     let theme = *theme;
     let font = crate::ui_fonts::primary();
 
-    let input = text_input("Search scrollback...", &state.query)
+    let input = text_input("Search viewport...", &state.query)
         .on_input(SearchMessage::QueryChanged)
         .on_submit(SearchMessage::NextMatch)
         .width(Length::Fixed(190.0))
@@ -441,52 +407,6 @@ pub fn search_bar<'a>(state: &'a SearchState, theme: &GhostTheme) -> Element<'a,
     .on_press(SearchMessage::ToggleCaseSensitive)
     .style(move |_theme, status| {
         let is_active = state.case_sensitive;
-        let (bg, fg, border_color) = if is_active {
-            (
-                to_color(theme.frame_active),
-                to_color(theme.bg),
-                to_color(theme.frame_active),
-            )
-        } else {
-            match status {
-                button::Status::Hovered => (
-                    with_alpha(theme.frame, 0.3),
-                    to_color(theme.fg),
-                    to_color(theme.frame_active),
-                ),
-                _ => (
-                    to_color(theme.bg),
-                    to_color(theme.tab_inactive_text),
-                    to_color(theme.frame),
-                ),
-            }
-        };
-        button::Style {
-            background: Some(Background::Color(bg)),
-            text_color: fg,
-            border: Border {
-                color: border_color,
-                width: 1.0,
-                radius: 3.0.into(),
-            },
-            ..button::Style::default()
-        }
-    });
-
-    let regex_btn = button(
-        text(".*")
-            .size(11.0)
-            .font(font),
-    )
-    .padding(Padding {
-        top: 2.0,
-        right: 6.0,
-        bottom: 2.0,
-        left: 6.0,
-    })
-    .on_press(SearchMessage::ToggleRegex)
-    .style(move |_theme, status| {
-        let is_active = state.regex;
         let (bg, fg, border_color) = if is_active {
             (
                 to_color(theme.frame_active),
@@ -641,7 +561,6 @@ pub fn search_bar<'a>(state: &'a SearchState, theme: &GhostTheme) -> Element<'a,
             input.into(),
             counter.into(),
             case_btn.into(),
-            regex_btn.into(),
             prev_btn.into(),
             next_btn.into(),
             close_btn.into(),
@@ -750,24 +669,18 @@ mod tests {
     }
 
     #[test]
-    fn regex_toggle() {
+    fn case_sensitivity_toggle() {
         let mut s = SearchState::new();
-        assert!(!s.regex);
-
-        s.toggle_regex();
-        assert!(s.regex);
-
-        s.toggle_regex();
-        assert!(!s.regex);
-
-        s.update(SearchMessage::ToggleRegex);
-        assert!(s.regex);
-
         assert!(!s.case_sensitive);
+
         s.toggle_case_sensitive();
         assert!(s.case_sensitive);
-        s.update(SearchMessage::ToggleCaseSensitive);
+
+        s.toggle_case_sensitive();
         assert!(!s.case_sensitive);
+
+        s.update(SearchMessage::ToggleCaseSensitive);
+        assert!(s.case_sensitive);
     }
 
     #[test]
@@ -841,7 +754,6 @@ mod tests {
             query: "fn main".to_string(),
             match_index: 0,
             total_matches: 0,
-            regex: false,
             case_sensitive: true,
         };
 
@@ -909,8 +821,21 @@ mod tests {
         );
 
         assert_eq!(
+            handle_key(&Key::Character("c".into()), Modifiers::CTRL),
+            None,
+            "Ctrl+C must reach the pane's copy, not the case toggle"
+        );
+
+        assert_eq!(
             handle_key(&Key::Character("r".into()), Modifiers::CTRL),
-            Some(SearchMessage::ToggleRegex)
+            None,
+            "the regex toggle is gone, so Ctrl+R binds nothing"
+        );
+
+        assert_eq!(
+            handle_key(&Key::Character("r".into()), Modifiers::ALT),
+            None,
+            "neither does Alt+R"
         );
 
         assert_eq!(
@@ -925,7 +850,6 @@ mod tests {
             query: "needle".to_string(),
             match_index: 0,
             total_matches: 4,
-            regex: true,
             case_sensitive: false,
         };
         let theme = THEMES[0];
