@@ -1,12 +1,6 @@
 //! iced-side session state: each tab's pane grid, its panes, and their geometry.
-//!
-//! A tab's [`pane_grid::State`] is its layout authority — splits, ratios, cells,
-//! where the focus sits and which pane is zoomed all live there, and every pane's
-//! bounds are read back from it rather than derived a second time.
-//!
-//! Inside a tab a pane is addressed by its index into [`Tab::panes`], which is
-//! never reused (a closed pane leaves a tombstone). Anything that can outlive a
-//! tab — pty output, exit notices — is addressed by [`PaneId`].
+//! A tab's [`pane_grid::State`] is the layout authority. Panes are addressed by
+//! their never-reused index in [`Tab::panes`], or by [`PaneId`] once outliving a tab.
 
 use std::sync::{Arc, Mutex};
 
@@ -39,10 +33,8 @@ const REMOTE_ROWS: u16 = 30;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-/// One cell of a tab's grid: the panes sharing it.
-///
-/// One pane is a plain pane; several are a zellij-style stack, `active` naming
-/// the member that is drawn and typed into.
+/// One cell of a tab's grid: the panes sharing it. One pane is a plain pane;
+/// several are a stack, `active` naming the member that is drawn and typed into.
 #[derive(Clone, Debug)]
 pub struct GridPane {
     pub panes: Vec<PaneId>,
@@ -216,10 +208,9 @@ impl Tab {
         }
     }
 
-    /// Leaves the slot of the pane with identity `id` empty.
-    ///
-    /// Dropping the last handle to a pane closes its pty child and stops its
-    /// bridge thread; the slot itself stays, so no later pane takes its index.
+    /// Leaves the slot of the pane with identity `id` empty: dropping the last handle
+    /// closes its pty child and stops its bridge thread, while the slot stays, so no
+    /// later pane takes its index.
     fn tombstone(&mut self, id: PaneId) {
         if let Some(index) = self.index_of(id) {
             self.panes[index] = None;
@@ -243,10 +234,8 @@ impl Tab {
         self.push_entry(entry)
     }
 
-    /// Adds a pane beside the focused one, in its own cell, and focuses it.
-    ///
-    /// The new cell takes the `b` side of the split, which is the side the
-    /// direction names: right of a horizontal split, below a vertical one.
+    /// Adds a pane beside the focused one, in its own cell, and focuses it. The new
+    /// cell takes the `b` side: right of a horizontal split, below a vertical one.
     fn add_split(&mut self, dir: SplitDir, id: PaneId, entry: PaneEntry) -> usize {
         let Some(target) = self.focused() else {
             return self.repopulate(id, entry);
@@ -284,10 +273,8 @@ impl Tab {
         Some((gone, next))
     }
 
-    /// Closes the focused pane; the last pane of a tab is never closed.
-    ///
-    /// The panes of a stack share one cell, so a stack loses one member and keeps
-    /// its cell. Returns whether the grid changed.
+    /// Closes the focused pane; the last pane of a tab is never closed, and a stack
+    /// loses one member and keeps its cell. Returns whether the grid changed.
     fn close_focused(&mut self) -> bool {
         if self.panes.iter().filter(|pane| pane.is_some()).count() <= 1 {
             return false;
@@ -314,13 +301,9 @@ impl Tab {
         true
     }
 
-    /// Takes the focused pane out of the tab: its cell collapses, or — in a
-    /// stack — keeps its other members. The vacated slot is tombstoned. `None`
-    /// when the tab holds no live pane.
-    ///
-    /// A tab whose only cell is closed here keeps that cell without a pane, the
-    /// same way the layout crate's tree keeps its empty sentinel: the tab stays
-    /// until something is split into it.
+    /// Takes the focused pane out of the tab: its cell collapses, or a stack keeps
+    /// its other members, and the vacated slot is tombstoned. `None` when the tab
+    /// holds no live pane; the tab itself and its empty cell stay.
     fn take_focused(&mut self) -> Option<(PaneId, PaneEntry)> {
         if let Some((gone, next)) = self.pop_focused_stack() {
             if let Some(id) = next {
@@ -437,12 +420,9 @@ pub enum TickRate {
     Off,
 }
 
-/// Reports one upload's outcome to the front-end exactly once.
-///
-/// The upload runs on a detached thread, so the result has to arrive even when
-/// the upload itself panics: a count that never comes back would pin the
-/// front-end at the slow tick forever. The send happens once, from [`Self::report`]
-/// or, failing that, from `Drop`.
+/// Reports one upload's outcome to the front-end exactly once, even when the
+/// upload thread panics: the send happens from [`Self::report`] or, failing that,
+/// from `Drop`.
 struct UploadReport {
     host: String,
     tx: std::sync::mpsc::Sender<crate::remote::UploadResult>,
@@ -537,11 +517,8 @@ impl AppState {
         Ok(state)
     }
 
-    /// Refreshes dynamic process and directory titles across all panes in all tabs.
-    ///
-    /// Terminals only: a content pane has no process and no working directory.
-    /// Polling a pane's process costs a `/proc` walk per pane, so the pass runs
-    /// at most once per [`TITLE_REFRESH_PERIOD`], whatever the tick rate.
+    /// Refreshes dynamic process and directory titles across all terminals in all
+    /// tabs, at most once per [`TITLE_REFRESH_PERIOD`]. Content panes are skipped.
     pub fn refresh_titles(&mut self) {
         if self.config.dynamic_title == crate::ui_config::DynamicTitleMode::Off {
             return;
@@ -565,11 +542,8 @@ impl AppState {
     }
 
     /// The directory a new pane opens in: the focused pane's live working
-    /// directory, or `None` when there is none, which leaves the shell in the
-    /// app's own directory.
-    ///
-    /// The pane is read with `try_lock`, so the spawn path never waits on a lock
-    /// a caller may already hold.
+    /// directory, or `None` to leave the shell in the app's own directory. Read
+    /// with `try_lock`, so a spawn never waits on a held lock.
     pub(crate) fn spawn_cwd(&self) -> Option<String> {
         let tab = self.tabs.get(self.active_tab)?;
         let pane = tab.pane(tab.active)?;
@@ -626,12 +600,8 @@ impl AppState {
     }
 
     /// Replaces the whole workspace with `tabs`, the first one focused — what
-    /// loading a session does.
-    ///
-    /// The outgoing tabs are dropped, which closes their ptys: this front-end
-    /// does not park a session the way the macroquad build does. Floating panes
-    /// and the scratchpad go with their tab, so both are reset here rather than
-    /// left holding panes that no longer exist.
+    /// loading a session does. The outgoing tabs are dropped, closing their ptys,
+    /// and floating panes and the scratchpad are reset with them.
     pub fn replace_tabs(&mut self, tabs: Vec<Tab>) {
         self.tabs = tabs;
         self.active_tab = 0;
@@ -731,11 +701,9 @@ impl AppState {
         }
     }
 
-    /// Sizes every terminal from its recorded bounds; a no-op when unchanged.
-    ///
-    /// A content pane has no VT grid and is not resized. The scratchpad terminal
-    /// is owned by the scratchpad state rather than by a tab, so it is sized here
-    /// explicitly.
+    /// Sizes every terminal from its recorded bounds, a no-op when unchanged;
+    /// content panes are skipped. The scratchpad terminal, which no tab owns, is
+    /// sized here explicitly.
     pub fn relayout(&mut self) {
         let cell = self.cell;
         let pad = self.config.padding;
@@ -793,12 +761,9 @@ impl AppState {
         tab.pane(tab.active).cloned()
     }
 
-    /// The terminal keys and terminal-only actions go to: the scratchpad while
-    /// it is open and holds the keyboard, otherwise the focused layout pane.
-    ///
-    /// Layout commands keep reading [`Self::active_pane`] / [`Self::focused_entry`]:
-    /// the scratchpad overlay never becomes the target of a split, a close or a
-    /// rename.
+    /// The pane terminal keys and terminal-only actions go to: the scratchpad while
+    /// it is open and holds the keyboard, otherwise the focused layout pane. Layout
+    /// commands always use [`Self::active_pane`] / [`Self::focused_entry`].
     pub fn input_pane(&self) -> Option<SharedPane> {
         if self.scratchpad.has_keyboard_focus() {
             if let Some(handle) = self.scratchpad.pane_handle() {
@@ -953,12 +918,9 @@ impl AppState {
         Ok(index)
     }
 
-    /// Adds a content pane beside the focused one, in its own cell, and focuses
-    /// it.
-    ///
-    /// A content pane has no pty and no VT, so nothing is sized and no terminal
-    /// colours are applied; the grid carries it exactly as it carries a
-    /// terminal, keyed by the id the content pane took from the same counter.
+    /// Adds a content pane beside the focused one, in its own cell, and focuses it.
+    /// It has no pty and no VT, so nothing is sized or coloured, but the grid
+    /// carries it like a terminal, keyed by an id from the same counter.
     pub fn add_content(&mut self, dir: SplitDir, content: ContentPane) -> usize {
         let id = content.id();
         let tab = &mut self.tabs[self.active_tab];
@@ -967,10 +929,8 @@ impl AppState {
         index
     }
 
-    /// Closes the focused pane; the last pane in a tab is never closed.
-    ///
-    /// A focused floating pane is closed here as well: it holds no grid cell, so
-    /// the grid's own close path cannot reach it.
+    /// Closes the focused pane; the last pane in a tab is never closed. A focused
+    /// floating pane is closed here too, since the grid's close path cannot reach it.
     pub fn close_active(&mut self) {
         let focused_float = self
             .focused_entry()
@@ -1006,11 +966,9 @@ impl AppState {
         self.tabs.get(tab)?.pane(pane).cloned()
     }
 
-    /// Finds the pane with this identity, wherever it currently lives.
-    ///
-    /// Pty messages arrive tagged with a [`PaneId`] rather than a location, so a pane
-    /// that has moved between tabs still receives its own output. The scratchpad
-    /// is not in any tab, so it is resolved from the scratchpad state.
+    /// Finds the pane with this identity wherever it now lives — pty messages are
+    /// tagged with a [`PaneId`] rather than a location — including the scratchpad,
+    /// which no tab owns.
     pub fn pane_by_id(&self, id: PaneId) -> Option<SharedPane> {
         self.tabs
             .iter()
@@ -1026,13 +984,9 @@ impl AppState {
         self.tabs.iter().any(|tab| !tab.term_handles().is_empty())
     }
 
-    /// Offers each idle terminal one bounded scrollback-compression step.
-    ///
-    /// One pane's lock is taken, used and released per iteration, so no two
-    /// panes are locked at once and no lock is held while anything else runs.
-    /// Driven by [`Message::CompressTick`](crate::Message::CompressTick) on its
-    /// own ticker rather than by [`AppState::tick`]: the latter does not run at
-    /// all when [`AppState::tick_rate`] is `Off`.
+    /// Offers each idle terminal one bounded scrollback-compression step, taking
+    /// and releasing one pane's lock per iteration. Driven by
+    /// [`Message::CompressTick`](crate::Message::CompressTick), not `AppState::tick`.
     pub fn compress_idle_step(&self) {
         for tab in &self.tabs {
             for handle in tab.term_handles() {
@@ -1156,12 +1110,9 @@ impl AppState {
         self.relayout();
     }
 
-    /// Moves the focused pane's split by `delta`, clamped, so the panes on either
-    /// side of it grow and shrink.
-    ///
-    /// The split moved is the nearest ancestor of the focused pane on the axis
-    /// `dir` names; `Dir::Left`/`Dir::Up` grow its `a` side (the left/top pane),
-    /// `Dir::Right`/`Dir::Down` its `b` side.
+    /// Moves the focused pane's split by `delta`, clamped. The split is the nearest
+    /// ancestor on `dir`'s axis; `Left`/`Up` grow its `a` side (left/top pane),
+    /// `Right`/`Down` its `b` side.
     pub fn resize(&mut self, dir: Dir, delta: f32) {
         let tab = &mut self.tabs[self.active_tab];
         let Some(from) = tab.focused() else { return };
@@ -1221,13 +1172,9 @@ impl AppState {
         }
     }
 
-    /// Moves the focused pane into a brand-new tab.
-    ///
-    /// The pane keeps its own `Arc` — and with it its pty, its scrollback log and
-    /// its bridge receiver, tagged with the pane's own [`PaneId`] — so moving it
-    /// between tabs cannot misroute its output. The vacated slot is left as a
-    /// tombstone: indices inside a tab are never reused. A tab holding a single
-    /// live pane is left alone, since breaking it would leave a tab with no pane.
+    /// Moves the focused pane into a brand-new tab, keeping its `Arc` (pty,
+    /// scrollback log, bridge receiver) so its output cannot misroute. The vacated
+    /// slot is tombstoned; a tab holding a single live pane is left alone.
     pub fn break_pane(&mut self) {
         let old_tab = self.active_tab;
         if self.tabs[old_tab].panes.iter().flatten().count() <= 1 {
@@ -1316,13 +1263,9 @@ impl AppState {
 
     // ---- remote/SSH panes (ghostd) ---------------------------------------
 
-    /// Opens a plain `ssh <host>` connection in its own session (`ssh-<host>`) as
-    /// a new tab.
-    ///
-    /// The connection is not durable — it has no ghostd binding, so it is not
-    /// shown with the session manager's `ssh` marker and does not auto-reconnect.
-    /// Re-running the command resumes it by re-opening the connection, which is
-    /// what living in its own named session is for.
+    /// Opens a plain `ssh <host>` connection in its own session (`ssh-<host>`) as a
+    /// new tab. Not durable: no ghostd binding, no `ssh` marker, no auto-reconnect;
+    /// re-running the command resumes it by re-opening the connection.
     pub fn connect_ssh(&mut self, host: &str) {
         if !remote::host_is_valid(host) {
             self.toast(format!("not an ssh destination: {host}"));
@@ -1344,27 +1287,15 @@ impl AppState {
     }
 
     /// Opens a durable remote pane on `host`: `ssh -t <host>` running the ghostd
-    /// attach command, bound to `ghostwave-<host>` so it can be restored and
-    /// killed independently of the local pane.
-    ///
-    /// `placement` decides which session the pane lands in: [`DurablePlacement::OwnSession`]
-    /// switches to (or creates) `ssh-<host>` first, [`DurablePlacement::Pane`] adds the
-    /// attach tab beside the current tabs and never switches session.
-    ///
-    /// The ghostd binary is uploaded in the background on first use; until the
-    /// upload lands the pane's ssh reports the missing binary and exits, and the
-    /// auto-reconnect loop retries. Re-running the command focuses the existing
-    /// attach pane (one daemon serves one client at a time) instead of stacking a
-    /// duplicate.
+    /// attach command, bound to `ghostwave-<host>`. `OwnSession` switches to
+    /// `ssh-<host>`, `Pane` adds a tab, and re-running focuses the existing pane.
     pub fn connect_durable_ssh(&mut self, host: &str, placement: DurablePlacement) {
         if !remote::host_is_valid(host) {
             self.toast(format!("not an ssh destination: {host}"));
             return;
         }
-        // One client per binding, whatever the placement: a binding a saved
-        // session owns refuses here, before any session is created or switched
-        // and before an ssh child is spawned. A live pane for the host in this
-        // session is not a second attach, so it is left to be focused instead.
+        // One client per binding: a binding a saved session owns refuses here, before
+        // any session switch or ssh spawn; a live pane for the host is focused instead.
         if self.remote_pane_of_host(host).is_none() {
             if let Some(name) = self.durable_bound_elsewhere(host) {
                 self.toast(format!("bound in session {name}"));
@@ -1385,22 +1316,16 @@ impl AppState {
         }
     }
 
-    /// The saved session that holds a durable binding for `host` when it is not
-    /// the session the workspace is in.
-    ///
-    /// The evidence is the saved session file ([`ghostwave::session::session_of_host`]),
-    /// so a binding whose session is parked or closed still counts — there is no
-    /// cross-window live pane registry. A live pane in this session is the
-    /// caller's first check, not this one.
+    /// The saved session that holds a durable binding for `host` when it is not the
+    /// session the workspace is in, by way of the saved session file — so a parked
+    /// or closed session still counts.
     fn durable_bound_elsewhere(&self, host: &str) -> Option<String> {
         ghostwave::session::session_of_host(host).filter(|name| *name != self.current_session)
     }
 
     /// Focuses the live attach pane for `host` in this session, or opens one.
-    ///
-    /// `fresh_session` is passed straight to [`Self::push_remote_tab`]: only the
-    /// own-session placement ever sets it, because the new tab replaces the
-    /// placeholder tab of the session that placement just created.
+    /// `fresh_session` goes straight to [`Self::push_remote_tab`]; only the
+    /// own-session placement sets it.
     fn attach_durable_pane(&mut self, host: &str, fresh_session: bool) {
         if let Some((tab, pane)) = self.remote_pane_of_host(host) {
             self.active_tab = tab;
@@ -1427,16 +1352,9 @@ impl AppState {
         }
     }
 
-    /// Connects the remote pane at `(tab, pane)` now: immediately when its host's
-    /// ghostd binary is already there, otherwise once the upload lands.
-    ///
-    /// This is an **explicit** connect — a key or a `ds <host>` put the user here —
-    /// so it runs the variant that clears the session's kill tombstone. That is
-    /// also what puts a killed pane back in `Idle`: the fork resets the state, and
-    /// nothing automatic ever gets this far (`reconnect_pass` skips `Off`).
-    ///
-    /// A manual connect spends no auto-reconnect attempt: the failure count is
-    /// reset, so a pane the user reconnects by hand gets the full budget again.
+    /// Connects the remote pane at `(tab, pane)` now, or once `host`'s upload
+    /// lands. Explicit: clears the kill tombstone, puts a killed pane back in
+    /// `Idle`, and resets the attempt count so a manual retry gets the full budget.
     pub fn connect_remote_pane(&mut self, tab: usize, pane: usize) {
         let Some((host, session)) = self.remote_spec_of(tab, pane) else {
             return;
@@ -1467,17 +1385,9 @@ impl AppState {
         }
     }
 
-    /// Kills the remote session the pane at `(tab, pane)` is bound to, over a
-    /// fresh ssh connection, and leaves the pane as a killed one.
-    ///
-    /// The local attach child is dropped and the pane put in
-    /// [`ReconnectState::Off`] **before** the kill is spawned, so no reconnect
-    /// tick can race it and no local ssh is left orphaned. The pane stays: only
-    /// `Enter` brings it back, and a killed pane owes the clock nothing.
-    ///
-    /// A binding that did not come out of [`remote::remote_session`] is refused
-    /// rather than sent: the session name reaches a remote command line, so it is
-    /// never taken from a pane or a session file as given.
+    /// Kills the remote session the pane at `(tab, pane)` is bound to over a fresh
+    /// ssh connection and leaves the pane killed, to be brought back only by
+    /// `Enter`. Refuses a binding not from [`remote::remote_session`].
     pub fn kill_remote_pane(&mut self, tab: usize, pane: usize) -> bool {
         let Some((host, session)) = self.remote_spec_of(tab, pane) else {
             return false;
@@ -1515,14 +1425,9 @@ impl AppState {
         }
     }
 
-    /// Session manager `k`: kills every remote daemon the named session owns,
-    /// then drops a session that held nothing else.
-    ///
-    /// The daemons are killed over fresh ssh connections, so this works when the
-    /// panes are dead or the daemons are wedged; a session whose panes are ALL
-    /// remote is removed, while a mixed one keeps its local tabs. The bindings
-    /// come out of a session file here, so they are rederived from their host
-    /// first and anything that does not check out is skipped.
+    /// Session manager `k`: kills every remote daemon the named session owns over
+    /// fresh ssh connections, then removes the session if it held nothing else.
+    /// Bindings from the session file are rederived from their host; bad ones skipped.
     pub fn kill_session_remotes(&mut self, name: &str) {
         let (specs, pure) = if name == self.current_session {
             (
@@ -1574,12 +1479,8 @@ impl AppState {
     }
 
     /// Stops the auto-reconnect loop on the focused pane: it stays disconnected
-    /// until Enter connects it.
-    ///
-    /// A killed pane is left alone: `Off` already means "nothing automatic runs",
-    /// and downgrading it to `Manual` would silently stop the pane from saying it
-    /// was killed. The guard lives here rather than in the key table so no future
-    /// caller can reintroduce that downgrade.
+    /// until `Enter` connects it. A killed pane (`Off`) is left alone, so it keeps
+    /// reporting that it was killed.
     pub fn stop_remote_reconnect(&mut self) {
         if let Some(handle) = self.active_pane() {
             let mut guard = handle.lock().unwrap();
@@ -1687,10 +1588,8 @@ impl AppState {
     }
 
     /// Forks a pane running the ssh `argv`, optionally bound to a durable remote
-    /// session.
-    ///
-    /// Which program that is comes from the ssh seam, so a test can substitute a
-    /// stand-in for `ssh` and no unit test dials a host.
+    /// session. The program comes from the ssh seam, so tests substitute a stand-in
+    /// for `ssh` and no unit test dials a host.
     fn remote_pane(&self, argv: &[String], remote: Option<RemoteSpec>) -> Result<SharedPane> {
         let (program, args) = self.ssh.pane_command(argv);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1708,15 +1607,9 @@ impl AppState {
         Ok(Arc::new(Mutex::new(pane)))
     }
 
-    /// Adds a tab holding a remote pane and focuses it.
-    ///
-    /// `fresh_session` replaces the placeholder tab instead of adding beside it.
-    /// The reference opens a remote session with `tabs` emptied by `park_current`,
-    /// so the attach pane is the session's only pane; this port cannot leave a
-    /// workspace empty (`relayout` walks the current tab), so a session created
-    /// here is born with one placeholder shell tab and that tab is the one the
-    /// pane takes over. Without it a `ds` session would carry a stray local shell
-    /// and stop being pure-remote — the condition `k` deletes a session on.
+    /// Adds a tab holding a remote pane and focuses it. `fresh_session` replaces a
+    /// newly created session's placeholder shell tab instead of adding beside it, so
+    /// the attach pane is that session's only pane.
     fn push_remote_tab(&mut self, pane: SharedPane, name: &str, fresh_session: bool) {
         self.last_tab = None;
         if fresh_session && self.tabs.len() == 1 {
@@ -1730,13 +1623,9 @@ impl AppState {
         self.relayout();
     }
 
-    /// Starts the background upload of `host`'s ghostd binary, unless it is
-    /// already known good or an upload for that host is already in flight.
-    ///
-    /// The result arrives on the upload channel and is drained by the tick, which
-    /// is what keeps running while an upload is in flight. One upload per host at
-    /// a time is what keeps two panes — or a manual reconnect racing the first
-    /// connect — from writing the same remote binary concurrently.
+    /// Starts the background upload of `host`'s ghostd binary unless it is already
+    /// known good or in flight — at most one upload per host. The result arrives on
+    /// the upload channel, drained by the tick.
     fn ensure_remote_binary(&mut self, host: &str) {
         if !remote::host_is_valid(host) {
             remote::dbg(format!("upload {host}: not an ssh destination, not starting one"));
@@ -1773,18 +1662,8 @@ impl AppState {
     }
 
     /// Respawns every pane waiting to reconnect to `host`, now that its binary is
-    /// there.
-    ///
-    /// A `Waiting` pane can come from either place: an explicit connect
-    /// (`connect_remote_pane`, `ds <host>`) or the automatic pass, which puts a
-    /// pane that exited non-zero into `Waiting` for its own attempt. So the safety
-    /// of the unkill below does not rest on where the pane came from — it rests on
-    /// uploads being started only by explicit connects: `ensure_remote_binary`'s
-    /// callers are `connect_remote_pane` and `attach_durable_pane`, and
-    /// `binary_ready` is insert-only, so this respawn (which runs the
-    /// explicit-connect argv, tombstone-clearing and all) is always downstream of a
-    /// user action. Any future automatic trigger for an upload would make this a
-    /// resurrection path for a killed session.
+    /// there, running the explicit-connect argv with its tombstone clearing. An
+    /// upload must only ever be started by an explicit user connect.
     fn respawn_waiting(&mut self, host: &str) {
         if !remote::host_is_valid(host) {
             return;
@@ -1898,13 +1777,9 @@ fn holds(node: &pane_grid::Node, pane: pane_grid::Pane) -> bool {
     }
 }
 
-/// The scrollback-compression ticker: publishes a [`Message::CompressTick`] on
-/// a fixed period, on its own thread.
-///
-/// It is deliberately not part of [`crate::tick`]: `tick_rate()` answers `Off`
-/// for an idle terminal, and `main` subscribes no ticker at all in that case,
-/// which is exactly the pane that compression exists for. Modelled on
-/// [`crate::autosave`].
+/// The scrollback-compression ticker: publishes a [`Message::CompressTick`] on a
+/// fixed period, on its own thread. Separate from [`crate::tick`], which an idle
+/// terminal switches off entirely.
 pub mod compression {
     use std::pin::Pin;
     use std::time::Duration;
@@ -2536,10 +2411,9 @@ mod tests {
         ghostwave::session::delete(&owner);
     }
 
-    /// A renamed session keeps its durable binding in the new file, while the
-    /// name `ds <host>` targets no longer exists on disk. The own-session
-    /// placement must read that file and refuse instead of starting a fresh
-    /// session and opening a second attach on a daemon that serves one client.
+    /// A renamed session keeps its durable binding in the new file, so `ds <host>`
+    /// must read that file and refuse rather than open a second attach on a daemon
+    /// that serves one client.
     #[test]
     fn a_renamed_binding_still_refuses_a_fresh_own_session_attach() {
         let _guard = crate::ui_session::test_lock();

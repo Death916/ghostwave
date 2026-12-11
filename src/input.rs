@@ -133,17 +133,9 @@ fn remote_dead_key(state: &mut AppState, kp: &KeyPress) -> bool {
     true
 }
 
-/// The scrollback action a plain page key stands for in Normal mode, if the
-/// focused pane is one where ghostwave's own scrollback is what PageUp/PageDown
-/// should move.
-///
-/// Only the plain keys qualify: `Shift+PageUp`/`Shift+PageDown` are global binds
-/// in the keymap table and never reach the pass-through path. A pane whose
-/// program is on the alternate screen is excluded — there the program owns the
-/// screen and its page keys, and the alternate screen has no history to scroll.
-///
-/// One predicate for press, repeat and release, so a page key that was consumed
-/// as a scroll can never have its release leak into the pty.
+/// The scrollback action a plain page key stands for in Normal mode, or `None`
+/// when the focused pane has no ghostwave scrollback to move (no terminal, or on
+/// the alternate screen). One predicate serves press, repeat and release.
 fn scrollback_page_key(state: &AppState, kp: &KeyPress) -> Option<Action> {
     if !kp.mods.is_empty() {
         return None;

@@ -1418,15 +1418,9 @@ mod tests {
         );
     }
 
-    /// The painted half of the shared edge: what a pane's fill can reach has to
-    /// stay clear of both strokes on the edge two cells share.
-    ///
-    /// The boundary comes from the engine's own layout ([`regions`]), not from
-    /// this module's arithmetic, so this fails the day [`SPACING`] stops being
-    /// zero, a cell is handed out short or overlapping, or [`cell_metrics`]
-    /// stops adding the frame to the inset — the changes that would let a fill
-    /// reach a stroke. The reach is the canvas' own edge plus the worst-case
-    /// overhang of the paint rect, whose origin may sit half a pixel out.
+    /// The painted half of a shared edge: a pane's fill must stay clear of both
+    /// strokes on an edge two cells share. The boundary comes from the engine's own
+    /// layout ([`regions`]), not this module's arithmetic.
     #[test]
     fn painted_fill_cannot_reach_a_shared_edge() {
         // Stacked: `a` above `b`, both focus combinations.

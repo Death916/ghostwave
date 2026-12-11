@@ -319,16 +319,9 @@ impl Pane {
         into_pane(term)
     }
 
-    /// Restores a pane from a saved session: its scrollback log replayed, then a
-    /// fresh shell over it.
-    ///
-    /// The order matters and mirrors the reference: the terminal and its history
-    /// are built *before* the child starts. A shell started first would sit with
-    /// its startup terminal probes in the pty buffer while the replay ran, and
-    /// the answers arriving after its read timeout would be echoed back as
-    /// caret-escaped garbage. `log` names the saved log to replay; the replayed
-    /// bytes seed this pane's own new log, so the history outlives a second
-    /// restart.
+    /// Restores a pane from a saved session: `log` replayed, then a fresh shell,
+    /// whose own log is seeded with those bytes. The terminal is always built before
+    /// the child starts.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         cols: u16,
@@ -359,14 +352,9 @@ impl Pane {
         into_pane(term)
     }
 
-    /// Restores a pane whose saved binding is a durable remote session: the
-    /// history is replayed over a terminal with NO child process, and the pane is
-    /// left DISCONNECTED for the user to connect with Enter (or for the
-    /// auto-reconnect loop to pick up).
-    ///
-    /// A remote pane is never connected at restore, which is the reference's
-    /// rule: coming back to a workspace must not silently re-open an ssh
-    /// connection to every host it remembers.
+    /// Restores a pane whose saved binding is a durable remote session: history
+    /// replayed over a terminal with no child process, the pane left disconnected for
+    /// `Enter` or the auto-reconnect loop.
     #[allow(clippy::too_many_arguments)]
     pub fn restore_remote(
         cols: u16,
@@ -419,15 +407,9 @@ impl Pane {
         self.dirty = true;
     }
 
-    /// Reconnects a disconnected remote pane with an explicit-connect command,
-    /// then restores the pane's stored program and arguments.
-    ///
-    /// The explicit argv clears the remote tombstone, so it must never become what
-    /// the pane *is*: a later auto-reconnect would then re-run `ghostd unkill` and
-    /// resurrect a session the user killed. The stored pair is restored before the
-    /// call returns, so a session save sees the canonical command.
-    ///
-    /// False when the fork failed; the pane is then still disconnected.
+    /// Reconnects a disconnected remote pane with an explicit-connect command, then
+    /// restores its stored program and arguments so a save sees the canonical
+    /// command. `false` when the fork failed; the pane is then still disconnected.
     pub fn respawn_remote_with(&mut self, program: &str, args: &[String]) -> bool {
         let (stored_program, stored_args) = (self.term.program.clone(), self.term.args.clone());
         self.term.program = Some(program.to_string());

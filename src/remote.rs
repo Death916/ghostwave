@@ -228,16 +228,8 @@ fn attach_script(session: &str, explicit: bool) -> String {
 }
 
 /// The `pkill -f` pattern that sweeps a session's orphaned daemons: an actual
-/// `ghostd` invocation of `new <session>`, anchored at both ends of that
-/// argument.
-///
-/// `pkill -f` matches its pattern as a regex against the whole command line, so a
-/// bare name is both too broad — the `.` in a generated name matches `-`, which
-/// would SIGKILL a different session's daemon — and, for a name out of a file,
-/// regex syntax. The name is escaped to a literal and the match is pinned to a
-/// `ghostd …` command line whose `new <session>` argument ends there or is
-/// followed by the next argument, so a session daemon started WITH a command
-/// (`ghostd new <name> /bin/bash`) still matches.
+/// `ghostd new <session>` invocation, the name escaped to a regex literal and both
+/// ends of that argument anchored, so it matches no other session's daemon.
 fn kill_pattern(session: &str) -> String {
     format!("(^|/)ghostd-[^ ]* new {}($| )", regex_escape(session))
 }
