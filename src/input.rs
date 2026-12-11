@@ -10,6 +10,7 @@
 use ghostwave::keymap::{self, Action, Dispatch, KeyPress, Mode};
 use ghostwave::layout::SplitDir;
 use libghostty_vt::key::{self, Mods};
+use libghostty_vt::terminal::ScrollViewport;
 
 use crate::ai::AiPane;
 use crate::app::AppState;
@@ -34,7 +35,7 @@ pub fn key_press(state: &mut AppState, kp: KeyPress, action: key::Action) {
     state.bump_wave();
 
     if state.mode == Mode::Locked {
-        if k == key::Key::G && m.contains(Mods::CTRL) {
+        if k == key::Key::G && m == Mods::CTRL {
             state.mode = Mode::Normal;
             state.toast("unlocked");
         } else {
@@ -52,7 +53,9 @@ pub fn key_press(state: &mut AppState, kp: KeyPress, action: key::Action) {
         return;
     }
 
-    if let Some(new_mode) = keymap::entry_bind(k, m) {
+    if !prompt_mode(state.mode)
+        && let Some(new_mode) = keymap::entry_bind(k, m)
+    {
         state.mode = if state.mode == new_mode {
             Mode::Normal
         } else {
@@ -63,17 +66,9 @@ pub fn key_press(state: &mut AppState, kp: KeyPress, action: key::Action) {
 
     match keymap::handle(state.mode, &kp) {
         Dispatch::Action(action) => {
-            let was_modal = matches!(
-                state.mode,
-                Mode::Pane | Mode::Tab | Mode::Resize | Mode::Session
-            );
+            let was_modal = matches!(state.mode, Mode::Pane | Mode::Tab | Mode::Session);
             execute(state, action);
-            if was_modal
-                && matches!(
-                    state.mode,
-                    Mode::Pane | Mode::Tab | Mode::Resize | Mode::Session
-                )
-            {
+            if was_modal && matches!(state.mode, Mode::Pane | Mode::Tab | Mode::Session) {
                 state.mode = Mode::Normal;
             }
         }
@@ -105,6 +100,15 @@ pub fn key_press(state: &mut AppState, kp: KeyPress, action: key::Action) {
         },
         Dispatch::Ignore => {}
     }
+}
+
+/// Modes whose own key table owns the entry chords: the rename prompts and the
+/// two search modes, where a mode-entry bind would steal the prompt's key.
+fn prompt_mode(mode: Mode) -> bool {
+    matches!(
+        mode,
+        Mode::RenameTab | Mode::RenamePane | Mode::RenameSession | Mode::EnterSearch | Mode::Search
+    )
 }
 
 /// Keys a DISCONNECTED remote pane takes: Enter connects it, `k` kills its remote
@@ -154,13 +158,35 @@ fn scrollback_page_key(state: &AppState, kp: &KeyPress) -> Option<Action> {
     primary.then_some(action)
 }
 
-/// Sends a platform key repeat to the active pane, bypassing the bind table.
-///
-/// In the modal modes repeats are dropped: the press there was consumed as an
-/// [`Action`], so the shell must not also see the held key.
+/// Repeats a held key through the table the press used: a held modal key keeps
+/// acting, and a key the app consumed on press never reaches the shell.
 pub fn repeat(state: &mut AppState, kp: KeyPress) {
-    if !matches!(state.mode, Mode::Normal | Mode::Locked) {
-        return;
+    match state.mode {
+        Mode::Normal => {
+            if remote_dead_key(state, &kp) {
+                return;
+            }
+            if let Some(action) = keymap::global_binds(kp.key, kp.mods) {
+                execute(state, action);
+                return;
+            }
+        }
+        Mode::Scroll
+        | Mode::Resize
+        | Mode::Move
+        | Mode::RenameTab
+        | Mode::RenamePane
+        | Mode::RenameSession => {
+            match keymap::handle(state.mode, &kp) {
+                Dispatch::Action(action) => execute(state, action),
+                Dispatch::Char(c) => state.rename_buf.push(c),
+                Dispatch::Pass => send(state, &kp, key::Action::Repeat),
+                Dispatch::Ignore => {}
+            }
+            return;
+        }
+        Mode::Locked => {}
+        Mode::Pane | Mode::Tab | Mode::Session | Mode::Search | Mode::EnterSearch => return,
     }
     if content_key(state, &kp) {
         return;
@@ -170,19 +196,27 @@ pub fn repeat(state: &mut AppState, kp: KeyPress) {
             execute(state, action);
             return;
         }
+        if kp.key == key::Key::ArrowUp && kp.mods == Mods::SHIFT {
+            execute(state, Action::ScrollUp(1));
+            return;
+        }
+        if kp.key == key::Key::ArrowDown && kp.mods == Mods::SHIFT {
+            execute(state, Action::ScrollDown(1));
+            return;
+        }
     }
     send(state, &kp, key::Action::Repeat);
 }
 
-/// Forwards a key release to the pane unless a bind consumed the press.
-///
-/// A key the app consumed on press must not have its release reach the terminal,
-/// or a modal bind leaks stray releases into the shell. The target is
-/// [`AppState::input_pane`] — the scratchpad while it holds the keyboard, else
-/// the focused layout pane — so the release lands where the press went.
+/// Forwards a key release to the pane unless a bind consumed the press: one
+/// delivered through [`send`], the path the press took, keeps synchronised
+/// input balanced.
 pub fn key_release(state: &mut AppState, kp: KeyPress) {
+    if state.remote_pane_disconnected() {
+        return;
+    }
     if state.mode == Mode::Locked {
-        if kp.key == key::Key::G && kp.mods.contains(Mods::CTRL) {
+        if kp.key == key::Key::G && kp.mods == Mods::CTRL {
             return;
         }
         send(state, &kp, key::Action::Release);
@@ -199,9 +233,10 @@ pub fn key_release(state: &mut AppState, kp: KeyPress) {
         if scrollback_page_key(state, &kp).is_some() {
             return;
         }
-        if let Some(pane) = state.input_pane() {
-            pane.lock().unwrap().key_press(&kp, key::Action::Release);
+        if (k == key::Key::ArrowUp || k == key::Key::ArrowDown) && m == Mods::SHIFT {
+            return;
         }
+        send(state, &kp, key::Action::Release);
     }
 }
 
@@ -472,6 +507,15 @@ pub(crate) fn execute(state: &mut AppState, action: Action) {
             state,
             |p| p.scroll_half_page(1),
             |p| p.handle_action(PreviewAction::ScrollDown(PREVIEW_PAGE / 2)),
+        ),
+        Action::ScrollToTop => scroll(
+            state,
+            |p| {
+                p.term.term.scroll_viewport(ScrollViewport::Top);
+                p.term.force_repaint = true;
+                p.dirty = true;
+            },
+            |_| {},
         ),
         Action::ScrollToBottom => scroll(state, |p| p.scroll_to_bottom(), |_| {}),
         Action::EditScrollback => state.toast("edit-scrollback: not implemented yet"),
@@ -2798,6 +2842,59 @@ mod tests {
         execute(&mut s, Action::About);
 
         assert_eq!(toast(&s), ghostwave::build_info::summary());
+    }
+
+    #[test]
+    fn locked_mode_ignores_ctrl_shift_g() {
+        let mut s = state();
+        ctrl(&mut s, Key::G);
+        assert_eq!(s.mode, Mode::Locked);
+        press(&mut s, Key::G, Mods::CTRL | Mods::SHIFT);
+        assert_eq!(s.mode, Mode::Locked, "Ctrl+Shift+G must not unlock");
+        press(&mut s, Key::G, Mods::CTRL);
+        assert_eq!(s.mode, Mode::Normal, "exact Ctrl+G unlocks");
+    }
+
+    #[test]
+    fn resize_mode_is_sticky() {
+        let mut s = state();
+        ctrl(&mut s, Key::N);
+        assert_eq!(s.mode, Mode::Resize);
+        typed(&mut s, Key::L, 'l');
+        assert_eq!(
+            s.mode,
+            Mode::Resize,
+            "a resize key must leave the mode open for the next one"
+        );
+        press(&mut s, Key::Escape, Mods::empty());
+        assert_eq!(s.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn entry_bind_does_not_hijack_rename_tab() {
+        let mut s = state();
+        execute(&mut s, Action::RenameTab);
+        assert_eq!(s.mode, Mode::RenameTab);
+        type_str(&mut s, "foo");
+        ctrl(&mut s, Key::P);
+        assert_eq!(
+            s.mode,
+            Mode::RenameTab,
+            "Ctrl+p must not take the rename prompt into pane mode"
+        );
+        assert_eq!(s.rename_buf, "foo", "and must not run the pane bind");
+    }
+
+    #[test]
+    fn shift_home_scrolls_to_the_top() {
+        let mut s = state();
+        fill_scrollback(&mut s, 100);
+        press(&mut s, Key::PageUp, Mods::empty());
+        let (_, scrolled, _) = scrollbar(&s);
+        assert!(scrolled > 0, "the page key left the viewport above the top");
+        press(&mut s, Key::Home, Mods::SHIFT);
+        let (_, top, _) = scrollbar(&s);
+        assert_eq!(top, 0, "Shift+Home must land on the oldest line");
     }
 
     #[test]

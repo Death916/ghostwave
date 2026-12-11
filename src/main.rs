@@ -3,7 +3,7 @@
 //! wheel scrollback.
 
 use ghostwave::config::Config;
-use ghostwave::keymap::Action;
+use ghostwave::keymap::{Action, Mode};
 use ghostwave::ui_fonts;
 use iced::{
     keyboard,
@@ -287,8 +287,10 @@ impl App {
             Message::CloseRequested(_) => self.state.quit = true,
             Message::FocusTab(index) => {
                 if index < self.state.tabs.len() {
-                    self.state.active_tab = index;
-                    self.state.relayout();
+                    self.state.goto_tab(index);
+                    if matches!(self.state.mode, Mode::RenameTab | Mode::RenamePane) {
+                        self.state.mode = Mode::Normal;
+                    }
                 }
             }
             Message::FocusPane(index) => self.state.focus(index),

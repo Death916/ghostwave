@@ -201,9 +201,18 @@ impl Tab {
     }
 
     /// Focuses the pane with identity `id`, when the tab still holds it.
+    ///
+    /// A pane inside a stack also becomes the member its cell shows.
     fn focus_id(&mut self, id: PaneId) {
-        if let Some(index) = self.index_of(id) {
-            self.active = index;
+        let Some(index) = self.index_of(id) else {
+            return;
+        };
+        self.active = index;
+        let Some(cell) = self.handle(index).and_then(|cell| self.grid.get_mut(cell)) else {
+            return;
+        };
+        if let Some(pos) = cell.panes.iter().position(|pane| *pane == id) {
+            cell.active = pos;
         }
     }
 
@@ -1779,6 +1788,7 @@ fn layout_order(state: &pane_grid::State<GridPane>) -> Vec<pane_grid::Pane> {
 /// that side.
 fn split_toward(node: &pane_grid::Node, pane: pane_grid::Pane, dir: Dir) -> Option<(Split, f32)> {
     let axis: Axis = panes_grid::axis(dir.axis());
+    let mut best = None;
     let mut node = node;
     loop {
         let pane_grid::Node::Split {
@@ -1789,10 +1799,10 @@ fn split_toward(node: &pane_grid::Node, pane: pane_grid::Pane, dir: Dir) -> Opti
             b,
         } = node
         else {
-            return None;
+            return best;
         };
         if *split_axis == axis {
-            return Some((*id, *ratio));
+            best = Some((*id, *ratio));
         }
         node = if holds(a, pane) {
             a
@@ -2510,5 +2520,31 @@ mod tests {
             state.toast.as_ref().map(|(message, _)| message.as_str()),
             Some("no remote sessions in no-such-session")
         );
+    }
+
+    #[test]
+    fn split_toward_picks_nearest_ancestor_in_three_column_layout() {
+        let (mut grid, left) = pane_grid::State::new(GridPane::single(PaneId(0)));
+        let (middle, root) = grid
+            .split(
+                panes_grid::axis(SplitDir::Horizontal),
+                left,
+                GridPane::single(PaneId(1)),
+            )
+            .expect("the root split");
+        let (_, inner) = grid
+            .split(
+                panes_grid::axis(SplitDir::Horizontal),
+                middle,
+                GridPane::single(PaneId(2)),
+            )
+            .expect("the inner split");
+        let (split, _) =
+            split_toward(grid.layout(), middle, Dir::Right).expect("B has a split on its right");
+        assert_eq!(
+            split, inner,
+            "the split right of B is the inner B|C one, not the root A|(B|C) one"
+        );
+        assert_ne!(split, root, "the root split is a whole column away");
     }
 }
