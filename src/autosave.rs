@@ -1,7 +1,4 @@
-//! Periodic session autosave: publishes a [`Message::Autosave`] on a fixed
-//! period, independently of the animation tick ([`crate::tick`]).
-//!
-//! Both periodics ride iced's timer, so neither needs a thread of its own.
+//! Periodic session autosave: publishes a [`Message::Autosave`] on a fixed period, independently of the animation tick ([`crate::tick`]).
 
 use std::time::Duration;
 

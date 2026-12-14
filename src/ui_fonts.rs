@@ -1,7 +1,6 @@
 //! Font stack for the iced front-end: bundled primary face + system fallbacks.
 //!
-//! iced builds its font system from an *empty* database, so system families are
-//! discovered with `fc-list` and scored into a preferred fallback order.
+//! iced builds its font system from an empty database, so system families are discovered with `fc-list` and scored into a preferred fallback order.
 
 use std::collections::HashSet;
 use std::fs;
@@ -108,11 +107,9 @@ pub fn register_fallbacks(faces: Vec<(String, Vec<u8>)>) {
     let _ = FALLBACK_FACES.set(parsed);
 }
 
-/// The family the cells are measured from and the primary text is drawn in —
-/// i.e. the answer to a font query.
+/// The family the cells are measured from and the primary text is drawn in — the answer to a font query.
 ///
-/// Falls back to the bundled face's family when [`init`] has not run or found
-/// no configured family on the system.
+/// Falls back to the bundled face's family when [`init`] has not run or found no configured family.
 pub fn active_family() -> &'static str {
     ACTIVE_FAMILY.get().map(|s| s.as_str()).unwrap_or("JetBrains Mono")
 }
@@ -219,9 +216,7 @@ const PRIMARY_FAMILY: &str = "jetbrains mono";
 
 /// Loads at most `limit` system fallback faces, highest priority first.
 ///
-/// De-duplicated by family (all `JetBrainsMono*` designs collapse into one slot);
-/// files that cannot be read, are larger than 32 MiB, or are not a TTF/OTF/TTC
-/// are skipped. Logs one summary line to stderr.
+/// De-duplicated by family; unreadable, >32 MiB, or non-TTF/OTF/TTC files are skipped. Logs one summary line to stderr.
 pub fn fallback_bytes(limit: usize) -> Vec<(String, Vec<u8>)> {
     let mut out: Vec<(String, Vec<u8>)> = Vec::new();
     if limit == 0 {
@@ -312,10 +307,7 @@ fn loggable(text: &str) -> String {
 
 /// Whether `ch` is a Unicode `Bidi_Control` property character.
 ///
-/// These are category `Cf`, not `Cc`, so [`char::is_control`] misses them, yet
-/// they are invisible and can visually reorder a line in a bidi-capable
-/// terminal — including the overrides U+202D/U+202E and the isolates
-/// U+2066–U+2069. They must be escaped like any other control.
+/// These are category `Cf`, missed by [`char::is_control`], yet invisible and able to reorder a line — they must be escaped like any control.
 fn is_bidi_control(ch: char) -> bool {
     matches!(
         ch,
@@ -337,8 +329,7 @@ fn fallback_summary(names: &[&str]) -> String {
 
 /// Whether a face can draw a codepoint.
 ///
-/// Implemented for a parsed face, and by tests that need to dictate coverage
-/// without carrying a real font around.
+/// Implemented for a parsed face, and by tests that dictate coverage without carrying a real font.
 pub(crate) trait GlyphCoverage {
     fn covers(&self, ch: char) -> bool;
 }
@@ -365,8 +356,7 @@ pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
 
 /// The primary face, parsed once, for codepoint coverage questions.
 ///
-/// `None` only when neither the active primary bytes nor the bundled face
-/// parse; [`face_for`] then draws with the primary family unchanged.
+/// `None` only when neither the active primary bytes nor the bundled face parse; [`face_for`] then draws with the primary family unchanged.
 fn primary_face() -> Option<&'static fontdue::Font> {
     static FACE: OnceLock<Option<fontdue::Font>> = OnceLock::new();
     FACE.get_or_init(|| parse_primary(primary_bytes())).as_ref()

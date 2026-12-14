@@ -1,8 +1,4 @@
-//! Native iced 0.14 chrome widgets for ghostwave.
-//!
-//! Provides the top tab bar, bottom status bar (with the live reactive wave
-//! visualizer canvas), and floating toast overlay as native iced widgets,
-//! replacing hand-painted canvas chrome from `CHROME-REFERENCE.md`.
+//! Native iced 0.14 chrome widgets for ghostwave: tab bar, status bar (with live wave visualizer) and floating toast overlay.
 
 use ghostwave::theme::{STATUS_BAR_H, TAB_BAR_H};
 use ghostwave::theme::{Rgb, Theme as GhostTheme};
@@ -83,11 +79,7 @@ pub fn tab_inactive_color(theme: &GhostTheme) -> Color {
     rgb(theme.tab_bg)
 }
 
-/// Returns the pill color for a given mode label.
-///
-/// Specific modes map to their accent colors (such as search or resize
-/// highlighting), while standard modes use the active frame color
-/// (`theme.frame_active`).
+/// Returns the pill color for a given mode label: accent colors for specific modes, else `theme.frame_active`.
 pub fn mode_color(mode: &str, theme: &GhostTheme) -> Color {
     match mode.trim() {
         "SEARCH" | "SEARCH>" => rgb(theme.search_match),
@@ -106,14 +98,9 @@ pub(crate) fn mode_text(mode: &str, theme: &GhostTheme) -> Rgb {
     }
 }
 
-/// Native iced tab bar widget.
+/// Native iced tab bar: a row of tab chips, active one styled `tab_active`, inactive `tab_bg`.
 ///
-/// Displays a row of tab chips with active/inactive styling:
-/// - Active chip: background `theme.tab_active`, text `theme.palette_fg`.
-/// - Inactive chip: background `theme.tab_bg`, text `theme.tab_inactive_text`.
-/// - Each chip dispatches [`Message::FocusTab(i)`] when clicked.
-/// - When `rename_target` is active (`Some(draft)`), the active tab chip
-///   displays an inline [`text_input`] showing the draft name instead of static text.
+/// A clicked chip dispatches [`Message::FocusTab`]; the active chip shows an inline [`text_input`] while `rename_target` is `Some`.
 pub fn tab_bar<'a>(
     tabs: &[(String, bool)],
     rename_target: Option<&'a str>,
@@ -286,8 +273,7 @@ impl<'a> From<TabBar<'a>> for Element<'a, Message> {
 
 /// Live reactive wave canvas program.
 ///
-/// Draws the 2-harmonic sine wave ribbons (primary H1 and counter-phase H2 glow)
-/// driven by the current `wave_phase`, `wave_energy`, and `amplitude`.
+/// Draws the 2-harmonic sine ribbons (primary H1 and counter-phase H2 glow) from the current `wave_phase`, `wave_energy` and `amplitude`.
 #[derive(Clone, Copy, Debug)]
 pub struct WaveProgram {
     /// Wave oscillation and energy parameters.
@@ -438,14 +424,8 @@ pub fn wave_widget<'a>(
     }
 }
 
-/// Native iced status bar widget.
-///
-/// Features:
-/// - Mode pill (`container` with `theme.mode_*` color and bold mode label).
-/// - Keybinding hints text (`theme.status_fg`).
-/// - Live reactive wave canvas widget (using [`Canvas`] to draw the 2-harmonic sine wave).
-/// - Sync panes chip (`[SYNC]` when active, `theme.search_match` fill).
-/// - Theme name badge (`theme.status_fg`).
+/// Native iced status bar: mode pill, keybinding hints, live reactive wave canvas, `[SYNC]`
+/// chip and theme badge, all colored from `theme`.
 pub fn status_bar<'a>(
     mode_label: &'a str,
     hints: &'a str,
@@ -669,10 +649,7 @@ pub(crate) fn toast_colors(theme: &GhostTheme) -> (Rgb, Rgb) {
     (theme.palette_fg, theme.palette_sel)
 }
 
-/// Native iced toast pill widget.
-///
-/// Builds the compact inner pill showing the message text with padding,
-/// rounded border, and theme background coloring (`theme.palette_sel`).
+/// Native iced toast pill widget: the message with padding, a rounded border and `theme.palette_sel` background.
 pub fn toast_box<'a>(msg: &'a str, theme: &GhostTheme) -> Element<'a, Message> {
     let theme = *theme;
     let (fg, bg) = toast_colors(&theme);
@@ -701,9 +678,7 @@ pub fn toast_box<'a>(msg: &'a str, theme: &GhostTheme) -> Element<'a, Message> {
 
 /// Floating toast overlay container widget.
 ///
-/// Returns `Some(Element)` when a toast message is present, or `None` if absent.
-/// Positions the toast overlay near the bottom-left edge, `TOAST_X` (8 px) from
-/// the window's left border and `TOAST_BOTTOM_GAP` (6 px) above the status bar.
+/// `Some(Element)` when a toast is present (positioned `TOAST_X` from the left, `TOAST_BOTTOM_GAP` above the status bar), `None` when absent.
 pub fn toast<'a>(
     toast_msg: Option<&'a str>,
     theme: &GhostTheme,

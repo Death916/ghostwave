@@ -1,9 +1,6 @@
-//! AI chat assistant pane for the iced front-end backed by OpenAI-compatible
-//! chat completions endpoints.
+//! AI chat assistant pane for the iced front-end, backed by OpenAI-compatible chat completions.
 //!
-//! Requests execute on a background worker thread via channels so the UI
-//! remains responsive. State updates and chat history are presented through
-//! native iced widgets.
+//! Requests run on a background worker thread via channels; the UI stays responsive and is updated through iced messages.
 
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 
@@ -162,8 +159,7 @@ impl AiPane {
 
     /// Drains a completed response from the worker thread, if available.
     ///
-    /// A disconnected worker (thread died before sending) clears `busy` and surfaces an error
-    /// instead of leaving the pane stuck in the thinking state.
+    /// A disconnected worker clears `busy` and surfaces an error instead of leaving the pane stuck in the thinking state.
     pub fn poll(&mut self) {
         let outcome = match self.rx.as_ref() {
             Some(rx) => rx.try_recv(),
@@ -707,9 +703,7 @@ mod tests {
 
 /// Executes one blocking chat-completions request; runs on the pane's worker thread.
 ///
-/// `Err` carries a user-facing message (missing key, transport failure, HTTP status plus a
-/// truncated body). An empty `api_key_env` sends no `Authorization` header, as keyless local
-/// servers (Ollama, llama.cpp) expect.
+/// `Err` carries a user-facing message. An empty `api_key_env` sends no `Authorization` header, as keyless local servers expect.
 fn request_chat(config: &AiConfig, history: &[(String, String)]) -> Result<String, String> {
     let key = if config.api_key_env.trim().is_empty() {
         None

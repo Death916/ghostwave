@@ -1,9 +1,6 @@
 //! Floating pane management and persistent scratchpad overlay.
 //!
-//! Provides data structures and layout management for floating terminal panes
-//! positioned over the tiled grid, including the F12 / Ctrl+~ dropdown scratchpad.
-//! Floating panes can be detached from the grid, moved, resized, hidden to the background,
-//! cycled (Zellij-style `e`/`E`), and re-embedded back into their original layout position.
+//! Floats and the F12 / Ctrl+~ dropdown scratchpad sit over the tiled grid; floats can be detached, moved, resized, hidden, cycled and re-embedded.
 
 use std::sync::{Arc, Mutex};
 
@@ -185,10 +182,7 @@ fn active_pane_id(app: &AppState) -> Option<PaneId> {
 
 /// State and manager for floating panes and the F12 scratchpad overlay.
 ///
-/// The scratchpad terminal is owned here, not by a tab: it is in no tab's
-/// `panes`, has no grid cell and never moves a tab's focus. That is what keeps
-/// its visibility independent of whichever panes happen to be open, and what
-/// lets it be drawn while any tab is active.
+/// The scratchpad terminal is owned here, not by a tab — it is in no tab's `panes`, has no grid cell and never moves a tab's focus.
 #[derive(Clone)]
 pub struct ScratchpadState {
     /// Dedicated scratchpad terminal pane ID, if spawned.
@@ -354,11 +348,7 @@ impl ScratchpadState {
 
     /// Toggles the open/closed state of the scratchpad terminal.
     ///
-    /// The first call spawns a fresh pty and resolves its overlay bounds; every
-    /// later call only flips [`Self::is_open`]. The terminal is owned by this
-    /// state and is never added to a tab, so nothing here touches a tab's
-    /// `panes`, its grid or its focus. Hiding the scratchpad keeps the pty (and
-    /// its scrollback) alive.
+    /// The first call spawns the pty and resolves its overlay bounds; later calls only flip [`Self::is_open`]. Hiding keeps the pty and its scrollback alive.
     pub fn toggle(&mut self, app: &mut AppState) {
         if let Some(id) = self.scratchpad_pane {
             if self.pane.is_some() {
@@ -430,8 +420,7 @@ impl ScratchpadState {
 
     /// Detaches a pane into a float with the given bounds and origin tracking.
     ///
-    /// A pane that is already floating is updated in place, so its position in
-    /// [`Self::floating`] — and the focus index that names it — does not move.
+    /// A pane that is already floating is updated in place, so its position in [`Self::floating`] and its focus index do not move.
     pub fn to_float(&mut self, pane: PaneId, bounds: Rectangle, origin: Option<FloatOrigin>) {
         self.next_z_index += 1;
         let z = self.next_z_index;
@@ -458,14 +447,9 @@ impl ScratchpadState {
         self.focused_float = Some(index);
     }
 
-    /// Floats the focused pane out of its grid cell, or embeds it back if it is
-    /// already floating.
+    /// Floats the focused pane out of its grid cell, or embeds it back if it is already floating.
     ///
-    /// A floated pane keeps its place in `tab.panes` but loses its grid cell, so
-    /// the grid stops painting it and the float layer takes over — the same split
-    /// of duties the scratchpad uses. Floating one member of a stack leaves its
-    /// siblings in their cell; the last pane of a tab is refused, because a tab
-    /// with no tiled pane has nothing left to draw the layout around.
+    /// A floated pane keeps its place in `tab.panes` but loses its grid cell; the last pane of a tab is refused.
     pub fn toggle_float_pane(&mut self, app: &mut AppState) {
         let tab_index = app.active_tab;
         let Some(active) = active_pane_id(app) else {
@@ -535,8 +519,7 @@ impl ScratchpadState {
 
     /// Hides or shows the focused floating pane.
     ///
-    /// Hiding the float that holds the keys moves the tab's focus to a tiled
-    /// cell, so typing cannot land in a pane that is not drawn.
+    /// Hiding the float that holds the keys moves the tab's focus to a tiled cell, so typing never lands in a pane that is not drawn.
     pub fn toggle_hide_float(&mut self, app: &mut AppState) {
         let Some(active) = active_pane_id(app) else {
             return;

@@ -1,10 +1,6 @@
-//! Session persistence: the grid a live tab runs on and the split tree a session
-//! file stores, converted in one place.
+//! Session persistence: converts between a live tab's grid and the split tree a session file stores.
 //!
-//! `ghostwave::layout::Node` stays the on-disk shape, so the macroquad
-//! front-end keeps reading the same files. A session stores a pane by its index
-//! inside its tab, while a live tab addresses it by [`PaneId`]; the caller
-//! supplies that mapping in both directions.
+//! The caller supplies the pane-index <-> [`PaneId`] mapping in both directions; `ghostwave::layout::Node` stays the on-disk shape.
 
 use ghostwave::layout::Node;
 use iced::widget::pane_grid::{self, Configuration};
@@ -13,19 +9,16 @@ use crate::app::GridPane;
 use crate::pane::PaneId;
 use crate::panes_grid;
 
-/// The grid for a session tree: one cell per leaf, a stack's panes sharing one
-/// cell.
+/// The grid for a session tree: one cell per leaf, a stack's panes sharing one cell.
 ///
-/// `id_of` maps an index in the session to the identity of the pane that index
-/// names.
+/// `id_of` maps a session index to the identity of the pane it names.
 pub fn state_from_node(node: &Node, id_of: impl Fn(usize) -> PaneId) -> pane_grid::State<GridPane> {
     pane_grid::State::with_configuration(configuration(node, &id_of))
 }
 
 /// The session tree for a grid, as its layout reads today.
 ///
-/// `index_of` maps a pane's identity back to its index in the session. Zoom is a
-/// view state and has no tree of its own, so it is not persisted.
+/// `index_of` maps a pane's identity back to its session index; zoom is view state and is not persisted.
 pub fn node_from_state(
     state: &pane_grid::State<GridPane>,
     index_of: impl Fn(PaneId) -> usize,
@@ -35,8 +28,7 @@ pub fn node_from_state(
 
 /// The grid configuration for a tree node.
 ///
-/// A split keeps its ratio as written: a tree ratio is the share of the region
-/// given to its `a` side, which is the ratio the grid stores for the same split.
+/// A split keeps its ratio as written: a tree ratio is the share of the region given to its `a` side, which is the grid's ratio.
 fn configuration(node: &Node, id_of: &impl Fn(usize) -> PaneId) -> Configuration<GridPane> {
     match node {
         Node::Leaf { pane } => Configuration::Pane(GridPane::single(id_of(*pane))),

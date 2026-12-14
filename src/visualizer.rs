@@ -1,8 +1,6 @@
 //! Ghostwave synthwave visualizer pane for iced 0.14.
 //!
-//! Renders an interactive 3D perspective rolling synthwave grid,
-//! undulating neon spectral terrain peaks, and cyber matrix particle rain
-//! as an iced [`canvas::Program`].
+//! An interactive 3D perspective rolling synthwave grid, undulating neon spectral terrain and cyber matrix particle rain, as an iced [`canvas::Program`].
 
 use ghostwave::theme::Theme as GhostTheme;
 use iced::keyboard::key::Named;
@@ -282,10 +280,9 @@ impl VisualizerPane {
         self.tick(dt);
     }
 
-    /// Handles keyboard input directly on the pane.
+    /// Handles keyboard input directly on the pane; returns whether the key was handled.
     ///
     /// Spacebar cycles color mode; `+`/`=` increases speed; `-`/`_` decreases speed.
-    /// Returns `true` if the key was handled.
     pub fn handle_key(&mut self, key: &Key) -> bool {
         match key {
             Key::Named(Named::Space) => {

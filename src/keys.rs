@@ -1,7 +1,6 @@
 //! iced keyboard events -> the app crate's VT key encoding.
 //!
-//! `libghostty_vt::key::Key` is a W3C key list and iced reports the *physical*
-//! key as a W3C code too, so this module is the mapping table between the two.
+//! `libghostty_vt::key::Key` is a W3C key list and iced reports the physical key as a W3C code, so this is the table between the two.
 
 use ghostwave::keymap::KeyPress;
 use libghostty_vt::key::{Key, Mods};
@@ -13,9 +12,7 @@ use keyboard::key::Code as C;
 
 /// Encodes an iced key press as the app crate's [`KeyPress`].
 ///
-/// `None` when the press carries no VT-representable key: an unidentified
-/// physical key, a modifier-only press, or a W3C code that has no
-/// `libghostty_vt::key::Key` counterpart (see [`code_to_key`]).
+/// `None` when the press carries no VT-representable key: an unidentified physical key, a modifier-only press, or a code with no [`code_to_key`] mapping.
 pub fn keypress(
     key: &keyboard::Key,
     physical: keyboard::key::Physical,

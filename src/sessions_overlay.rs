@@ -1,10 +1,6 @@
 //! Named-session picker: the modal list the Session-mode `w` bind opens.
 //!
-//! The widget owns the list and the selection; every key becomes a
-//! [`SessionsMessage`] and every message becomes a [`SessionsAction`], which
-//! [`crate::session`] applies to the workspace. Nothing here reads or writes the
-//! data dir — the list is handed in by the session module, because a picker that
-//! listed the disk itself could not be driven in a test without touching it.
+//! Every key becomes a [`SessionsMessage`] and every message a [`SessionsAction`]; the list is handed in by [`crate::session`], never read from disk here.
 
 use std::collections::HashMap;
 
@@ -77,11 +73,9 @@ pub struct SessionsOverlay {
 }
 
 impl SessionsOverlay {
-    /// A picker over `names`, selecting `current`, badging the sessions whose
-    /// remote kind is in `kinds`.
+    /// A picker over `names`, selecting `current`, badging the sessions whose remote kind is in `kinds`.
     ///
-    /// The current name is added when the disk does not know it yet (a session
-    /// created this run), so the list always shows where the user is.
+    /// The current name is added when the disk does not know it yet, so the list always shows where the user is.
     pub fn new(
         current: impl Into<String>,
         names: Vec<String>,
@@ -172,9 +166,6 @@ impl SessionsOverlay {
 }
 
 /// Translates a key into a picker message while the picker owns the keyboard.
-///
-/// The binds are the reference manager's: `k` asks for the same remote-kill the
-/// reference's `k kill remote` hint promises.
 pub fn handle_key(key: &Key, modifiers: Modifiers) -> Option<SessionsMessage> {
     match key.as_ref() {
         Key::Named(Named::Escape) => Some(SessionsMessage::Close),

@@ -1,7 +1,6 @@
 //! Bridges the app crate's std-mpsc pty reader into an iced futures [`Stream`].
 //!
-//! One thread per pane coalesces whatever the reader has queued into one message, so
-//! a burst of output costs one iced update; the pane tag lives in the slot.
+//! One thread per pane coalesces the reader's queue into one message, so a burst of output costs one iced update; the pane tag lives in the slot.
 
 use std::pin::Pin;
 use std::sync::{mpsc, Arc, Mutex};
@@ -12,10 +11,9 @@ use iced::futures::{Stream, StreamExt};
 
 use crate::Message;
 
-/// Cap, in bytes, on **every** coalesced output message this bridge sends. The
-/// coalesce loop stops extending past it, and a reader chunk larger than the cap is
-/// split before it is sent, so one iced update's `vt_write` never exceeds it — that
-/// is the longest a key can wait behind one update.
+/// Cap, in bytes, on every coalesced output message this bridge sends.
+///
+/// The loop stops extending past it and a larger reader chunk is split, so one update's `vt_write` never exceeds it — the longest a key waits behind one update.
 const COALESCE_CAP: usize = 32 * 1024;
 
 /// Messages in flight between the bridge thread and the UI. With every message at
@@ -71,10 +69,8 @@ fn send_blocking(tx: &mut fmpsc::Sender<BridgeMsg>, mut msg: BridgeMsg) -> bool 
 }
 
 /// Sends `buf` as one or more `COALESCE_CAP`-sized data messages, then empties it.
-/// A single reader chunk can exceed the cap (`spawn_reader` reads up to 64 KiB,
-/// `src/pty.rs:133`), so the split is what makes "at most `COALESCE_CAP` per
-/// `Message::Output`" true instead of merely typical. Returns false once the UI
-/// side is gone.
+///
+/// The split is what makes "at most `COALESCE_CAP` per `Message::Output`" true. Returns false once the UI side is gone.
 fn send_data(tx: &mut fmpsc::Sender<BridgeMsg>, buf: &mut Vec<u8>) -> bool {
     let mut start = 0;
     while start < buf.len() {

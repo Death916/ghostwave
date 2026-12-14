@@ -23,8 +23,7 @@ use crate::ui_fonts;
 
 /// Background kept between the terminal areas of two neighbouring panes, in px.
 ///
-/// Half of it is each pane's own side of the divider, so the terminal areas stay
-/// apart without the frames being separated: the cells themselves touch.
+/// Half is each pane's side of the divider, so the terminal areas stay apart while the cells themselves touch.
 pub const PANE_GAP: f32 = 4.0;
 
 /// Inset of a pane's terminal area inside its cell, in px.
@@ -66,29 +65,19 @@ pub fn click_to_pane_index(
     cell_active_pane_index(grid, cell, |id| tab.index_of(id))
 }
 
-/// Gutter the grid leaves between neighbouring cells, in px.
+/// Gutter the grid leaves between neighbouring cells, in px: none.
 ///
-/// None, ever. A frame is drawn on a cell's own outermost pixels, so any gutter
-/// iced inserted would sit *between* the frames of two neighbours and show the
-/// window background on the edge they share — which reads as a missing frame
-/// line exactly where the panes meet. The space that keeps the terminal areas
-/// apart is [`inset`]'s, and a split is still grabbable through
-/// [`SPLIT_GRAB_W`].
+/// Cells touch so neighbouring frames meet; the gap that separates terminal areas is [`inset`]'s and a split is grabbable via [`SPLIT_GRAB_W`].
 pub const SPACING: f32 = 0.0;
 
 /// Width of the band, in px, in which a split can be grabbed, with frames on.
 ///
-/// The grid has no spacing of its own to grab, so this is handed to iced as the
-/// split's leeway; iced makes the hit area `spacing + leeway` wide, centred on
-/// the split, which keeps the 4px band the old gutter gave. It is handed over
-/// only when frames are on: without them there is nothing to grab between the
-/// panes, and a band there would swallow the click that should focus the pane.
+/// Handed to iced as split leeway only with frames on — without frames a band would swallow the click that focuses the pane.
 pub const SPLIT_GRAB_W: f32 = 4.0;
 
 /// Inset of a pane's terminal area inside its cell, in px.
 ///
-/// [`PANE_GAP`] split over the two panes that share an edge, plus
-/// [`PANE_INSET`]; zero without frames, so panes touch.
+/// [`PANE_GAP`] split over the two panes sharing an edge plus [`PANE_INSET`]; zero without frames, so panes touch.
 pub fn inset(frames: bool) -> f32 {
     if frames {
         PANE_INSET + PANE_GAP / 2.0
@@ -108,8 +97,7 @@ pub struct CellMetrics {
 
 /// The frame stroke and the inset a cell's terminal area sits at, in px.
 ///
-/// The padding is the same focused or not, so changing focus never moves the
-/// text or resizes the terminal; only the stroke width follows focus.
+/// The padding is the same focused or not, so focus never moves text or resizes the terminal; only the stroke width follows focus.
 pub fn cell_metrics(frames: bool, focused: bool) -> CellMetrics {
     let frame = if !frames {
         0.0
@@ -611,12 +599,9 @@ fn grid<'a>(state: &'a AppState, mouse_tracking: Vec<usize>) -> PaneGrid<'a, Mes
     .height(Fill)
 }
 
-/// A content pane's own widget tree, inset inside its cell's frame and clipped
-/// to it.
+/// A content pane's own widget tree, inset inside its cell's frame and clipped to it.
 ///
-/// The pane is not a terminal, so it brings its own widget instead of a
-/// [`PaneCanvas`]: the preview's line and image views, the AI chat's cards, or
-/// the visualizer's canvas program.
+/// The pane is not a terminal, so it brings its own widget instead of a [`PaneCanvas`].
 fn content_body<'a>(
     content: &'a ContentPane,
     inset: f32,
@@ -706,11 +691,7 @@ fn grid_style(theme: &GhostTheme) -> pane_grid::Style {
 
 /// One pane's terminal, painted at the canvas's own bounds.
 ///
-/// Generic over the geometry renderer so a headless test can draw it through
-/// iced's own widget path, layout, translation and clip.
-/// Mouse events are forwarded into the pane in its own coordinates, exactly as
-/// the canvas layer forwards them. `bounds` is the canvas's own rect in window
-/// coordinates, so the pane-local position is the cursor offset into it.
+/// Mouse events arrive in pane coordinates; `bounds` is the canvas's rect in window coords, so pane-local position is the cursor offset.
 pub struct PaneCanvas {
     /// Tab these panes belong to, so forwarded events can be tagged.
     pub tab: usize,
@@ -718,10 +699,7 @@ pub struct PaneCanvas {
     pub pane: usize,
     /// The pane's identity.
     ///
-    /// Events are tagged with this rather than the index: the index is only
-    /// meaningful for the layout generation that produced it, so a focus change,
-    /// close or split between a press and the motion events that follow it would
-    /// resolve an index against a different pane.
+    /// Events are tagged with this rather than the index, which is only meaningful for the layout generation that produced it.
     pub pane_id: PaneId,
     pub handle: SharedPane,
     pub cell: CellDims,
@@ -1220,10 +1198,7 @@ mod tests {
         }
     }
 
-    /// The frame is drawn on every edge of a cell, the ones it shares with a
-    /// neighbour included: with frames on, a cell's stroke and its neighbour's
-    /// meet on the boundary, so the shared edge shows a frame line instead of a
-    /// band of window background.
+    /// The frame is drawn on every edge of a cell, shared ones included, so with frames on a cell's stroke and its neighbour's meet on the boundary and show a frame line.
     #[test]
     fn framed_panes_carry_their_frame_on_shared_edges() {
         // Two panes, side by side.

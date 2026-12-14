@@ -1,8 +1,6 @@
-//! File preview pane for ghostwave iced front-end: text, directory, binary, or image.
+//! File preview pane for the iced front-end: text, directory, binary, or image.
 //!
-//! Provides file type detection, scrollable text line display with monospace font and line numbers,
-//! directory sorting with icons/badges, hex dump and metadata views for binary files, and
-//! zoom/pan visual preview for images.
+//! Detects the file type and shows a scrollable numbered text view, a sorted directory, a hex/metadata view, or a zoom/pan image view.
 
 use std::cmp::Ordering;
 use std::fs;
@@ -892,8 +890,7 @@ pub fn wrap_line(line: &str, max_chars: usize) -> Vec<String> {
 
 /// Reads at most `limit` leading bytes of `path`, for header parsing and truncated previews.
 ///
-/// A file shorter than `limit` yields fewer bytes rather than an error; `Err` means the file
-/// could not be opened or read.
+/// A shorter file yields fewer bytes rather than an error; `Err` means the file could not be opened or read.
 fn read_prefix(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)?.take(limit).read_to_end(&mut bytes)?;
