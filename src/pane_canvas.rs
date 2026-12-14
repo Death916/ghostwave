@@ -98,10 +98,9 @@ pub fn format_pane_label(
     }
 }
 
-/// Returns a cell's label string from its pane handle, 1-based position and optional stack info.
+/// A cell's label from its pane handle, 1-based position and optional stack info.
 ///
-/// A remote pane's label also carries its connection state: a disconnected pane
-/// shows no output of its own, so its label band is where it asks to be connected.
+/// A remote pane's label also carries its connection state.
 pub fn cell_label(
     pane: &SharedPane,
     index: usize,
@@ -142,22 +141,15 @@ fn remote_status(pane: &Pane) -> Option<String> {
     }
 }
 
-/// The x a search row's gutter marker is drawn at: one cell left of the text
-/// origin, but never outside the canvas.
-///
-/// The gutter is only `padding` wide, so a cell wider than the gutter would
-/// otherwise put the marker's ink past the canvas edge and onto the pane's own
-/// frame stroke. Clamping keeps the marker visible and the stroke intact.
+/// The x a search row's gutter marker is drawn at: one cell left of the text origin,
+/// clamped into the canvas so a cell wider than the gutter cannot put ink on the pane's
+/// frame stroke.
 fn marker_x(padding: f32, cell_w: f32) -> f32 {
     (padding - cell_w).max(0.0)
 }
 
-/// The canvas-space rectangle a placement's image covers.
-///
-/// A placement's geometry is anchored at the terminal's text origin, i.e. the
-/// pane rect inset by `padding` — carrying that inset here is what keeps image
-/// ink off the pane's frame stroke. Takes and returns plain numbers so the pass
-/// can be checked without a renderer.
+/// The canvas-space rectangle a placement's image covers, anchored at the text
+/// origin (the pane rect inset by `padding`) so image ink stays off the frame stroke.
 pub(crate) fn placement_rect(
     b: &PlacementBox,
     origin: (f32, f32),
@@ -168,8 +160,7 @@ pub(crate) fn placement_rect(
 
 /// A pane's rect plus the padding its frame reserves.
 ///
-/// The image pass is clipped to `bounds` inset by `padding`, which is what keeps
-/// image ink off the pane's stroke no matter where a placement sits.
+/// The image pass is clipped to `bounds` inset by `padding`, which keeps image ink off the stroke.
 #[derive(Clone, Copy)]
 pub(crate) struct PaneBody {
     pub bounds: Rectangle,
@@ -205,9 +196,7 @@ fn fill_rect<R: iced::advanced::Renderer>(renderer: &mut R, bounds: Rectangle, c
 
 /// Paints the placements one layer at a time, clipped to the pane body.
 ///
-/// Kitty puts a placement either below the background, between background and
-/// text, or above text, and the pane has to paint the matching group before or
-/// after its cells to preserve that order.
+/// Kitty puts a placement below the background, between background and text, or above text.
 fn paint_placement_layer<R>(
     renderer: &mut R,
     images: &mut crate::pane::ImageCache,
@@ -241,10 +230,7 @@ fn paint_placement_layer<R>(
 
 /// The rectangle a cursor of `style` covers in the cell at `origin`.
 ///
-/// `origin` is the cell's top-left corner and `cell` its pitch, both in
-/// canvas-local px. A bar is an eighth of the cell wide (at least one pixel, so
-/// it survives a small font), an underline one pixel tall on the cell's last
-/// row, and every other style — block, hollow, … — the whole cell box.
+/// `origin` and `cell` are canvas-local px; bar is 1/8 cell (min 1px), underline 1px on the last row.
 pub(crate) fn cursor_geometry(
     origin: Point,
     cell: Size,
@@ -522,9 +508,7 @@ fn palette_fingerprint(palette: &[RgbColor; 256]) -> u64 {
 
 /// Paints one pane's terminal content into `rect`, in window coordinates.
 ///
-/// `scale` is the device ratio; it decides which cells may join a text
-/// run (see [`near_subpixel_edge`]). `focused` decides whether the cursor is a
-/// solid block with inverted text or a hollow outline.
+/// `scale` (device ratio) decides which cells join a run; `focused` picks a solid or hollow cursor.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_pane<R>(
     renderer: &mut R,
@@ -643,13 +627,9 @@ where
         .flatten();
     let mut cursor_wide = false;
     let mut cursor_cell_fill: Option<Color> = None;
-    // Kitty images: BelowBg goes before the pane background quad, BelowText goes
-    // after the pane background quad and before cell fills/text, and AboveText
-    // goes in its own layer after all rows and cursor so it composites above
-    // text. Everything is clipped to the pane body, so a placement can never
-    // paint on the pane's frame stroke. Virtual (unicode-placeholder) placements
-    // are not in the explicit list — their position lives in the placeholder
-    // cells, so they are reconstructed from this frame's snapshot.
+    // Kitty z-order: BelowBg before the pane background quad, BelowText after it and
+    // before cells, AboveText last; every pass is clipped to the pane body. Virtual
+    // (unicode-placeholder) placements are rebuilt from this frame's snapshot.
     let mut boxes = pane_placement_boxes(term, cell);
     if term.saw_kitty_graphics {
         let virtual_boxes = placements.update(&term.term, &snapshot, row_it, cell);
@@ -1280,8 +1260,7 @@ fn near_subpixel_edge(device_x: f32) -> bool {
 
 /// Draws one run (or cell) of text and counts the primitive.
 ///
-/// `ascent` is the face's baseline-to-top distance at `font_px`, hoisted by the
-/// caller so a run does not take the metric cache's lock.
+/// `ascent` is the face's baseline-to-top distance at `font_px`, passed in so the caller's lock is not retaken.
 #[allow(clippy::too_many_arguments)]
 fn emit_text<R>(
     renderer: &mut R,
@@ -1350,13 +1329,8 @@ fn luma_gap(a: Color, b: Color) -> f32 {
     (luma(a) - luma(b)).abs()
 }
 
-/// The band painted behind selected cells.
-///
-/// The theme's `selection` colour is used when it reads against the pane's
-/// background. Themes whose selection colour sits almost on top of their
-/// background (tokyonight: `#283457` on `#1a1b26`) would give a highlight that
-/// is invisible on screen, so the band is mixed toward the foreground until it
-/// is legible.
+/// The band painted behind selected cells: the theme's `selection` colour, mixed
+/// toward the foreground when it reads too close to the pane background.
 fn selection_band(theme: &GhostTheme, pane_bg: Color, ink: Color) -> Color {
     let band = rgb(theme.selection);
     if luma_gap(band, pane_bg) >= 0.15 {
@@ -1399,13 +1373,8 @@ mod tests {
     use ghostwave::term::PlacementBox;
     use libghostty_vt::kitty::graphics::Layer;
 
-    /// The image pass draws inside the pane body, so its ink cannot reach the
-    /// frame stroke.
-    ///
-    /// `paint_pane` gives the pass the pane's rect and the padding the frame
-    /// reserves, and a placement's own geometry starts at the text origin — so
-    /// the destination has to carry that inset. RED first: `PlacementBox` and
-    /// the pass did not exist when this test was written.
+    /// The image pass draws inside the pane body: its ink cannot reach the frame
+    /// stroke, because the destination carries the pane's padding inset.
     #[test]
     fn an_image_is_drawn_inside_the_pane_body() {
         let pane = (40.0, 12.0);
@@ -1516,8 +1485,7 @@ mod tests {
 
     /// A pane with no child process: an empty terminal a test can feed bytes to.
     ///
-    /// The panes are built by hand rather than through `pane::into_pane`, which
-    /// forks a pty; a childless terminal needs none of that.
+    /// Built by hand; `pane::into_pane` forks a pty, which a childless terminal does not need.
     fn headless_pane(cols: u16, rows: u16, cell: CellDims) -> Pane {
         let term =
             ghostwave::term::TermPane::new(cols, rows, cell, None, &[], None, 1000, 0, false, None)
@@ -1556,9 +1524,7 @@ mod tests {
 
         /// How much of `ink` covers the pixel at (x, y), `0.0..=1.0`.
         ///
-        /// A pixel is a blend of the background and the ink, so the coverage is
-        /// the position along that segment; the mean over the channels the two
-        /// colours actually differ in is robust to antialiasing.
+        /// The mean over channels the two colours differ in is robust to antialiasing.
         fn coverage(&self, x: u32, y: u32, bg: (u8, u8, u8), ink: (u8, u8, u8)) -> f32 {
             let px = self.at(x, y);
             let mut sum = 0.0;
@@ -1757,13 +1723,8 @@ mod tests {
             .map(|vp| (vp.x, vp.y))
     }
 
-    /// A cursor of `style` puts ink inside its own cell, at 1.0 and at the
-    /// laptop's 1.25 device ratio.
-    ///
-    /// Rasterised through `iced_tiny_skia`, i.e. the renderer the app draws
-    /// with. The cell under the cursor holds a space, so the only ink in it is
-    /// the cursor's: a shape that never reaches the pixmap leaves the cell at
-    /// exactly the pane background, which is the bug this pins.
+    /// A cursor of `style` puts ink inside its own cell at 1.0 and 1.25 device
+    /// ratio: the cell holds a space, so the cursor is the only ink in it.
     #[test]
     fn the_cursor_is_painted_inside_its_cell() {
         let cell = CellDims {
@@ -1852,12 +1813,8 @@ mod tests {
         }
     }
 
-    /// The cursor survives a repaint that carries no new terminal output.
-    ///
-    /// `paint_pane` ends every frame with `set_dirty(Clean)`, and the app
-    /// repaints on ticks that produce no output — so the frame the owner sits
-    /// looking at is this one. If the render state dropped the cursor position
-    /// on a clean update, the second frame would lose the cursor's ink.
+    /// The cursor survives a repaint that carries no new terminal output: the frame
+    /// after a clean update still draws its ink.
     #[test]
     fn the_cursor_survives_a_repaint_with_no_new_output() {
         let cell = CellDims {
@@ -1902,13 +1859,8 @@ mod tests {
         }
     }
 
-    /// The cursor's ink reaches the window at the position the pane actually
-    /// sits, at 1.0 and 1.25.
-    ///
-    /// The canvas draws the pane translated to the widget's position and the
-    /// frame is composited through the renderer's layer stack; a shape that
-    /// survives the paint can still be lost in the compositing, which is the
-    /// failure this app has hit before with canvas rectangles.
+    /// The cursor's ink reaches the window at the position the pane sits, at 1.0
+    /// and 1.25: it must survive the renderer's layer compositing, not just the paint.
     #[test]
     fn the_cursor_reaches_the_window_at_the_panes_own_offset() {
         let cell = CellDims {
@@ -1996,13 +1948,8 @@ mod tests {
         }
     }
 
-    /// The marker's ink stays on the canvas, whatever the font makes a cell.
-    ///
-    /// It is drawn one cell left of the text origin and the gutter is only
-    /// `padding` wide, so from `cell_w > padding` on that position is outside
-    /// the canvas; from `cell_w > padding + inset` (font_size >= 17 at the
-    /// defaults) the ink reaches the pane's frame stroke. The x is canvas-local,
-    /// so `0.0` is the canvas edge.
+    /// The gutter marker's ink stays on the canvas whatever the font makes a cell;
+    /// its x is canvas-local, so `0.0` is the canvas edge.
     #[test]
     fn search_marker_stays_inside_the_canvas() {
         // (padding, cell_w) -> where the ink starts, canvas-local.
