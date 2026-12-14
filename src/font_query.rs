@@ -126,16 +126,9 @@ impl Scanner {
     }
 }
 
-/// The family as it may be encoded into a reply: control characters removed and
-/// the result capped at [`MAX_FAMILY`] bytes without splitting a character.
-///
-/// The family is Fontconfig metadata read from installed fonts, and its bytes
-/// go directly into the child pty, so anything a terminal would act on is
-/// dropped here rather than escaped. `char::is_control` covers the Unicode `Cc`
-/// category — C0 (`0x00..=0x1f`), DEL (`0x7f`) and C1 (`0x80..=0x9f`) — so a
-/// family cannot smuggle in an ESC, a BEL or an 8-bit CSI. A normal family name
-/// has no control characters and is well under the cap, so it comes back
-/// unchanged; a family that is nothing but control characters yields `""`.
+/// The family as it may be encoded into a reply: control characters (Unicode `Cc`:
+/// C0, DEL, C1) removed and the result capped at [`MAX_FAMILY`] bytes without
+/// splitting a character; a family of nothing but controls yields `""`.
 fn encodable_family(family: &str) -> String {
     let mut out = String::new();
     for c in family.chars() {

@@ -295,15 +295,9 @@ pub fn fallback_bytes(limit: usize) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-/// Renders untrusted text safe for one terminal line.
-///
-/// Every Unicode control character — C0 (including ESC and BEL), DEL and the C1
-/// block U+0080–U+009F — and every bidirectional formatting control (U+061C,
-/// U+200E–U+200F, U+202A–U+202E, U+2066–U+2069) is replaced by its `\u{...}`
-/// escape, so Fontconfig metadata cannot inject terminal escape sequences into
-/// the inherited stderr, nor reorder the diagnostic to spoof its own family and
-/// list boundaries in a bidi-capable terminal. Printable text passes through
-/// unchanged, so the diagnostic stays readable.
+/// Renders untrusted text safe for one terminal line: every control character (C0,
+/// DEL, C1) and every bidirectional formatting control is replaced by its `\u{...}`
+/// escape; printable text passes through unchanged.
 fn loggable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {

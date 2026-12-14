@@ -135,15 +135,9 @@ impl PaletteState {
         }
     }
 
-    /// Returns filtered action items matching the current search query.
-    ///
-    /// Supports dynamic command prefixes (`open `, `ssh `, `ds `, `dsp `, `dss `,
-    /// `durable`), theme filtering, and fuzzy/substring matching across title,
-    /// category, and keybinding shortcuts. `ds <host>` opens where the caller's
-    /// `default_placement` says and `dsp`/`dss` force it; their titles state the
-    /// choice. `ds <host>` and `ssh <host>` also offer the durable session of a
-    /// host the palette was told about, and `durable` lists those sessions, so
-    /// the difference between the two connections is visible before one is made.
+    /// Returns filtered action items matching the current search query: fuzzy or
+    /// substring across title, category and keybinding, plus theme filtering and the
+    /// `open`/`ssh`/`ds`/`dsp`/`dss`/`durable` prefixes. `dsp`/`dss` force a placement.
     pub fn filtered_items(&self) -> Vec<PaletteItem> {
         let trimmed = self.query.trim();
         if trimmed.is_empty() {

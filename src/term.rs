@@ -1594,15 +1594,9 @@ impl TermPane {
         self.force_repaint = true;
     }
 
-    /// Whether the pane is showing the primary screen, the one the scrollback
-    /// belongs to.
-    ///
-    /// Full-screen programs (`less`, `vim`, `htop`) switch to the alternate
-    /// screen while they run; the alternate screen keeps no history, so this is
-    /// also the answer to "does the pane have scrollback to scroll right now".
-    /// A failed read reports `false`: callers that take a key away from the
-    /// program use this, and a program that owns the key is safer than one that
-    /// silently loses it.
+    /// Whether the pane is showing the primary screen, the one the scrollback belongs
+    /// to. A failed read reports `false`, so a key is left to the program rather than
+    /// silently taken from it.
     pub fn on_primary_screen(&self) -> bool {
         matches!(self.term.active_screen(), Ok(Screen::Primary))
     }
