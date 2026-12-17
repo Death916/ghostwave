@@ -32,8 +32,8 @@ iced = { version = "0.14", features = [
 ] }
 # PTY handling (forkpty, winsize) — pty module lives under the "term" feature
 nix = { version = "0.31.2", features = ["term", "fs", "signal", "process", "user", "ioctl", "poll"] }
-# font glyph coverage checks for the fallback chain
-fontdue = "0.9"
+# lightweight font table parsing (cmap coverage + cell metrics, no outline rasterization)
+ttf-parser = "0.25"
 # config file + session state
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

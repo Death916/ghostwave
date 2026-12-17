@@ -470,7 +470,7 @@ fn write_worker(
         }
         if written > cap.saturating_add(HYSTERESIS_BYTES) {
             let _ = writer.flush();
-            truncate_log_front(&path, cap);
+            truncate_log_front_in_place(&path, cap);
             if let Ok(file) = std::fs::OpenOptions::new().append(true).open(&path) {
                 writer = std::io::BufWriter::with_capacity(65536, file);
             }
@@ -480,36 +480,83 @@ fn write_worker(
     let _ = writer.flush();
 }
 
+/// Streams the last `keep` bytes of `path` (starting after the first newline at
+/// or after that cut) into an atomic sibling temp file and renames it over
+/// `path`, using a fixed 64 KiB buffer so a 32 MiB log never spikes the heap.
+/// Returns `true` when the file was truncated and rewritten.
+fn truncate_log_front_in_place(path: &Path, keep: u64) -> bool {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    if len <= keep {
+        return false;
+    }
+    let Ok(mut src) = std::fs::File::open(path) else {
+        return false;
+    };
+    let cut_origin = len - keep;
+    if src.seek(SeekFrom::Start(cut_origin)).is_err() {
+        return false;
+    }
+
+    // Scan for the first newline at or after `cut_origin` without loading the
+    // whole tail into memory.
+    let mut buf = [0u8; 64 * 1024];
+    let mut scanned: u64 = 0;
+    let mut start = cut_origin;
+    loop {
+        let Ok(n) = src.read(&mut buf) else {
+            return false;
+        };
+        if n == 0 {
+            break;
+        }
+        if let Some(pos) = buf[..n].iter().position(|&b| b == b'\n') {
+            start = cut_origin + scanned + pos as u64 + 1;
+            break;
+        }
+        scanned += n as u64;
+    }
+
+    if src.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = path.with_file_name(format!("{name}.tmp.{}", std::process::id()));
+    let ok = std::fs::File::create(&tmp).and_then(|mut dst| {
+        loop {
+            let n = src.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n])?;
+        }
+        dst.sync_all()?;
+        drop(dst);
+        std::fs::rename(&tmp, path)
+    });
+    if ok.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 /// Keep only the last `keep` bytes of a log, starting at the first newline at or
 /// after that cut, and rewrite the file atomically. Returns the retained tail, or
 /// empty when nothing was cut or the file could not be rewritten.
 pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Vec::new();
-    };
-    let len = meta.len();
-    if len <= keep {
+    if !truncate_log_front_in_place(path, keep) {
         return Vec::new();
     }
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return Vec::new();
-    };
-    use std::io::{Read, Seek, SeekFrom};
-    if f.seek(SeekFrom::Start(len - keep)).is_err() {
-        return Vec::new();
-    }
-    let mut tail = Vec::with_capacity(keep as usize);
-    if f.read_to_end(&mut tail).is_err() {
-        return Vec::new();
-    }
-    let tail = match tail.iter().position(|&b| b == b'\n') {
-        Some(cut) => tail.split_off(cut + 1),
-        None => tail,
-    };
-    if write_atomic(path, &tail).is_err() {
-        return Vec::new();
-    }
-    tail
+    std::fs::read(path).unwrap_or_default()
 }
 
 /// Replays a pane's logged pty output into a fresh terminal (screen and scrollback) and returns the bytes for the caller to seed the new log.
@@ -523,7 +570,7 @@ pub fn replay_pane_log(
     let path = pane_log_path(name);
     let oversized = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > cap_bytes);
     if oversized {
-        truncate_log_front(&path, cap_bytes);
+        truncate_log_front_in_place(&path, cap_bytes);
     }
     let Ok(data) = std::fs::read(&path) else {
         return Vec::new();

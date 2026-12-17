@@ -182,7 +182,7 @@ static SELF_TEST_DRAG_DONE: std::sync::atomic::AtomicBool =
 static VIZ_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 impl App {
-    fn new(config: Config) -> (Self, Task<Message>) {
+    fn new(config: Config, fallback_fonts: Vec<Vec<u8>>) -> (Self, Task<Message>) {
         let cell = pane::cell_dims(ui_fonts::primary_bytes(), config.font_size, config.row_gap);
         let mut state = AppState::new(config, cell, START_WINDOW).expect("spawn the first pane");
         ui_session::restore_last(&mut state);
@@ -198,11 +198,17 @@ impl App {
             state.current().name,
             state.current().panes.iter().filter(|p| p.is_some()).count()
         );
-        let scale = iced::window::latest()
-            .and_then(|id| iced::window::scale_factor(id))
-            .map(Message::Scaled);
+        let mut tasks = Vec::with_capacity(fallback_fonts.len() + 1);
+        tasks.push(
+            iced::window::latest()
+                .and_then(|id| iced::window::scale_factor(id))
+                .map(Message::Scaled),
+        );
+        for bytes in fallback_fonts {
+            tasks.push(iced::font::load(bytes).map(|_| Message::Noop));
+        }
 
-        (Self { state }, scale)
+        (Self { state }, Task::batch(tasks))
     }
 
     fn title(&self) -> String {
@@ -938,8 +944,24 @@ fn main() -> iced::Result {
     let config = Config::load();
     ui_fonts::init(config.font_family.as_deref());
 
+    let fallbacks = ui_fonts::fallback_bytes(12);
+    // Extract compact cmap coverage tables before moving the raw bytes into
+    // iced's font loader task; loading via `iced::font::load` in `App::new`
+    // avoids retaining extra copies in `iced::Settings::fonts` and `iced_winit`.
+    ui_fonts::register_fallbacks(&fallbacks);
+    let fallback_slot = std::sync::Mutex::new(Some(
+        fallbacks.into_iter().map(|(_, bytes)| bytes).collect::<Vec<_>>(),
+    ));
+
     let boot = config.clone();
-    let mut app = iced::application(move || App::new(boot.clone()), App::update, App::view)
+    let mut app = iced::application(
+        move || {
+            let fonts = fallback_slot.lock().unwrap().take().unwrap_or_default();
+            App::new(boot.clone(), fonts)
+        },
+        App::update,
+        App::view,
+    )
         .title(App::title)
         .subscription(App::subscription)
         .window_size(START_WINDOW)
@@ -950,12 +972,5 @@ fn main() -> iced::Result {
         app = app.font(custom_bytes);
     }
     app = app.default_font(ui_fonts::primary());
-    let fallbacks = ui_fonts::fallback_bytes(12);
-    for (_, bytes) in &fallbacks {
-        app = app.font(bytes.clone());
-    }
-    // Registered with iced *and* kept parsed, so the painter can ask which face
-    // has a codepoint the primary lacks.
-    ui_fonts::register_fallbacks(fallbacks);
     app.run()
 }

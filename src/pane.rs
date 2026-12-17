@@ -953,12 +953,21 @@ pub fn cell_dims(font_bytes: &[u8], font_px: f32, row_gap: f32) -> CellDims {
 /// Metrics of one face, or `None` when it does not parse or lacks horizontal
 /// line metrics.
 fn dims_from(font_bytes: &[u8], font_px: f32, row_gap: f32) -> Option<CellDims> {
-    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default()).ok()?;
-    let m = font.horizontal_line_metrics(font_px)?;
-    let ascent = m.ascent;
-    let descent = -m.descent;
+    let face = ttf_parser::Face::parse(font_bytes, 0).ok()?;
+    let upem = face.units_per_em();
+    if upem == 0 {
+        return None;
+    }
+    let scale = font_px / upem as f32;
+    let ascent = face.ascender() as f32 * scale;
+    let descent = -(face.descender() as f32 * scale);
+    let m_advance = face
+        .glyph_index('M')
+        .and_then(|gid| face.glyph_hor_advance(gid))
+        .unwrap_or(0) as f32
+        * scale;
     Some(CellDims {
-        w: (font.metrics('M', font_px).advance_width).max(1.0),
+        w: m_advance.max(1.0),
         h: (ascent + descent + row_gap).max(8.0).ceil(),
         baseline: ascent + row_gap / 2.0,
     })

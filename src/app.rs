@@ -993,6 +993,9 @@ impl AppState {
                 handle.lock().unwrap().term.compress_idle_step();
             }
         }
+        if let Some(handle) = self.scratchpad.pane_handle() {
+            handle.lock().unwrap().term.compress_idle_step();
+        }
     }
 
     /// Opens a fresh tab and focuses it.
