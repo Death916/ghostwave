@@ -237,6 +237,9 @@ impl Tab {
     /// Adds a pane beside the focused one, in its own cell, and focuses it. The new
     /// cell takes the `b` side: right of a horizontal split, below a vertical one.
     fn add_split(&mut self, dir: SplitDir, id: PaneId, entry: PaneEntry) -> usize {
+        if self.grid.maximized().is_some() {
+            self.grid.restore();
+        }
         let Some(target) = self.focused() else {
             return self.repopulate(id, entry);
         };
@@ -292,6 +295,9 @@ impl Tab {
         let Some((cell, sibling)) = self.grid.close(target) else {
             return false;
         };
+        if self.grid.len() <= 1 && self.grid.maximized().is_some() {
+            self.grid.restore();
+        }
         for id in cell.panes {
             self.tombstone(id);
         }
