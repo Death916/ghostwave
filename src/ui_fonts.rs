@@ -230,11 +230,17 @@ pub fn custom_bytes() -> Option<&'static [u8]> {
     ACTIVE_BYTES.get().copied().flatten()
 }
 
-/// Resolves a font family name against `fc-list` output, matching case-insensitively.
-/// Italic and oblique faces are never the primary face, and a regular/medium file
-/// wins over any other style. A match fontdue cannot parse is skipped.
+/// Resolves a font family name against Fontconfig (`fc-match` fast path, then
+/// `fc-list` fallback), matching case-insensitively. Italic and oblique faces
+/// are never the primary face, and a regular/medium file wins over any other
+/// style. A match `ttf-parser` cannot parse is skipped.
 pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
     let target_lower = target.to_lowercase();
+    if let Some((path, family)) = fc_match_family(target, &target_lower)
+        && let Some(bytes) = usable_font_bytes(&path)
+    {
+        return Some((family, bytes));
+    }
     let fonts = discover_fonts();
     for exact in [true, false] {
         let Some((path, family)) = pick_family_candidate(&fonts, &target_lower, exact) else {
@@ -243,6 +249,39 @@ pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
         if let Some(bytes) = usable_font_bytes(path) {
             return Some((family.clone(), bytes));
         }
+    }
+    None
+}
+
+/// Fast single-family Fontconfig lookup via `fc-match` (avoids scanning every
+/// installed font with `fc-list` on startup).
+fn fc_match_family(target: &str, target_lower: &str) -> Option<(String, String)> {
+    let pattern = format!("{target}:slant=0:weight=regular");
+    for bin in FC_MATCH_BINARIES {
+        let Ok(out) = Command::new(bin)
+            .args(["-f", "%{file}\t%{family}", &pattern])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((path, families)) = text.trim().split_once('\t') else {
+            return None;
+        };
+        let path_l = path.to_lowercase();
+        if path.is_empty() || path_l.contains("italic") || path_l.contains("oblique") {
+            return None;
+        }
+        let family = normalise_family(families.split(',').next().unwrap_or(""));
+        let fam_l = family.to_lowercase();
+        if fam_l == target_lower || fam_l.starts_with(target_lower) || fam_l.contains(target_lower)
+        {
+            return Some((path.to_string(), family));
+        }
+        return None;
     }
     None
 }

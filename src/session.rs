@@ -370,13 +370,42 @@ pub struct AsyncPaneLog {
 impl AsyncPaneLog {
     pub fn open(log_cap_bytes: u64) -> Option<Self> {
         let (name, file) = open_pane_log().ok()?;
+        Self::from_file(name, file, 0, log_cap_bytes)
+    }
+
+    /// Reopens an existing pane log in append mode (used on session restore to
+    /// avoid copying up to 32 MiB into a brand-new log file). Falls back to
+    /// [`Self::open`] if `name` is invalid or does not exist.
+    pub fn open_existing(name: &str, log_cap_bytes: u64) -> Option<Self> {
+        let valid_name = !name.is_empty()
+            && !name.contains('/')
+            && !name.contains('\\')
+            && !name.contains("..");
+        if valid_name {
+            let path = pane_log_path(name);
+            if let Ok(meta) = std::fs::metadata(&path)
+                && meta.is_file()
+                && let Ok(file) = std::fs::OpenOptions::new().append(true).open(&path)
+            {
+                return Self::from_file(name.to_string(), file, meta.len(), log_cap_bytes);
+            }
+        }
+        Self::open(log_cap_bytes)
+    }
+
+    fn from_file(
+        name: String,
+        file: std::fs::File,
+        initial_written: u64,
+        log_cap_bytes: u64,
+    ) -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel();
         let path = pane_log_path(&name);
         let cap = log_cap_bytes.max(1024);
 
         let handle = std::thread::Builder::new()
             .name(format!("pane-log-{name}"))
-            .spawn(move || write_worker(path, file, cap, rx))
+            .spawn(move || write_worker(path, file, initial_written, cap, rx))
             .ok()?;
 
         Some(Self {
@@ -439,13 +468,14 @@ const HYSTERESIS_BYTES: u64 = 2 * 1024 * 1024;
 fn write_worker(
     path: PathBuf,
     file: std::fs::File,
+    initial_written: u64,
     cap: u64,
     rx: std::sync::mpsc::Receiver<LogMsg>,
 ) {
     use std::io::Write as _;
 
     let mut writer = std::io::BufWriter::with_capacity(65536, file);
-    let mut written: u64 = 0;
+    let mut written: u64 = initial_written;
 
     while let Ok(msg) = rx.recv() {
         match msg {
@@ -557,6 +587,102 @@ pub fn truncate_log_front(path: &PathBuf, keep: u64) -> Vec<u8> {
         return Vec::new();
     }
     std::fs::read(path).unwrap_or_default()
+}
+
+/// Maximum tail bytes replayed into `libghostty-vt` on session restore.
+///
+/// 4 MiB covers roughly 5,000–15,000 lines of terminal output while avoiding
+/// multi-second synchronous VT parsing of 32 MiB logs at startup.
+pub const RESTORE_REPLAY_CAP: u64 = 4 * 1024 * 1024;
+
+/// Truncates `name` if it exceeds `cap_bytes` and reads at most the last
+/// `replay_bytes` (aligned to a newline boundary when seeking past byte 0).
+/// Pure file I/O, safe to run in parallel across worker threads before feeding
+/// each buffer into `!Send` `libghostty_vt::Terminal` on the UI thread.
+pub fn read_pane_log_tail(name: &str, cap_bytes: u64, replay_bytes: u64) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return Vec::new();
+    }
+    let path = pane_log_path(name);
+    let oversized = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > cap_bytes);
+    if oversized {
+        truncate_log_front_in_place(&path, cap_bytes);
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return Vec::new();
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let window = replay_bytes.min(cap_bytes);
+    let start = len.saturating_sub(window);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut out).is_err() {
+        return Vec::new();
+    }
+    if start > 0
+        && let Some(pos) = out.iter().position(|&b| b == b'\n')
+    {
+        out.drain(..=pos);
+    }
+    out
+}
+
+/// Streams the last `replay_bytes` (capped by `cap_bytes`) of a pane's log into
+/// a fresh terminal using a fixed 64 KiB buffer, aligning to a newline boundary
+/// when seeking past the start of the file.
+pub fn replay_pane_log_tail(
+    name: &str,
+    term: &mut libghostty_vt::Terminal<'_, '_>,
+    cap_bytes: u64,
+    replay_bytes: u64,
+) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return;
+    }
+    let path = pane_log_path(name);
+    let oversized = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > cap_bytes);
+    if oversized {
+        truncate_log_front_in_place(&path, cap_bytes);
+    }
+    let Ok(mut file) = std::fs::File::open(&path) else {
+        return;
+    };
+    let Ok(len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    let window = replay_bytes.min(cap_bytes);
+    let start = len.saturating_sub(window);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return;
+    }
+    let mut buf = [0u8; 64 * 1024];
+    let mut first = start > 0;
+    loop {
+        let Ok(n) = file.read(&mut buf) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let mut slice = &buf[..n];
+        if first {
+            first = false;
+            if let Some(pos) = slice.iter().position(|&b| b == b'\n') {
+                slice = &slice[pos + 1..];
+            }
+        }
+        if !slice.is_empty() {
+            let _ = term.vt_write(slice);
+        }
+    }
 }
 
 /// Replays a pane's logged pty output into a fresh terminal (screen and scrollback) and returns the bytes for the caller to seed the new log.

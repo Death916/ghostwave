@@ -976,6 +976,72 @@ impl TermPane {
         spawn: bool,
         remote: Option<RemoteSpec>,
     ) -> Result<Self> {
+        Self::new_inner(
+            cols,
+            rows,
+            cell,
+            shell,
+            args,
+            cwd,
+            scrollback,
+            log_cap_bytes,
+            spawn,
+            remote,
+            true,
+        )
+    }
+
+    /// Constructs a terminal without opening a fresh log file yet; used by
+    /// session restore so it can replay/truncate the saved log first and then
+    /// reopen it in append mode via [`Self::attach_existing_log`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_for_restore(
+        cols: u16,
+        rows: u16,
+        cell: CellDims,
+        shell: Option<&str>,
+        args: &[&str],
+        cwd: Option<&str>,
+        scrollback: usize,
+        log_cap_bytes: u64,
+        remote: Option<RemoteSpec>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            cols,
+            rows,
+            cell,
+            shell,
+            args,
+            cwd,
+            scrollback,
+            log_cap_bytes,
+            false,
+            remote,
+            false,
+        )
+    }
+
+    /// Opens an existing pane log in append mode (or a fresh one if missing).
+    pub fn attach_existing_log(&mut self, name: &str, log_cap_bytes: u64) {
+        let log = crate::session::AsyncPaneLog::open_existing(name, log_cap_bytes);
+        self.log_name = log.as_ref().map(|l| l.name.clone()).unwrap_or_default();
+        self.log = log;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        cols: u16,
+        rows: u16,
+        cell: CellDims,
+        shell: Option<&str>,
+        args: &[&str],
+        cwd: Option<&str>,
+        scrollback: usize,
+        log_cap_bytes: u64,
+        spawn: bool,
+        remote: Option<RemoteSpec>,
+        open_log: bool,
+    ) -> Result<Self> {
         let shared = Arc::new(Shared {
             size: Mutex::new((cols, rows, cell.w.round() as u32, cell.h.round() as u32)),
             effect_fd: Mutex::new(None),
@@ -1019,7 +1085,7 @@ impl TermPane {
             (None, None, None)
         };
         // Pane output log for durable sessions (asynchronously written and truncated).
-        let log = crate::session::AsyncPaneLog::open(log_cap_bytes);
+        let log = open_log.then(|| crate::session::AsyncPaneLog::open(log_cap_bytes)).flatten();
         let log_name = log.as_ref().map(|l| l.name.clone()).unwrap_or_default();
 
         let effect_fd = pty.as_ref().and_then(|p| p.dup_raw().ok());
@@ -1944,6 +2010,10 @@ thread_local! {
 /// Installs the PNG decoder on this thread, at most once per thread.
 ///
 /// Fails if this thread's first attempt failed, so no pane is built expecting PNG support.
+pub fn ensure_png_decoder() -> Result<()> {
+    install_png_decoder_once()
+}
+
 fn install_png_decoder_once() -> Result<()> {
     PNG_DECODER_STATE.with(|state| {
         let mut state = state.borrow_mut();

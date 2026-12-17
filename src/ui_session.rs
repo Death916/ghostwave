@@ -184,16 +184,17 @@ fn flush_logs(state: &AppState) {
     }
 }
 
-/// Restores the session the front-end starts inside, when anything is saved under that name. Called once at launch.
-///
-/// Nothing is written for the placeholder tab the state was born with — it is replaced, not saved.
-pub fn restore_last(state: &mut AppState) {
+/// Restores the session the front-end starts inside, when anything is saved
+/// under that name. Returns `true` when a saved session was restored.
+pub fn restore_last(state: &mut AppState) -> bool {
     let name = state.current_session.clone();
     if let Some(sess) = core::load(&name) {
-        if let Err(e) = restore(state, &sess) {
-            eprintln!("ghostwave: session {name} not restored: {e}");
+        match restore(state, &sess) {
+            Ok(()) => return true,
+            Err(e) => eprintln!("ghostwave: session {name} not restored: {e}"),
         }
     }
+    false
 }
 
 /// Switches the workspace to the session saved under `name`, the outgoing one
@@ -342,19 +343,195 @@ fn open_saved(state: &mut AppState, name: &str) {
 }
 
 /// Rebuilds the tabs of `sess`: a fresh shell per saved pane over its replayed
-/// log, laid out by the tree the session stores.
+/// log, laid out by the tree the session stores. For multi-pane sessions, log
+/// truncation and tail reads run in parallel before feeding each pane's
+/// `libghostty_vt::Terminal` on the UI thread.
 fn restore(state: &mut AppState, sess: &SessionState) -> Result<()> {
+    let saved_tabs: Vec<&TabState> = sess
+        .tabs
+        .iter()
+        .filter(|tab| !tab.panes.is_empty())
+        .collect();
+    let total_panes: usize = saved_tabs.iter().map(|t| t.panes.len()).sum();
+
     let mut tabs: Vec<Tab> = Vec::new();
-    for tab in sess.tabs.iter().filter(|tab| !tab.panes.is_empty()) {
-        if let Some(tab) = tab_from_state(state, tab) {
-            tabs.push(tab);
+    if total_panes <= 1 {
+        for tab in saved_tabs {
+            if let Some(tab) = tab_from_state(state, tab) {
+                tabs.push(tab);
+            }
+        }
+    } else {
+        let cap = state.config.max_log_mb * 1024 * 1024;
+        let replay = ghostwave::session::RESTORE_REPLAY_CAP;
+        let tails: Vec<Vec<Vec<u8>>> = std::thread::scope(|scope| {
+            let handles: Vec<Vec<_>> = saved_tabs
+                .iter()
+                .map(|saved| {
+                    saved
+                        .panes
+                        .iter()
+                        .map(|pane| {
+                            let log = pane.log.as_str();
+                            scope.spawn(move || {
+                                ghostwave::session::read_pane_log_tail(log, cap, replay)
+                            })
+                        })
+                        .collect()
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|tab_handles| {
+                    tab_handles
+                        .into_iter()
+                        .map(|h| h.join().unwrap_or_default())
+                        .collect()
+                })
+                .collect()
+        });
+
+        for (saved, tab_tails) in saved_tabs.into_iter().zip(tails) {
+            let panes: Vec<Option<Pane>> = saved
+                .panes
+                .iter()
+                .zip(tab_tails)
+                .map(|(pane, tail)| {
+                    restore_one_pane_with_tail(
+                        pane,
+                        &tail,
+                        state.cell,
+                        state.config.scrollback,
+                        cap,
+                        &state.theme,
+                    )
+                })
+                .collect();
+            if let Some(tab) = build_restored_tab(saved, panes) {
+                tabs.push(tab);
+            }
         }
     }
+
     if tabs.is_empty() {
         tabs.push(state.fresh_tab()?);
     }
     state.replace_tabs(tabs);
     Ok(())
+}
+
+/// Restores a single saved pane from pre-read tail bytes.
+fn restore_one_pane_with_tail(
+    pane: &PaneState,
+    tail: &[u8],
+    cell: ghostwave::term::CellDims,
+    scrollback: usize,
+    cap: u64,
+    theme: &ghostwave::theme::Theme,
+) -> Option<Pane> {
+    let args: Vec<&str> = pane.args.iter().map(String::as_str).collect();
+    let restored = match &pane.remote {
+        Some(remote) => Pane::restore_remote_with_bytes(
+            RESTORE_COLS,
+            RESTORE_ROWS,
+            cell,
+            scrollback,
+            cap,
+            pane.program.as_deref(),
+            &args,
+            pane.cwd.as_deref(),
+            &pane.log,
+            tail,
+            remote.clone(),
+        ),
+        None => Pane::restore_with_bytes(
+            RESTORE_COLS,
+            RESTORE_ROWS,
+            cell,
+            scrollback,
+            cap,
+            pane.program.as_deref(),
+            &args,
+            pane.cwd.as_deref(),
+            &pane.log,
+            tail,
+        ),
+    };
+    match restored {
+        Ok(mut pane) => {
+            pane.apply_theme(theme);
+            Some(pane)
+        }
+        Err(e) => {
+            eprintln!("ghostwave: session pane not restored: {e}");
+            None
+        }
+    }
+}
+
+/// Restores a single saved pane (log replay + shell spawn + theme).
+fn restore_one_pane(
+    pane: &PaneState,
+    cell: ghostwave::term::CellDims,
+    scrollback: usize,
+    cap: u64,
+    theme: &ghostwave::theme::Theme,
+) -> Option<Pane> {
+    let args: Vec<&str> = pane.args.iter().map(String::as_str).collect();
+    let restored = match &pane.remote {
+        Some(remote) => Pane::restore_remote(
+            RESTORE_COLS,
+            RESTORE_ROWS,
+            cell,
+            scrollback,
+            cap,
+            pane.program.as_deref(),
+            &args,
+            pane.cwd.as_deref(),
+            &pane.log,
+            remote.clone(),
+        ),
+        None => Pane::restore(
+            RESTORE_COLS,
+            RESTORE_ROWS,
+            cell,
+            scrollback,
+            cap,
+            pane.program.as_deref(),
+            &args,
+            pane.cwd.as_deref(),
+            &pane.log,
+        ),
+    };
+    match restored {
+        Ok(mut pane) => {
+            pane.apply_theme(theme);
+            Some(pane)
+        }
+        Err(e) => {
+            eprintln!("ghostwave: session pane not restored: {e}");
+            None
+        }
+    }
+}
+
+/// Assembles a restored [`Tab`] from its saved metadata and restored panes.
+fn build_restored_tab(saved: &TabState, panes: Vec<Option<Pane>>) -> Option<Tab> {
+    let mut ids: Vec<PaneId> = Vec::new();
+    let mut entries: Vec<PaneEntry> = Vec::new();
+    for pane in panes.into_iter().flatten() {
+        ids.push(pane.id);
+        entries.push(PaneEntry::Term(Arc::new(Mutex::new(pane))));
+    }
+    let first = *ids.first()?;
+    let grid = match &saved.root {
+        Some(root) => grid_session::state_from_node(root, |index| {
+            ids.get(index).copied().unwrap_or(first)
+        }),
+        None => pane_grid::State::new(GridPane::single(first)).0,
+    };
+    Some(Tab::restored(saved.name.clone(), entries, grid))
 }
 
 /// Replaces the workspace with a single fresh shell.
@@ -369,52 +546,12 @@ fn restore_fresh(state: &mut AppState) -> Result<()> {
 /// to. `None` when no pane could be built.
 fn tab_from_state(state: &AppState, saved: &TabState) -> Option<Tab> {
     let cap = state.config.max_log_mb * 1024 * 1024;
-    let mut ids: Vec<PaneId> = Vec::new();
-    let mut entries: Vec<PaneEntry> = Vec::new();
-    for pane in &saved.panes {
-        let args: Vec<&str> = pane.args.iter().map(String::as_str).collect();
-        let restored = match &pane.remote {
-            Some(remote) => Pane::restore_remote(
-                RESTORE_COLS,
-                RESTORE_ROWS,
-                state.cell,
-                state.config.scrollback,
-                cap,
-                pane.program.as_deref(),
-                &args,
-                pane.cwd.as_deref(),
-                &pane.log,
-                remote.clone(),
-            ),
-            None => Pane::restore(
-                RESTORE_COLS,
-                RESTORE_ROWS,
-                state.cell,
-                state.config.scrollback,
-                cap,
-                pane.program.as_deref(),
-                &args,
-                pane.cwd.as_deref(),
-                &pane.log,
-            ),
-        };
-        match restored {
-            Ok(mut pane) => {
-                pane.apply_theme(&state.theme);
-                ids.push(pane.id);
-                entries.push(PaneEntry::Term(Arc::new(Mutex::new(pane))));
-            }
-            Err(e) => eprintln!("ghostwave: session pane not restored: {e}"),
-        }
-    }
-    let first = *ids.first()?;
-    let grid = match &saved.root {
-        Some(root) => grid_session::state_from_node(root, |index| {
-            ids.get(index).copied().unwrap_or(first)
-        }),
-        None => pane_grid::State::new(GridPane::single(first)).0,
-    };
-    Some(Tab::restored(saved.name.clone(), entries, grid))
+    let panes: Vec<Option<Pane>> = saved
+        .panes
+        .iter()
+        .map(|pane| restore_one_pane(pane, state.cell, state.config.scrollback, cap, &state.theme))
+        .collect();
+    build_restored_tab(saved, panes)
 }
 
 /// Adopts `name` as the current session: the marker, the theme and the layout

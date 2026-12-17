@@ -464,9 +464,38 @@ impl Drop for UploadReport {
 
 impl AppState {
     pub fn new(config: Config, cell: CellDims, window: Size) -> Result<Self> {
+        let mut state = Self::new_empty(config, cell, window);
+        let (_, pane) = state.spawn_pane()?;
+        state.tabs.push(Tab::new("Tab 1".to_string(), PaneEntry::Term(pane)));
+        state.relayout();
+        state.spawn_env_panes();
+        state.refresh_titles();
+        state.sync_auto_theme();
+        Ok(state)
+    }
+
+    /// Launches the workspace: restores the last saved session directly when
+    /// one exists (avoiding spawning and immediately killing a throwaway
+    /// placeholder shell), otherwise spawns a fresh shell tab.
+    pub fn new_or_restore(config: Config, cell: CellDims, window: Size) -> Result<Self> {
+        let mut state = Self::new_empty(config, cell, window);
+        if !crate::ui_session::restore_last(&mut state) {
+            let (_, pane) = state.spawn_pane()?;
+            state.tabs.push(Tab::new("Tab 1".to_string(), PaneEntry::Term(pane)));
+            state.relayout();
+            state.spawn_env_panes();
+        }
+        state.refresh_titles();
+        state.sync_auto_theme();
+        Ok(state)
+    }
+
+    fn new_empty(config: Config, cell: CellDims, window: Size) -> Self {
         let theme = theme::by_name(&config.theme);
         let (remote_upload_tx, remote_uploads) = crate::remote::upload_channel();
-        let mut state = Self {
+        let mut scratchpad = crate::scratchpad::ScratchpadState::new();
+        scratchpad.set_window_size(window);
+        Self {
             tabs: Vec::new(),
             active_tab: 0,
             config,
@@ -486,7 +515,7 @@ impl AppState {
             search: None,
             current_session: ghostwave::session::last_session(),
             session_picker: None,
-            scratchpad: crate::scratchpad::ScratchpadState::new(),
+            scratchpad,
             binary_ready: Default::default(),
             remote_uploads,
             remote_upload_tx,
@@ -497,12 +526,10 @@ impl AppState {
             last_title_refresh: None,
             window,
             scale: 1.0,
-        };
-        let (_, pane) = state.spawn_pane()?;
-        state.scratchpad.set_window_size(window);
-        state.tabs.push(Tab::new("Tab 1".to_string(), PaneEntry::Term(pane)));
-        state.relayout();
+        }
+    }
 
+    fn spawn_env_panes(&mut self) {
         if let Ok(count) = std::env::var("GHOST_ICED_PANES").map(|v| v.parse::<usize>().unwrap_or(1))
         {
             for i in 1..count {
@@ -511,16 +538,12 @@ impl AppState {
                 } else {
                     SplitDir::Vertical
                 };
-                if state.split(dir).is_err() {
+                if self.split(dir).is_err() {
                     eprintln!("[ghostwave] GHOST_ICED_PANES: stopped after {i} panes");
                     break;
                 }
             }
         }
-
-        state.refresh_titles();
-        state.sync_auto_theme();
-        Ok(state)
     }
 
     /// Refreshes dynamic process and directory titles across all terminals in all
