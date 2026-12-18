@@ -386,6 +386,24 @@ pub(crate) fn paint_frames<R>(
     }
 }
 
+/// The cell rects currently visible on screen: when a pane is maximized/zoomed,
+/// `iced::widget::PaneGrid` renders only that pane across the full bounds,
+/// whereas `grid.layout().pane_regions(...)` still reports the un-maximized
+/// split tree.
+pub(crate) fn visible_regions(
+    grid: &pane_grid::State<GridPane>,
+    size: Size,
+) -> std::collections::BTreeMap<pane_grid::Pane, Rectangle> {
+    if let Some(pane) = grid.maximized()
+        && grid.get(pane).is_some()
+    {
+        let mut regions = std::collections::BTreeMap::new();
+        regions.insert(pane, Rectangle::new(Point::ORIGIN, size));
+        return regions;
+    }
+    grid.layout().pane_regions(SPACING, MIN_SIZE, size)
+}
+
 /// The frame layer: one canvas over the whole grid, painting the strokes after
 /// every cell has drawn its background.
 struct FrameOverlay<'a> {
@@ -419,10 +437,7 @@ impl canvas::Program<Message> for FrameOverlay<'_> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let regions = self
-            .grid
-            .layout()
-            .pane_regions(SPACING, MIN_SIZE, bounds.size());
+        let regions = visible_regions(self.grid, bounds.size());
         let focused = regions.iter().find_map(|(pane, _)| {
             let id = self.grid.get(*pane)?.active_id()?;
             (Some(id) == self.focused).then_some(*pane)
@@ -1070,8 +1085,57 @@ mod tests {
     fn regions(
         grid: &pane_grid::State<GridPane>,
     ) -> std::collections::BTreeMap<pane_grid::Pane, Rectangle> {
-        grid.layout()
-            .pane_regions(SPACING, MIN_SIZE, iced::Size::new(W, H))
+        visible_regions(grid, iced::Size::new(W, H))
+    }
+
+    #[test]
+    fn maximized_pane_hides_split_borders_in_frame_overlay() {
+        let (mut grid, left) = pane_grid::State::new(GridPane::single(PaneId(1)));
+        let (right, _) = grid
+            .split(Axis::Vertical, left, GridPane::single(PaneId(2)))
+            .expect("split grid");
+        grid.maximize(right);
+
+        let size = Size::new(W, H);
+        let vis = visible_regions(&grid, size);
+        assert_eq!(vis.len(), 1, "only the maximized pane is visible");
+        assert_eq!(
+            vis.get(&right).copied(),
+            Some(Rectangle::new(Point::ORIGIN, size)),
+            "maximized pane fills the full grid bounds"
+        );
+
+        let strokes = frame_strokes(&vis, Some(right), 1.0, size);
+        assert_eq!(
+            strokes.len(),
+            4,
+            "a maximized pane draws only its 4 outer edges, no inner split divider: {strokes:?}"
+        );
+        assert!(
+            strokes.iter().all(|s| s.active),
+            "every outer edge of the focused maximized pane is active"
+        );
+    }
+
+    #[test]
+    fn closing_pane_drops_its_border_from_frame_overlay() {
+        let (mut grid, left) = pane_grid::State::new(GridPane::single(PaneId(1)));
+        let (right, _) = grid
+            .split(Axis::Vertical, left, GridPane::single(PaneId(2)))
+            .expect("split grid");
+        let _ = grid.close(right).expect("close right pane");
+
+        let size = Size::new(W, H);
+        let vis = visible_regions(&grid, size);
+        assert_eq!(vis.len(), 1, "closed pane is no longer in visible regions");
+        assert!(vis.contains_key(&left));
+
+        let strokes = frame_strokes(&vis, Some(left), 1.0, size);
+        assert_eq!(
+            strokes.len(),
+            4,
+            "closing a split leaves only the 4 outer edges of the surviving pane: {strokes:?}"
+        );
     }
 
     /// The band `width` px wide that a cell's frame stroke occupies on `side`.

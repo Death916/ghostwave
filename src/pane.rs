@@ -303,9 +303,78 @@ impl Pane {
         into_pane(term)
     }
 
-    /// Restores a pane from a saved session: `log` replayed, then a fresh shell,
-    /// whose own log is seeded with those bytes. The terminal is always built before
-    /// the child starts.
+    /// Restores a pane from a saved session using pre-read tail bytes (from
+    /// parallel disk I/O), reopens `log` in append mode, then spawns a fresh shell.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_with_bytes(
+        cols: u16,
+        rows: u16,
+        cell: CellDims,
+        scrollback_lines: usize,
+        log_cap_bytes: u64,
+        program: Option<&str>,
+        args: &[&str],
+        cwd: Option<&str>,
+        log: &str,
+        tail: &[u8],
+    ) -> Result<Self> {
+        let mut term = TermPane::new_for_restore(
+            cols,
+            rows,
+            cell,
+            program,
+            args,
+            cwd,
+            scrollback_lines,
+            log_cap_bytes,
+            None,
+        )?;
+        for chunk in tail.chunks(64 * 1024) {
+            let _ = term.term.vt_write(chunk);
+        }
+        term.attach_existing_log(log, log_cap_bytes);
+        term.spawn_child()?;
+        into_pane(term)
+    }
+
+    /// Restores a remote pane using pre-read tail bytes, leaving it disconnected.
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_remote_with_bytes(
+        cols: u16,
+        rows: u16,
+        cell: CellDims,
+        scrollback_lines: usize,
+        log_cap_bytes: u64,
+        program: Option<&str>,
+        args: &[&str],
+        cwd: Option<&str>,
+        log: &str,
+        tail: &[u8],
+        remote: RemoteSpec,
+    ) -> Result<Self> {
+        let mut term = TermPane::new_for_restore(
+            cols,
+            rows,
+            cell,
+            program,
+            args,
+            cwd,
+            scrollback_lines,
+            log_cap_bytes,
+            Some(remote),
+        )?;
+        for chunk in tail.chunks(64 * 1024) {
+            let _ = term.term.vt_write(chunk);
+        }
+        term.attach_existing_log(log, log_cap_bytes);
+        term.exited = Some("disconnected (remote session)".to_string());
+        term.last_exit_code = Some(1);
+        term.reconnect = ReconnectState::Manual;
+        into_pane(term)
+    }
+
+    /// Restores a pane from a saved session: replays the tail of `log`, reopens
+    /// `log` in append mode (avoiding a full-file copy), then spawns a fresh shell.
     #[allow(clippy::too_many_arguments)]
     pub fn restore(
         cols: u16,
@@ -318,7 +387,7 @@ impl Pane {
         cwd: Option<&str>,
         log: &str,
     ) -> Result<Self> {
-        let mut term = TermPane::new(
+        let mut term = TermPane::new_for_restore(
             cols,
             rows,
             cell,
@@ -327,11 +396,15 @@ impl Pane {
             cwd,
             scrollback_lines,
             log_cap_bytes,
-            false,
             None,
         )?;
-        let seeded = ghostwave::session::replay_pane_log(log, &mut term.term, log_cap_bytes);
-        term.log_seed(&seeded);
+        ghostwave::session::replay_pane_log_tail(
+            log,
+            &mut term.term,
+            log_cap_bytes,
+            ghostwave::session::RESTORE_REPLAY_CAP,
+        );
+        term.attach_existing_log(log, log_cap_bytes);
         term.spawn_child()?;
         into_pane(term)
     }
@@ -352,7 +425,7 @@ impl Pane {
         log: &str,
         remote: RemoteSpec,
     ) -> Result<Self> {
-        let mut term = TermPane::new(
+        let mut term = TermPane::new_for_restore(
             cols,
             rows,
             cell,
@@ -361,11 +434,15 @@ impl Pane {
             cwd,
             scrollback_lines,
             log_cap_bytes,
-            false,
             Some(remote),
         )?;
-        let seeded = ghostwave::session::replay_pane_log(log, &mut term.term, log_cap_bytes);
-        term.log_seed(&seeded);
+        ghostwave::session::replay_pane_log_tail(
+            log,
+            &mut term.term,
+            log_cap_bytes,
+            ghostwave::session::RESTORE_REPLAY_CAP,
+        );
+        term.attach_existing_log(log, log_cap_bytes);
         term.exited = Some("disconnected (remote session)".to_string());
         term.last_exit_code = Some(1);
         term.reconnect = ReconnectState::Manual;
@@ -953,12 +1030,21 @@ pub fn cell_dims(font_bytes: &[u8], font_px: f32, row_gap: f32) -> CellDims {
 /// Metrics of one face, or `None` when it does not parse or lacks horizontal
 /// line metrics.
 fn dims_from(font_bytes: &[u8], font_px: f32, row_gap: f32) -> Option<CellDims> {
-    let font = fontdue::Font::from_bytes(font_bytes, fontdue::FontSettings::default()).ok()?;
-    let m = font.horizontal_line_metrics(font_px)?;
-    let ascent = m.ascent;
-    let descent = -m.descent;
+    let face = ttf_parser::Face::parse(font_bytes, 0).ok()?;
+    let upem = face.units_per_em();
+    if upem == 0 {
+        return None;
+    }
+    let scale = font_px / upem as f32;
+    let ascent = face.ascender() as f32 * scale;
+    let descent = -(face.descender() as f32 * scale);
+    let m_advance = face
+        .glyph_index('M')
+        .and_then(|gid| face.glyph_hor_advance(gid))
+        .unwrap_or(0) as f32
+        * scale;
     Some(CellDims {
-        w: (font.metrics('M', font_px).advance_width).max(1.0),
+        w: m_advance.max(1.0),
         h: (ascent + descent + row_gap).max(8.0).ceil(),
         baseline: ascent + row_gap / 2.0,
     })

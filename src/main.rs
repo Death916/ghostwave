@@ -165,6 +165,9 @@ pub enum Message {
         id: pane::PaneId,
         msg: ai::AiMessage,
     },
+    /// Fallback font bytes discovered and parsed on a background thread after
+    /// launch, ready to register with iced's font database.
+    FallbacksReady(std::sync::Arc<std::sync::Mutex<Option<Vec<Vec<u8>>>>>),
     /// A message no handler acts on: for a widget that must emit one but whose value
     /// is owned elsewhere.
     Noop,
@@ -184,9 +187,8 @@ static VIZ_OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 impl App {
     fn new(config: Config) -> (Self, Task<Message>) {
         let cell = pane::cell_dims(ui_fonts::primary_bytes(), config.font_size, config.row_gap);
-        let mut state = AppState::new(config, cell, START_WINDOW).expect("spawn the first pane");
-        ui_session::restore_last(&mut state);
-        state.sync_auto_theme();
+        let state =
+            AppState::new_or_restore(config, cell, START_WINDOW).expect("spawn the first pane");
         eprintln!(
             "[ghostwave] cell {:.2}x{:.1} px, baseline {:.1}, theme {}, frames {}, session '{}', tab '{}' with {} pane(s)",
             cell.w,
@@ -201,8 +203,9 @@ impl App {
         let scale = iced::window::latest()
             .and_then(|id| iced::window::scale_factor(id))
             .map(Message::Scaled);
+        let fallbacks = load_fallbacks_async();
 
-        (Self { state }, scale)
+        (Self { state }, Task::batch([scale, fallbacks]))
     }
 
     fn title(&self) -> String {
@@ -488,6 +491,28 @@ impl App {
                 }
             }
             Message::Sessions(message) => ui_session::picker_message(&mut self.state, message),
+            Message::FallbacksReady(slot) => {
+                let fonts = slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .unwrap_or_default();
+                if !fonts.is_empty() {
+                    for tab in &self.state.tabs {
+                        for handle in tab.term_handles() {
+                            handle.lock().unwrap().term.force_repaint = true;
+                        }
+                    }
+                    if let Some(handle) = self.state.scratchpad.pane_handle() {
+                        handle.lock().unwrap().term.force_repaint = true;
+                    }
+                    follow = Task::batch(
+                        fonts
+                            .into_iter()
+                            .map(|bytes| iced::font::load(bytes).map(|_| Message::Noop)),
+                    );
+                }
+            }
             Message::Noop => {}
         }
         if self.state.quit {
@@ -934,6 +959,24 @@ fn key_listener(
     }
 }
 
+/// Discovers and parses system fallback fonts on a background thread so
+/// `fc-list` and font disk I/O never block window creation or the first frame.
+fn load_fallbacks_async() -> Task<Message> {
+    let (tx, rx) = iced::futures::channel::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("ghostwave-fallbacks".into())
+        .spawn(move || {
+            let fallbacks = ui_fonts::fallback_bytes(12);
+            ui_fonts::register_fallbacks(&fallbacks);
+            let bytes: Vec<Vec<u8>> = fallbacks.into_iter().map(|(_, b)| b).collect();
+            let _ = tx.send(bytes);
+        });
+    Task::future(async move {
+        let bytes = rx.await.unwrap_or_default();
+        Message::FallbacksReady(std::sync::Arc::new(std::sync::Mutex::new(Some(bytes))))
+    })
+}
+
 fn main() -> iced::Result {
     let config = Config::load();
     ui_fonts::init(config.font_family.as_deref());
@@ -950,12 +993,5 @@ fn main() -> iced::Result {
         app = app.font(custom_bytes);
     }
     app = app.default_font(ui_fonts::primary());
-    let fallbacks = ui_fonts::fallback_bytes(12);
-    for (_, bytes) in &fallbacks {
-        app = app.font(bytes.clone());
-    }
-    // Registered with iced *and* kept parsed, so the painter can ask which face
-    // has a codepoint the primary lacks.
-    ui_fonts::register_fallbacks(fallbacks);
     app.run()
 }

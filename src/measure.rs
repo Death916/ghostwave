@@ -4,16 +4,6 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use fontdue::Font;
-
-/// The face the metrics come from; `None` when neither the configured face nor the
-/// bundled one parses, in which case callers use synthetic metrics.
-fn font() -> Option<&'static Font> {
-    static FONT: OnceLock<Option<Font>> = OnceLock::new();
-    FONT.get_or_init(|| crate::ui_fonts::parse_primary(crate::ui_fonts::primary_bytes()))
-        .as_ref()
-}
-
 /// Returns the distance from a text baseline to the top of the box iced draws
 /// from, at `px`.
 pub fn ascent(px: f32) -> f32 {
@@ -23,9 +13,8 @@ pub fn ascent(px: f32) -> f32 {
     if let Some(a) = cache.lock().unwrap().get(&key) {
         return *a;
     }
-    let ascent = font()
-        .and_then(|font| font.horizontal_line_metrics(px))
-        .map(|m| m.ascent)
+    let ascent = crate::ui_fonts::primary_face()
+        .map(|face| face.ascent(px))
         .unwrap_or(px * 0.8);
     cache.lock().unwrap().insert(key, ascent);
     ascent

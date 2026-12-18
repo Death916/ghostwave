@@ -20,11 +20,86 @@ static PRIMARY_FONT: OnceLock<iced::Font> = OnceLock::new();
 /// order. Set by [`register_fallbacks`] once the app has picked them.
 static FALLBACK_FACES: OnceLock<Vec<FallbackFace>> = OnceLock::new();
 
-/// A loaded fallback face: the iced font that draws with it, and the parsed
-/// face used to answer "does this face have this codepoint".
+/// A loaded fallback face: the iced font that draws with it, and its compact
+/// Unicode coverage table used to answer "does this face have this codepoint".
 struct FallbackFace {
     iced: iced::Font,
-    font: fontdue::Font,
+    coverage: CodepointSet,
+}
+
+/// Compact, sorted, coalesced inclusive `[start, end]` Unicode codepoint ranges.
+///
+/// Replaces keeping a full `fontdue::Font` (which pre-tessellates every glyph
+/// outline and consumes tens to hundreds of MiB per large font) when we only
+/// need cmap coverage.
+#[derive(Debug, Default)]
+pub struct CodepointSet {
+    ranges: Vec<(u32, u32)>,
+}
+
+impl CodepointSet {
+    fn from_face(face: &ttf_parser::Face<'_>) -> Self {
+        let mut cps: Vec<u32> = Vec::new();
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                if !subtable.is_unicode() {
+                    continue;
+                }
+                subtable.codepoints(|cp| {
+                    if subtable.glyph_index(cp).is_some_and(|g| g.0 != 0) {
+                        cps.push(cp);
+                    }
+                });
+            }
+        }
+        cps.sort_unstable();
+        cps.dedup();
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for cp in cps {
+            if let Some((_, end)) = ranges.last_mut() {
+                if cp == *end + 1 {
+                    *end = cp;
+                    continue;
+                }
+            }
+            ranges.push((cp, cp));
+        }
+        ranges.shrink_to_fit();
+        Self { ranges }
+    }
+
+    #[inline]
+    pub fn contains(&self, ch: char) -> bool {
+        let cp = ch as u32;
+        self.ranges
+            .binary_search_by(|&(start, end)| {
+                if cp < start {
+                    std::cmp::Ordering::Greater
+                } else if cp > end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .is_ok()
+    }
+}
+
+/// Lightweight parsed metadata for a font face: compact cmap coverage plus
+/// horizontal line metrics (`hhea`), with zero glyph-outline heap retention.
+#[derive(Debug)]
+pub struct FaceInfo {
+    coverage: CodepointSet,
+    units_per_em: f32,
+    ascender: f32,
+}
+
+impl FaceInfo {
+    /// Scaled ascender in pixels at `px`, matching `fontdue::Font::horizontal_line_metrics`.
+    #[inline]
+    pub fn ascent(&self, px: f32) -> f32 {
+        self.ascender * (px / self.units_per_em)
+    }
 }
 
 /// Initializes the primary font family and bytes: the configured family when
@@ -93,14 +168,17 @@ pub fn fontconfig_monospace() -> Option<String> {
 
 /// Registers the faces the pane painter may draw a codepoint with; a face that
 /// cannot be parsed is skipped. Call once, before the first frame.
-pub fn register_fallbacks(faces: Vec<(String, Vec<u8>)>) {
+pub fn register_fallbacks(faces: &[(String, Vec<u8>)]) {
     let parsed: Vec<FallbackFace> = faces
-        .into_iter()
+        .iter()
         .filter_map(|(family, bytes)| {
-            let font = parse_face(&bytes)?;
+            let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+            if face.units_per_em() == 0 {
+                return None;
+            }
             Some(FallbackFace {
-                iced: font_for(&family),
-                font,
+                iced: font_for(family),
+                coverage: CodepointSet::from_face(&face),
             })
         })
         .collect();
@@ -152,11 +230,17 @@ pub fn custom_bytes() -> Option<&'static [u8]> {
     ACTIVE_BYTES.get().copied().flatten()
 }
 
-/// Resolves a font family name against `fc-list` output, matching case-insensitively.
-/// Italic and oblique faces are never the primary face, and a regular/medium file
-/// wins over any other style. A match fontdue cannot parse is skipped.
+/// Resolves a font family name against Fontconfig (`fc-match` fast path, then
+/// `fc-list` fallback), matching case-insensitively. Italic and oblique faces
+/// are never the primary face, and a regular/medium file wins over any other
+/// style. A match `ttf-parser` cannot parse is skipped.
 pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
     let target_lower = target.to_lowercase();
+    if let Some((path, family)) = fc_match_family(target, &target_lower)
+        && let Some(bytes) = usable_font_bytes(&path)
+    {
+        return Some((family, bytes));
+    }
     let fonts = discover_fonts();
     for exact in [true, false] {
         let Some((path, family)) = pick_family_candidate(&fonts, &target_lower, exact) else {
@@ -165,6 +249,39 @@ pub fn resolve_family(target: &str) -> Option<(String, Vec<u8>)> {
         if let Some(bytes) = usable_font_bytes(path) {
             return Some((family.clone(), bytes));
         }
+    }
+    None
+}
+
+/// Fast single-family Fontconfig lookup via `fc-match` (avoids scanning every
+/// installed font with `fc-list` on startup).
+fn fc_match_family(target: &str, target_lower: &str) -> Option<(String, String)> {
+    let pattern = format!("{target}:slant=0:weight=regular");
+    for bin in FC_MATCH_BINARIES {
+        let Ok(out) = Command::new(bin)
+            .args(["-f", "%{file}\t%{family}", &pattern])
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let Some((path, families)) = text.trim().split_once('\t') else {
+            return None;
+        };
+        let path_l = path.to_lowercase();
+        if path.is_empty() || path_l.contains("italic") || path_l.contains("oblique") {
+            return None;
+        }
+        let family = normalise_family(families.split(',').next().unwrap_or(""));
+        let fam_l = family.to_lowercase();
+        if fam_l == target_lower || fam_l.starts_with(target_lower) || fam_l.contains(target_lower)
+        {
+            return Some((path.to_string(), family));
+        }
+        return None;
     }
     None
 }
@@ -334,9 +451,15 @@ pub(crate) trait GlyphCoverage {
     fn covers(&self, ch: char) -> bool;
 }
 
-impl GlyphCoverage for fontdue::Font {
+impl GlyphCoverage for CodepointSet {
     fn covers(&self, ch: char) -> bool {
-        self.lookup_glyph_index(ch) != 0
+        self.contains(ch)
+    }
+}
+
+impl GlyphCoverage for FaceInfo {
+    fn covers(&self, ch: char) -> bool {
+        self.coverage.contains(ch)
     }
 }
 
@@ -345,7 +468,7 @@ impl GlyphCoverage for fontdue::Font {
 /// fallback is only consulted when the painter picks it here.
 pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
     ch: char,
-    primary: &C,
+    primary: &impl GlyphCoverage,
     fallbacks: impl IntoIterator<Item = &'a C>,
 ) -> Option<usize> {
     if primary.covers(ch) {
@@ -354,24 +477,33 @@ pub(crate) fn pick_fallback<'a, C: GlyphCoverage + 'a>(
     fallbacks.into_iter().position(|f| f.covers(ch))
 }
 
-/// The primary face, parsed once, for codepoint coverage questions.
+/// The primary face, parsed once, for codepoint coverage and baseline metrics.
 ///
 /// `None` only when neither the active primary bytes nor the bundled face parse; [`face_for`] then draws with the primary family unchanged.
-fn primary_face() -> Option<&'static fontdue::Font> {
-    static FACE: OnceLock<Option<fontdue::Font>> = OnceLock::new();
+pub fn primary_face() -> Option<&'static FaceInfo> {
+    static FACE: OnceLock<Option<FaceInfo>> = OnceLock::new();
     FACE.get_or_init(|| parse_primary(primary_bytes())).as_ref()
 }
 
 /// Parses the primary face from `bytes`, falling back to the bundled face. Both
 /// callers that need a face — the painter's glyph coverage and the metric cache —
 /// go through here, so neither has a panic path.
-pub fn parse_primary(bytes: &[u8]) -> Option<fontdue::Font> {
+pub fn parse_primary(bytes: &[u8]) -> Option<FaceInfo> {
     parse_face(bytes).or_else(|| parse_face(PRIMARY_BYTES))
 }
 
-/// Parses `bytes` as a face, or `None` when fontdue cannot read them.
-fn parse_face(bytes: &[u8]) -> Option<fontdue::Font> {
-    fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()
+/// Parses `bytes` as a lightweight face, or `None` when `ttf-parser` cannot read them.
+fn parse_face(bytes: &[u8]) -> Option<FaceInfo> {
+    let face = ttf_parser::Face::parse(bytes, 0).ok()?;
+    let upem = face.units_per_em();
+    if upem == 0 {
+        return None;
+    }
+    Some(FaceInfo {
+        coverage: CodepointSet::from_face(&face),
+        units_per_em: upem as f32,
+        ascender: face.ascender() as f32,
+    })
 }
 
 /// The font a cell's base codepoint must be drawn with: the primary when it
@@ -384,7 +516,7 @@ pub fn face_for(ch: char) -> iced::Font {
     let (Some(faces), Some(primary_face)) = (FALLBACK_FACES.get(), primary_face()) else {
         return primary();
     };
-    match pick_fallback(ch, primary_face, faces.iter().map(|f| &f.font)) {
+    match pick_fallback(ch, primary_face, faces.iter().map(|f| &f.coverage)) {
         Some(i) => faces[i].iced,
         None => primary(),
     }
