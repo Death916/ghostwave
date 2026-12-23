@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ghostwave — Wayland Terminal Multiplexer</title>
+  <meta name="description" content="Wayland-first terminal multiplexer in Rust built on libghostty-vt and iced, with zellij-style keybindings and durable SSH sessions.">
+  <link rel="icon" type="image/svg+xml" href="favicon.svg">
+  <script defer src="https://umami.death916.xyz/script.js" data-website-id="629fe531-e426-4a8d-a1ed-343d969940d2"></script>
+  <style>
+    :root {
+      --bg: #0c0e16;
+      --surface: #131622;
+      --surface-2: #1a1e2e;
+      --border: #252a3f;
+      --border-hi: #343c59;
+      --fg: #e6e9f5;
+      --muted: #939ab5;
+      --cyan: #7dcfff;
+      --violet: #bb9af7;
+      --pink: #f7768e;
+      --green: #9ece6a;
+      --radius: 10px;
+      --mono: ui-monospace, "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+      --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--sans);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      min-height: 100vh;
+      background-image:
+        linear-gradient(to bottom, rgba(125, 207, 255, 0.05) 0%, transparent 420px);
+    }
+
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+
+    .wrap {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    header {
+      border-bottom: 1px solid var(--border);
+      padding: 20px 0;
+    }
+
+    .nav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 1.05rem;
+      color: var(--fg);
+    }
+
+    .brand:hover { text-decoration: none; }
+    .brand svg { width: 24px; height: 24px; }
+
+    .nav-links {
+      display: flex;
+      gap: 20px;
+      font-size: 0.9rem;
+    }
+
+    .nav-links a { color: var(--muted); }
+    .nav-links a:hover { color: var(--fg); text-decoration: none; }
+
+    .hero {
+      padding: 64px 0 48px;
+    }
+
+    .hero-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 32px;
+    }
+
+    h1 {
+      font-family: var(--mono);
+      font-size: clamp(2rem, 4.5vw, 3rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.08;
+      margin-bottom: 12px;
+    }
+
+    h1 span { color: var(--cyan); }
+
+    .lead {
+      color: var(--muted);
+      font-size: 1.05rem;
+      max-width: 58ch;
+    }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.92rem;
+      border: 1px solid var(--border-hi);
+      transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+    }
+
+    .btn:hover { text-decoration: none; transform: translateY(-1px); }
+
+    .btn-primary {
+      background: var(--cyan);
+      color: #0b0d14;
+      border-color: var(--cyan);
+    }
+
+    .btn-primary:hover { background: #9ad8ff; border-color: #9ad8ff; }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--fg);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-2);
+      border-color: var(--cyan);
+    }
+
+    .media-frame {
+      border-radius: 12px;
+      overflow: hidden;
+      background: var(--surface);
+      border: 1px solid var(--border-hi);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+    }
+
+    .media-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    .media-caption {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      padding: 10px 16px;
+      background: var(--surface-2);
+      border-top: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+
+    .media-caption a { color: var(--cyan); }
+
+    section {
+      padding: 52px 0;
+      border-top: 1px solid var(--border);
+    }
+
+    h2 {
+      font-family: var(--mono);
+      font-size: 1.3rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 22px;
+    }
+
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-top: 2px solid var(--border-hi);
+      border-radius: var(--radius);
+      padding: 20px;
+      transition: border-color 0.15s ease;
+    }
+
+    .card:hover { border-top-color: var(--cyan); }
+
+    .card h3 {
+      font-family: var(--mono);
+      font-size: 0.96rem;
+      font-weight: 600;
+      margin-bottom: 8px;
+      color: var(--fg);
+    }
+
+    .card p {
+      color: var(--muted);
+      font-size: 0.9rem;
+    }
+
+    pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      color: var(--fg);
+    }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.86em;
+      background: var(--surface-2);
+      padding: 2px 6px;
+      border-radius: 4px;
+      color: var(--cyan);
+    }
+
+    pre code {
+      background: transparent;
+      padding: 0;
+      font-size: inherit;
+      color: inherit;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      overflow: hidden;
+      font-size: 0.9rem;
+    }
+
+    th, td {
+      text-align: left;
+      padding: 11px 16px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    th {
+      background: var(--surface-2);
+      color: var(--muted);
+      font-family: var(--mono);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    td:first-child { white-space: nowrap; }
+    td:last-child { color: var(--muted); }
+    tr:last-child td { border-bottom: none; }
+
+    .note {
+      color: var(--muted);
+      font-size: 0.92rem;
+      margin-bottom: 14px;
+    }
+
+    footer {
+      padding: 32px 0 48px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 0.86rem;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap nav">
+      <a class="brand" href="#">
+        <svg viewBox="0 0 64 64" aria-hidden="true">
+          <rect x="6" y="10" width="52" height="44" rx="9" fill="none" stroke="#7dcfff" stroke-width="3.5"/>
+          <path d="M16 25l8 6-8 6" fill="none" stroke="#bb9af7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M27 37c4-10 7-10 11 0s7 10 11 0" fill="none" stroke="#7dcfff" stroke-width="3.5" stroke-linecap="round"/>
+        </svg>
+        ghostwave
+      </a>
+      <nav class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#keybinds">Keybinds</a>
+        <a href="#build">Build</a>
+        <a href="#config">Config</a>
+        <a href="https://github.com/Death916/ghostwave">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="hero" style="border-top: none;">
+      <div class="hero-head">
+        <div>
+          <h1>ghost<span>wave</span></h1>
+          <p class="lead">
+            Wayland-first terminal multiplexer in Rust built on <code>libghostty-vt</code> and <code>iced</code>, with zellij-style modal keybinds and durable sessions.
+          </p>
+        </div>
+        <div class="actions">
+          <a class="btn btn-primary" href="#build">Build &amp; Run</a>
+          <a class="btn btn-secondary" href="https://github.com/Death916/ghostwave">GitHub</a>
+        </div>
+      </div>
+
+      <div class="media-frame">
+        <img src="media/ghostwave.gif" alt="ghostwave split panes with Kitty graphics and live synthwave visualizer">
+        <div class="media-caption">
+          <span>libghostty-vt &middot; iced &middot; kitty graphics &middot; synthwave visualizer</span>
+          <a href="media/ghostwave.png">Full-res screenshot</a>
+        </div>
+      </div>
+    </section>
+
+    <section id="features">
+      <h2>Features</h2>
+      <div class="grid">
+        <div class="card">
+          <h3>Durable SSH (<code>ds &lt;host&gt;</code>)</h3>
+          <p>Runs <code>ghostd</code> on the remote host so sessions survive dropped connections, closed windows, and restarts.</p>
+        </div>
+        <div class="card">
+          <h3>Named Sessions</h3>
+          <p><code>Ctrl+o</code> opens the session manager. Tabs, panes, and scrollback save on switch/quit and restore on launch.</p>
+        </div>
+        <div class="card">
+          <h3>Floating Panes &amp; Scratchpad</h3>
+          <p>Float, hide, and cycle panes without killing processes, or toggle the persistent <code>F12</code> / <code>Ctrl+~</code> scratchpad drawer.</p>
+        </div>
+        <div class="card">
+          <h3>Zellij-Style Modal Binds</h3>
+          <p>Pane, tab, resize, scroll, move, and session modes (<code>Esc</code> exits any mode) plus mouse selection and click-to-focus.</p>
+        </div>
+        <div class="card">
+          <h3>OSC 7 CWD &amp; Clickable Links</h3>
+          <p>New splits inherit the active shell directory across SSH/containers. <code>Ctrl+Click</code> opens URLs or previews local files.</p>
+        </div>
+        <div class="card">
+          <h3>Sync, AI &amp; Visualizer</h3>
+          <p>Broadcast input across panes (<code>[SYNC]</code>), OpenAI-compatible AI chat pane, Kitty graphics, status waveform, and synthwave visualizer.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="keybinds">
+      <h2>Keybinds</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Bind</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>F12</code> / <code>Ctrl+~</code></td><td>Toggle scratchpad drawer</td></tr>
+          <tr><td><code>Ctrl+Click</code></td><td>Open URL in browser or local path in preview pane</td></tr>
+          <tr><td><code>Ctrl+p</code></td><td>Pane mode (new, split, stack, float, hide/cycle float, sync, zoom, rename, close)</td></tr>
+          <tr><td><code>Ctrl+t</code></td><td>Tab mode (new, close, rename, sync, prev/next, 1–9, last)</td></tr>
+          <tr><td><code>Ctrl+n</code> / <code>Ctrl+h</code> / <code>Ctrl+s</code></td><td>Resize / move / scroll mode</td></tr>
+          <tr><td><code>Ctrl+o</code></td><td>Session mode (<code>w</code> manager, <code>d</code> detach)</td></tr>
+          <tr><td><code>Ctrl+Shift+P</code> / <code>F</code></td><td>Command palette / find in viewport</td></tr>
+          <tr><td><code>Ctrl+Shift+C</code> / <code>V</code></td><td>Copy / paste</td></tr>
+          <tr><td><code>Ctrl+q</code></td><td>Quit and save session</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section id="build">
+      <h2>Build &amp; run</h2>
+      <p class="note">Requires Rust (&ge; 1.90), Zig 0.15.2 (for vendored <code>libghostty-vt</code>), and a Wayland session.</p>
+      <pre><code>git clone https://github.com/Death916/ghostwave
+cd ghostwave
+nix-shell ./shell.nix   # NixOS dev shell
+cargo build --release
+cargo run</code></pre>
+    </section>
+
+    <section id="config">
+      <h2>Configuration</h2>
+      <p class="note">Defaults are written to <code>~/.config/ghostwave/config.toml</code> on first run. Session data lives in <code>~/.local/share/ghostwave/</code>.</p>
+      <pre><code>font_family = "JetBrains Mono"
+font_size = 12.0
+theme = "tokyonight"
+scrollback = 10000
+cursor_style = "block"
+visual_wave = true
+
+[ai]
+base_url = "https://api.openai.com/v1"
+model = "gpt-4o-mini"
+api_key_env = "OPENAI_API_KEY"
+
+[remote]
+auto_reconnect = true
+durable_ssh_placement = "own-session"</code></pre>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <span>ghostwave &middot; MIT License</span>
+    <a href="https://github.com/Death916/ghostwave">github.com/Death916/ghostwave</a>
+  </footer>
+</body>
+</html>
